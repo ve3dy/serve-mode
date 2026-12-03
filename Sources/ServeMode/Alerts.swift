@@ -25,7 +25,7 @@ enum Alerts {
 			let alert = NSAlert()
 			alert.alertStyle = .warning
 			alert.messageText = "Serve \(mode.displayName): quit all other apps?"
-			alert.informativeText = "Every app except Finder, BetterDisplay, Cua Driver, Orca and Serve Mode is asked to quit. Apps still open after 30 seconds are force-quit, and unsaved work in them is lost.\n\nReopen Apps in Serve Mode brings them back."
+			alert.informativeText = "Every app except Finder, BetterDisplay, Cua Driver, Orca, Ghostty and Serve Mode is asked to quit. Apps still open after 30 seconds are force-quit, and unsaved work in them is lost.\n\nReopen Apps in Serve Mode brings them back."
 			alert.addButton(withTitle: "Serve \(mode.displayName)")
 			alert.addButton(withTitle: "Cancel")
 			alert.showsSuppressionButton = true

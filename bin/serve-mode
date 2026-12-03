@@ -28,10 +28,11 @@ MLX_SERVE_APP=com.dalcu.mlx-core
 MLX_SERVE_URL=http://127.0.0.1:11234/v1/models
 DARKBLOOM_APP=io.darkbloom.provider
 # Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
-# display firmware before); Cua Driver lets agents drive the Mac; Orca keeps its terminals and
-# agent sessions running (and is often the terminal serve-mode is typed in); the ServeMode menu-bar
-# app is what runs serve-mode.
-KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.veedy.serve-mode-tray $DARKBLOOM_APP)
+# display firmware before); Cua Driver lets agents drive the Mac; Orca and Ghostty keep their terminals
+# and agent sessions running (force-quitting a terminal kills every job in it, and one is often the
+# terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
+KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.mitchellh.ghostty
+           com.veedy.serve-mode-tray $DARKBLOOM_APP)
 KILL_DAEMONS=(mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd)
 # Background processes apps leave running after they quit. (Orca's are kept: Orca stays open.)
 LEFTOVER_PATTERNS=()

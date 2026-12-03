@@ -3,7 +3,7 @@
 Hands this Mac's memory to a local model server (Darkbloom or MLX-Serve) and takes it back after.
 `bin/serve-mode` is a zsh script; Serve Mode (`ServeMode.app`) is a menu-bar app that runs it.
 
-**Safety:** serving a mode quits every other app (Finder, BetterDisplay, Cua Driver, Orca and
+**Safety:** serving a mode quits every other app (Finder, BetterDisplay, Cua Driver, Orca, Ghostty and
 Serve Mode stay). Apps still open after 30 s are force-quit, so unsaved work in them is lost.
 `serve-mode off` reopens them, but never a model server: starting a server stays the job of
 `darkbloom`/`mlx`. Background jobs holding ≥ 4 GiB make a mode refuse to start; `--stop-jobs` stops them.
