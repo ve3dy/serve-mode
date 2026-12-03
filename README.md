@@ -56,18 +56,17 @@ bar stays put while you use it.
 ## How a switch works
 
 ```mermaid
-flowchart LR
+flowchart TD
   A[Serve MLX] --> B{"Jobs ≥ 4 GB?"}
-  B -- yes --> C[Ask: stop them?]
+  B -- yes --> C{"Stop them?"}
   C -- no --> X[Nothing changes]
   C -- yes --> D[Stop jobs, save their commands]
-  B -- no --> E
-  D --> E[Drain and stop Darkbloom]
-  E --> F[Quit apps, purge file cache]
-  F --> G[Open MLX-Serve]
+  D --> E
+  B -- no --> E[Drain Darkbloom, quit apps, purge file cache]
+  E --> G[Open MLX-Serve]
   G --> H{"Answers on :11234?"}
   H -- yes --> I[Serving]
-  H -- no, 60 s --> J[Logged as a failure]
+  H -- "no, after 60 s" --> J[Logged as a failure]
 ```
 
 ## Install
