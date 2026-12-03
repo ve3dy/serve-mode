@@ -192,7 +192,7 @@ struct PanelView: View {
 			             detail: status.map { $0.darkbloom_running ? plural($0.darkbloom_loaded_models.count, "model") + " loaded" : "Stopped" } ?? "–",
 			             active: mode == .darkbloom, enabled: idle && status != nil) { perform(.serve(.darkbloom)) }
 				.help(status?.darkbloom_running == true ? status!.darkbloom_loaded_models.joined(separator: "\n") : "")
-			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(path: "/Applications/MLX-Serve.app")),
+			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")),
 			             detail: status.map { $0.mlx_answering ? "Answering" : "Stopped" } ?? "–",
 			             active: mode == .mlx, enabled: idle && status != nil) { perform(.serve(.mlx)) }
 
@@ -225,7 +225,7 @@ struct PanelView: View {
 				ProgressView().controlSize(.mini)
 				Text(busy)
 			} else {
-				Text(mode == .off ? "Not serving" : "Serving \(mode.displayName)")
+				Text(headerState(mode: mode))
 			}
 		}
 		.font(.system(size: 11))
@@ -233,6 +233,13 @@ struct PanelView: View {
 		.padding(.horizontal, 10)
 		.padding(.top, 6)
 		.padding(.bottom, 8)
+	}
+
+	/// "Serving MLX" only when the mode's server is actually up; a stale mode says so.
+	private func headerState(mode: ServeModeKind) -> String {
+		guard mode != .off else { return "Not serving" }
+		let up = mode == .mlx ? controller.status?.mlx_answering : controller.status?.darkbloom_running
+		return up == false ? "\(mode.displayName) mode · server stopped" : "Serving \(mode.displayName)"
 	}
 }
 
@@ -274,14 +281,19 @@ private struct ServerToggle: View {
 	}
 }
 
-/// The icon Finder shows for an app bundle.
+/// The icon Finder shows for an installed app, looked up by bundle id so it follows app updates.
 private struct AppIcon: View {
-	let path: String
+	let bundleID: String
+	let fallbackSymbol: String
 	var body: some View {
-		Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-			.resizable()
-			.interpolation(.high)
-			.aspectRatio(contentMode: .fit)
+		if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+			Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+				.resizable()
+				.interpolation(.high)
+				.aspectRatio(contentMode: .fit)
+		} else {
+			Image(systemName: fallbackSymbol).font(.system(size: 15))
+		}
 	}
 }
 

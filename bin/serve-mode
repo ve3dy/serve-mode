@@ -101,6 +101,9 @@ apps_to_quit() {
 	running_apps | while IFS=$'\t' read -r id type bundle; do
 		(( ${keep[(Ie)$id]} )) && continue
 		[[ $type == UIElement && ( $id == com.apple.* || $bundle == /System/* || $bundle == /Library/Apple/* ) ]] && continue
+		# Helpers and updaters nested in another app's bundle go with that app (quit_apps kills what is left
+		# under its path), and must not be reopened on their own.
+		[[ $bundle == *.app/Contents/* ]] && continue
 		print -r -- "$id"$'\t'"$bundle"
 	done
 }
@@ -282,11 +285,11 @@ turn_off() {
 	if [[ -s $QUIT_LIST ]]; then
 		for id in ${(f)"$(<$QUIT_LIST)"}; do
 			# Never relaunch a model server: starting one next to whatever now holds RAM is how this Mac
-			# panicked, and serving is `darkbloom|mlx`'s job. Helpers and updaters come back with their app.
-			case $id in
-				$MLX_SERVE_APP|$DARKBLOOM_APP) log "not reopening model server $id"; continue ;;
-				*.helper|*.helper.*|*.Helper|*.Helper.*|*.AlertNotificationService|org.sparkle-project.*) continue ;;
-			esac
+			# panicked, and serving is `darkbloom|mlx`'s job.
+			if [[ $id == $MLX_SERVE_APP || $id == $DARKBLOOM_APP ]]; then
+				log "not reopening model server $id"
+				continue
+			fi
 			open -g -b "$id" 2>/dev/null && log "reopened $id" || log "could not reopen $id (no longer installed?)"
 		done
 	fi
