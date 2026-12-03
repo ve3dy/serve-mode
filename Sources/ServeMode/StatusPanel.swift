@@ -58,7 +58,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		guard let button = statusItem.button else { return }
 		let mode = controller.mode
 		button.image = markIcon(serving: mode != .off)
-		button.image?.accessibilityDescription = "Serve Mode: \(mode == .off ? "not serving" : "serving \(mode.displayName)")"
+		button.image?.accessibilityDescription = "Serve Mode: \(mode == .off ? "not optimized" : "optimized for \(mode.displayName)")"
 	}
 
 	/// Shows `text` next to the icon for a few seconds (the popover is closed by the time a command ends).
@@ -179,11 +179,11 @@ struct PanelView: View {
 		.padding(.bottom, 8)
 	}
 
-	/// "Serving MLX" only when the mode's server is actually up; a stale mode says so.
+	/// "Optimized · MLX" only when the mode's server is actually up; a stale mode says so.
 	private func headerState(mode: ServeModeKind) -> String {
-		guard mode != .off else { return "Not serving" }
+		guard mode != .off else { return "Not optimized" }
 		let up = mode == .mlx ? controller.status?.mlx_answering : controller.status?.darkbloom_running
-		return up == false ? "\(mode.displayName) mode · server stopped" : "Serving \(mode.displayName)"
+		return up == false ? "Optimized · \(mode.displayName) stopped" : "Optimized · \(mode.displayName)"
 	}
 }
 
