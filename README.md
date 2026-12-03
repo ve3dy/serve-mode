@@ -32,7 +32,7 @@ passes 1 MB.
 
 ## Panel
 
-Click the menu-bar icon (or run `pkill -USR1 ServeMode`) to open the panel. Escape or a click elsewhere
+Click the menu-bar icon to open the panel (`pkill -USR1 ServeMode` also opens it while the menu bar is showing). Escape or a click elsewhere
 closes it.
 
 - **Darkbloom / MLX-Serve**: click one to serve with it; the active one is checked. Before switching it

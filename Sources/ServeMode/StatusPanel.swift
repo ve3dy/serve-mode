@@ -1,47 +1,36 @@
-// The view layer: a plain template status item that opens a small panel under the menu bar, in the
-// style of Control Center and menu-bar utilities (Vorssaint, MLX-Serve): material background, two server
-// toggles, a memory gauge, and a short action list. All state and actions live in Controller.
+// The view layer: a plain template status item that opens a small popover hanging from it, in the
+// style of Control Center and menu-bar utilities (Vorssaint, MLX-Serve): two server toggles, a memory
+// gauge, and a short action list. All state and actions live in Controller.
 import AppKit
 import SwiftUI
 
-// MARK: Status item + panel window
+// MARK: Status item + popover
 
 @MainActor
-final class StatusPanel: NSObject, NSWindowDelegate {
+final class StatusPanel: NSObject, NSPopoverDelegate {
 	let controller: Controller
 	private let model: PanelModel
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-	private let panel = FloatingPanel()
-	private let hosting: NSHostingView<PanelView>
-	private var outsideClickMonitor: Any?
+	/// An NSPopover anchored to the status item, not a free-floating panel: with "Automatically hide and
+	/// show the menu bar" on, macOS keeps the bar shown only for a popover hanging from its status item
+	/// (as for its own menus); a separate panel let the bar hide as soon as the pointer moved into it.
+	private let popover = NSPopover()
 	private var showSignal: DispatchSourceSignal?
 
 	init(controller: Controller) {
 		self.controller = controller
 		model = PanelModel(controller: controller)
-		hosting = NSHostingView(rootView: PanelView(model: model, perform: { _ in }))
 		super.init()
-		hosting.rootView = PanelView(model: model, perform: { [weak self] action in self?.perform(action) })
-
-		let background = NSVisualEffectView()
-		background.material = .menu
-		background.blendingMode = .behindWindow
-		background.state = .active
-		background.wantsLayer = true
-		background.layer?.cornerRadius = 14
-		background.layer?.cornerCurve = .continuous
-		background.layer?.masksToBounds = true
-		hosting.translatesAutoresizingMaskIntoConstraints = false
-		background.addSubview(hosting)
-		NSLayoutConstraint.activate([
-			hosting.leadingAnchor.constraint(equalTo: background.leadingAnchor),
-			hosting.trailingAnchor.constraint(equalTo: background.trailingAnchor),
-			hosting.topAnchor.constraint(equalTo: background.topAnchor),
-			hosting.bottomAnchor.constraint(equalTo: background.bottomAnchor),
-		])
-		panel.contentView = background
-		panel.delegate = self
-		panel.onCancel = { [weak self] in self?.hide() }
+		let hosting = NSHostingController(rootView: PanelView(model: model, perform: { [weak self] action in self?.perform(action) }))
+		hosting.sizingOptions = .preferredContentSize   // the popover follows rows appearing/disappearing
+		popover.contentViewController = hosting
+		popover.behavior = .transient                   // outside click or Escape closes it
+		popover.animates = true
+		popover.delegate = self
+		// No arrow, so it reads as a menu dropping from the icon. Private key: skipped if it ever goes away.
+		if popover.responds(to: NSSelectorFromString("setShouldHideAnchor:")) {
+			popover.setValue(true, forKey: "shouldHideAnchor")
+		}
 
 		if let button = statusItem.button {
 			button.target = self
@@ -52,11 +41,10 @@ final class StatusPanel: NSObject, NSWindowDelegate {
 		controller.onChange = { [weak self] in
 			self?.model.changed()
 			self?.updateIcon()
-			self?.fitToContent()
 		}
 		controller.onCleaned = { [weak self] freed in self?.flash("\(freedAmount(freed)) freed") }
 
-		// `pkill -USR1 ServeMode` opens the panel (keyboard launchers, scripts, screenshots).
+		// `pkill -USR1 ServeMode` opens the popover (keyboard launchers, scripts, screenshots).
 		signal(SIGUSR1, SIG_IGN)
 		let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
 		source.setEventHandler { [weak self] in self?.show() }
@@ -73,54 +61,31 @@ final class StatusPanel: NSObject, NSWindowDelegate {
 		button.image?.accessibilityDescription = "Serve Mode: \(mode == .off ? "not serving" : "serving \(mode.displayName)")"
 	}
 
-	/// Shows `text` next to the icon for a few seconds (the panel is closed by the time a command ends).
+	/// Shows `text` next to the icon for a few seconds (the popover is closed by the time a command ends).
 	private func flash(_ text: String) {
 		statusItem.button?.title = text
 		DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.statusItem.button?.title = "" }
 	}
 
 	@objc private func toggle() {
-		panel.isVisible ? hide() : show()
+		popover.isShown ? popover.performClose(nil) : show()
 	}
 
 	private func show() {
-		guard let button = statusItem.button, let buttonWindow = button.window else { return }
+		guard let button = statusItem.button, !popover.isShown else { return }
 		controller.refresh()
-		let screen = buttonWindow.screen ?? NSScreen.main ?? NSScreen.screens[0]
-		let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-		panel.setContentSize(hosting.fittingSize)
-		let size = panel.frame.size
-		// Left edge under the icon like a menu, kept on screen; top just under the menu bar, which may be
-		// auto-hidden (then the icon's frame sits above the screen).
-		let x = min(max(anchor.minX - 8, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - size.width - 8)
-		let top = min(anchor.minY, screen.frame.maxY - NSStatusBar.system.thickness) - 6
-		panel.setFrameTopLeftPoint(NSPoint(x: x, y: top))
-		panel.makeKeyAndOrderFront(nil)
-		statusItem.button?.highlight(true)
-		outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-			MainActor.assumeIsolated { self?.hide() }
-		}
+		// Active app, so the rows get hover and keyboard (Escape) like a menu's.
+		NSApp.activate(ignoringOtherApps: true)
+		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+		button.highlight(true)
 	}
 
-	private func hide() {
-		panel.orderOut(nil)
+	func popoverDidClose(_ notification: Notification) {
 		statusItem.button?.highlight(false)
-		if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor) }
-		outsideClickMonitor = nil
 	}
-
-	/// Keeps the top edge fixed while rows appear or disappear.
-	private func fitToContent() {
-		guard panel.isVisible else { return }
-		let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-		panel.setContentSize(hosting.fittingSize)
-		panel.setFrameTopLeftPoint(topLeft)
-	}
-
-	func windowDidResignKey(_ notification: Notification) { hide() }
 
 	private func perform(_ action: PanelAction) {
-		hide()
+		popover.performClose(nil)
 		switch action {
 		case .serve(let mode): controller.serve(mode)
 		case .reopenApps: controller.turnOff()
@@ -129,27 +94,6 @@ final class StatusPanel: NSObject, NSWindowDelegate {
 		case .quit: NSApp.terminate(nil)
 		}
 	}
-}
-
-/// Borderless panel that can take key status (Escape closes it) without activating the app.
-final class FloatingPanel: NSPanel {
-	var onCancel: () -> Void = {}
-
-	init() {
-		super.init(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300),
-		           styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
-		           backing: .buffered, defer: true)
-		isFloatingPanel = true
-		level = .popUpMenu
-		backgroundColor = .clear
-		isOpaque = false
-		hasShadow = true
-		hidesOnDeactivate = false
-		collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-	}
-
-	override var canBecomeKey: Bool { true }
-	override func cancelOperation(_ sender: Any?) { onCancel() }
 }
 
 // MARK: SwiftUI content
