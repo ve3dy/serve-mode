@@ -46,7 +46,17 @@ QUIT_WAIT_SECS=30
 HEAVY_GIB=4
 STOPPED_JOBS=$STATE_DIR/stopped-jobs
 
+LOG_MAX_BYTES=$((1024 * 1024))
+
 log() { print -r -- "$(date '+%F %T') $*" | tee -a "$LOG"; }
+
+# Keeps the log bounded: once it passes LOG_MAX_BYTES, keep only the newest half (whole lines).
+# Runs at the start of every command that writes to it; `status` (polled by the tray) never writes.
+trim_log() {
+	local size=$(stat -f %z "$LOG" 2>/dev/null || print 0)
+	(( size > LOG_MAX_BYTES )) || return 0
+	tail -c $((LOG_MAX_BYTES / 2)) "$LOG" | sed 1d > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+}
 
 mem_in_use() {
 	vm_stat | awk '
@@ -270,7 +280,13 @@ turn_off() {
 	local id
 	if [[ -s $QUIT_LIST ]]; then
 		for id in ${(f)"$(<$QUIT_LIST)"}; do
-			open -g -b "$id" && log "reopened $id" || log "could not reopen $id"
+			# Never relaunch a model server: starting one next to whatever now holds RAM is how this Mac
+			# panicked, and serving is `darkbloom|mlx`'s job. Helpers and updaters come back with their app.
+			case $id in
+				$MLX_SERVE_APP|$DARKBLOOM_APP) log "not reopening model server $id"; continue ;;
+				*.helper|*.helper.*|*.Helper|*.Helper.*|*.AlertNotificationService|org.sparkle-project.*) continue ;;
+			esac
+			open -g -b "$id" 2>/dev/null && log "reopened $id" || log "could not reopen $id (no longer installed?)"
 		done
 	fi
 	rm -f "$QUIT_LIST" "$MODE_FILE"
@@ -328,8 +344,8 @@ case ${1:-} in
 			"$0" _serve "$1" ${2:-} </dev/null >/dev/null 2>&1 &!
 		print "serve-mode $1: closing apps and starting $1 in the background; log: $LOG"
 		;;
-	_serve) MODE=$2; STOP_JOBS=${3:-}; serve ;;
-	off) turn_off ;;
+	_serve) trim_log; MODE=$2; STOP_JOBS=${3:-}; serve ;;
+	off) trim_log; turn_off ;;
 	status)
 		case ${2:-} in
 			'') show_status ;;
@@ -337,6 +353,6 @@ case ${1:-} in
 			*) usage ;;
 		esac
 		;;
-	clean) clean_ram ;;
+	clean) trim_log; clean_ram ;;
 	*) usage ;;
 esac

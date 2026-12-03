@@ -63,7 +63,7 @@ final class Controller {
 	}
 
 	func openLog() {
-		NSWorkspace.shared.open(URL(fileURLWithPath: ServeModeScript.logPath))
+		LogWindow.shared.show()
 	}
 
 	private func runCommand(_ args: [String], busy label: String, failure: String) {

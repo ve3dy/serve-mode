@@ -65,15 +65,12 @@ final class StatusPanel: NSObject, NSWindowDelegate {
 		updateIcon()
 	}
 
-	/// Always a template image, so the menu bar draws it plain (white on a dark bar). Serving fills the chip.
+	/// Always a template image, so the menu bar draws it plain (white on a dark bar).
 	private func updateIcon() {
 		guard let button = statusItem.button else { return }
 		let mode = controller.mode
-		let image = NSImage(systemSymbolName: mode == .off ? "cpu" : "cpu.fill",
-		                    accessibilityDescription: "ServeMode: \(mode == .off ? "not serving" : "serving \(mode.displayName)")")?
-			.withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
-		image?.isTemplate = true
-		button.image = image
+		button.image = markIcon(serving: mode != .off)
+		button.image?.accessibilityDescription = "Serve Mode: \(mode == .off ? "not serving" : "serving \(mode.displayName)")"
 	}
 
 	/// Shows `text` next to the icon for a few seconds (the panel is closed by the time a command ends).
@@ -191,11 +188,11 @@ struct PanelView: View {
 					.help(error)
 			}
 
-			ServerToggle(title: "Darkbloom", symbol: "camera.macro",
+			ServerToggle(title: "Darkbloom", icon: AnyView(DarkbloomIcon()),
 			             detail: status.map { $0.darkbloom_running ? plural($0.darkbloom_loaded_models.count, "model") + " loaded" : "Stopped" } ?? "–",
 			             active: mode == .darkbloom, enabled: idle && status != nil) { perform(.serve(.darkbloom)) }
 				.help(status?.darkbloom_running == true ? status!.darkbloom_loaded_models.joined(separator: "\n") : "")
-			ServerToggle(title: "MLX-Serve", symbol: "server.rack",
+			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(path: "/Applications/MLX-Serve.app")),
 			             detail: status.map { $0.mlx_answering ? "Answering" : "Stopped" } ?? "–",
 			             active: mode == .mlx, enabled: idle && status != nil) { perform(.serve(.mlx)) }
 
@@ -203,16 +200,16 @@ struct PanelView: View {
 			if let status { MemoryGauge(status: status) }
 			PanelDivider()
 
-			ActionRow(title: "Clean RAM", symbol: "sparkles",
+			ActionRow(title: "Clean RAM", glyph: AnyView(BroomGlyph()),
 			          detail: controller.lastClean.map(cleanedDetail), enabled: idle) { perform(.cleanRAM) }
 			if mode != .off {
 				// `serve-mode off` ends serve mode only: the server keeps serving.
 				ActionRow(title: "Reopen Apps", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
 					.help("Ends serve mode and reopens the apps it closed. \(mode == .mlx ? "MLX-Serve" : "Darkbloom") keeps serving.")
 			}
-			ActionRow(title: "Open Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
+			ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
 			PanelDivider()
-			ActionRow(title: "Quit ServeMode", symbol: "power", enabled: true) { perform(.quit) }
+			ActionRow(title: "Quit Serve Mode", symbol: "power", enabled: true) { perform(.quit) }
 		}
 		.padding(6)
 		.frame(width: 288)
@@ -221,7 +218,7 @@ struct PanelView: View {
 
 	private func header(mode: ServeModeKind) -> some View {
 		HStack(spacing: 8) {
-			Text("ServeMode")
+			Text("Serve Mode")
 				.font(.system(size: 13, weight: .semibold))
 			Spacer(minLength: 8)
 			if let busy = controller.busy {
@@ -239,10 +236,10 @@ struct PanelView: View {
 	}
 }
 
-/// A server as a Control Center style toggle: filled circle when it is the active serve mode.
+/// A server row: its own app icon, name and state; the active serve mode gets a tinted row and a check.
 private struct ServerToggle: View {
 	let title: String
-	let symbol: String
+	let icon: AnyView
 	let detail: String
 	let active: Bool
 	let enabled: Bool
@@ -251,21 +248,25 @@ private struct ServerToggle: View {
 
 	var body: some View {
 		HStack(spacing: 10) {
-			ZStack {
-				Circle().fill(active ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.quaternary))
-				Image(systemName: symbol)
-					.font(.system(size: 12, weight: .medium))
-					.foregroundStyle(active ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.primary))
-			}
-			.frame(width: 28, height: 28)
+			icon.frame(width: 30, height: 30)
 			VStack(alignment: .leading, spacing: 1) {
 				Text(title).font(.system(size: 13, weight: .medium))
 				Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
 			}
 			Spacer(minLength: 0)
+			if active {
+				Image(systemName: "checkmark.circle.fill")
+					.font(.system(size: 15))
+					.foregroundStyle(.primary)
+			}
 		}
-		.padding(.horizontal, 6)
-		.padding(.vertical, 5)
+		.padding(.leading, 5)
+		.padding(.trailing, 10)
+		.padding(.vertical, 4)
+		.background(
+			RoundedRectangle(cornerRadius: 8, style: .continuous)
+				.fill(Color.primary.opacity(active ? 0.07 : 0))
+		)
 		.modifier(RowChrome(hovered: $hovered, enabled: enabled, action: action))
 		.accessibilityElement(children: .combine)
 		.accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
@@ -273,9 +274,64 @@ private struct ServerToggle: View {
 	}
 }
 
+/// The icon Finder shows for an app bundle.
+private struct AppIcon: View {
+	let path: String
+	var body: some View {
+		Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+			.resizable()
+			.interpolation(.high)
+			.aspectRatio(contentMode: .fit)
+	}
+}
+
+/// Darkbloom ships no app icon, so this draws its mark (darkbloom.dev/favicon.svg, brand blue #1456FF)
+/// on a white tile sized like a macOS app icon's visible squircle.
+private struct DarkbloomIcon: View {
+	var body: some View {
+		GeometryReader { geo in
+			let side = geo.size.width * 0.8
+			ZStack {
+				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+					.fill(Color.white)
+					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+				DarkbloomMark()
+					.fill(Color(red: 0x14 / 255, green: 0x56 / 255, blue: 1))
+					.frame(width: side * 0.5, height: side * 0.5 * 252.91 / 221.31)
+			}
+			.frame(width: side, height: side)
+			.position(x: geo.size.width / 2, y: geo.size.height / 2)
+		}
+	}
+}
+
+/// The three paths of the Darkbloom favicon (viewBox 221×253), scaled to the frame.
+private struct DarkbloomMark: Shape {
+	private static let polygons: [[(CGFloat, CGFloat)]] = [
+		[(126.46, 126.46), (94.85, 126.46), (94.85, 189.67), (63.22, 189.67), (63.22, 0), (0, 0),
+		 (0, 252.91), (63.22, 252.91), (63.22, 252.89), (94.85, 252.89), (94.85, 252.91), (126.46, 252.91),
+		 (126.46, 252.89), (189.69, 252.89), (189.69, 189.67), (126.46, 189.67)],
+		[(221.31, 0), (189.7, 0), (189.7, 63.22), (221.31, 63.22)],
+		[(158.08, 0), (126.46, 0), (126.46, 0.01), (96.13, 0.01), (96.13, 31.62), (126.46, 31.62),
+		 (126.46, 126.44), (158.08, 126.44), (158.08, 126.43), (189.69, 126.43), (189.69, 63.2), (158.08, 63.2)],
+	]
+
+	func path(in rect: CGRect) -> Path {
+		let scale = min(rect.width / 221.31, rect.height / 252.91)
+		var path = Path()
+		for points in Self.polygons {
+			path.addLines(points.map { CGPoint(x: rect.minX + $0.0 * scale, y: rect.minY + $0.1 * scale) })
+			path.closeSubpath()
+		}
+		return path
+	}
+}
+
 private struct ActionRow: View {
 	let title: String
-	let symbol: String
+	var symbol: String = ""
+	/// Drawn icon for actions SF Symbols has no glyph for; replaces `symbol`.
+	var glyph: AnyView? = nil
 	var detail: String? = nil
 	let enabled: Bool
 	let action: () -> Void
@@ -283,9 +339,10 @@ private struct ActionRow: View {
 
 	var body: some View {
 		HStack(spacing: 10) {
-			Image(systemName: symbol)
-				.font(.system(size: 13))
-				.frame(width: 18)
+			Group {
+				if let glyph { glyph.frame(width: 16, height: 16) } else { Image(systemName: symbol).font(.system(size: 13)) }
+			}
+			.frame(width: 18)
 			Text(title).font(.system(size: 13))
 			Spacer(minLength: 8)
 			if let detail {
@@ -300,22 +357,56 @@ private struct ActionRow: View {
 	}
 }
 
-/// Hover fill, click handling and the disabled look, shared by every clickable row.
+/// A broom mid-sweep with two motion lines, drawn to match SF Symbols' regular weight at 13 pt.
+private struct BroomGlyph: View {
+	var body: some View {
+		Canvas { context, size in
+			let unit = size.width / 18
+			func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * unit, y: y * unit) }
+			// Upright broom, then tilted so the bristles sweep down-left.
+			var broom = Path()
+			broom.move(to: point(9, 0.8)); broom.addLine(to: point(9, 8.6))                  // handle
+			broom.addRoundedRect(in: CGRect(origin: point(6.6, 8.6), size: CGSize(width: 4.8 * unit, height: 1.8 * unit)),
+			                     cornerSize: CGSize(width: 0.6 * unit, height: 0.6 * unit))   // binding
+			broom.move(to: point(6.8, 10.4)); broom.addLine(to: point(4.6, 15.6))            // bristle outline
+			broom.addLine(to: point(13.4, 15.6)); broom.addLine(to: point(11.2, 10.4))
+			broom.move(to: point(8.3, 11.2)); broom.addLine(to: point(7.6, 15.6))            // bristle strands
+			broom.move(to: point(9.7, 11.2)); broom.addLine(to: point(10.4, 15.6))
+			let tilt = CGAffineTransform(translationX: 10.4 * unit, y: 8.4 * unit)
+				.rotated(by: .pi / 5)
+				.scaledBy(x: 0.9, y: 0.9)
+				.translatedBy(x: -9.6 * unit, y: -9.6 * unit)
+			var motion = Path()                                                                // swept dust, ahead of the bristles
+			motion.move(to: point(1.0, 13.4)); motion.addLine(to: point(3.6, 13.4))
+			motion.move(to: point(2.4, 16.2)); motion.addLine(to: point(7.4, 16.2))
+			let stroke = StrokeStyle(lineWidth: 1.35 * unit, lineCap: .round, lineJoin: .round)
+			context.stroke(broom.applying(tilt), with: .foreground, style: stroke)
+			context.stroke(motion, with: .foreground, style: stroke)
+		}
+		.accessibilityHidden(true)
+	}
+}
+
+/// Hover fill, the disabled look and a real button underneath (so VoiceOver and AX can press the row),
+/// shared by every clickable row.
 private struct RowChrome: ViewModifier {
 	@Binding var hovered: Bool
 	let enabled: Bool
 	let action: () -> Void
 
 	func body(content: Content) -> some View {
-		content
-			.contentShape(Rectangle())
-			.background(
-				RoundedRectangle(cornerRadius: 8, style: .continuous)
-					.fill(Color.primary.opacity(hovered && enabled ? 0.09 : 0))
-			)
-			.opacity(enabled ? 1 : 0.45)
-			.onHover { hovered = $0 }
-			.onTapGesture { if enabled { action() } }
+		Button(action: action) {
+			content
+				.contentShape(Rectangle())
+				.background(
+					RoundedRectangle(cornerRadius: 8, style: .continuous)
+						.fill(Color.primary.opacity(hovered && enabled ? 0.09 : 0))
+				)
+		}
+		.buttonStyle(.plain)
+		.disabled(!enabled)
+		.opacity(enabled ? 1 : 0.45)
+		.onHover { hovered = $0 }
 	}
 }
 
@@ -352,7 +443,7 @@ private struct MemoryGauge: View {
 				}
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
-				.help("pid \(job.pid): \(job.command)\nStopped (after asking) when you start serving.")
+				.help("pid \(String(job.pid)): \(job.command)\nStopped (after asking) when you start serving.")
 			}
 		}
 		.padding(.horizontal, 10)
