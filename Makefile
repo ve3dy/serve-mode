@@ -1,6 +1,7 @@
 # ServeMode menu-bar app. `make install` builds it, copies it to ~/Applications and starts it at login.
 APP_NAME  := ServeMode
 BUILD_APP := build/$(APP_NAME).app
+BUILD_BIN := $(BUILD_APP)/Contents/MacOS/$(APP_NAME)
 APP       := $(HOME)/Applications/$(APP_NAME).app
 LABEL     := com.veedy.serve-mode-tray
 AGENT     := $(HOME)/Library/LaunchAgents/$(LABEL).plist
@@ -8,15 +9,17 @@ DOMAIN    := gui/$(shell id -u)
 SOURCES   := $(wildcard Sources/ServeMode/*.swift)
 
 .PHONY: build install uninstall restart clean test
+# A failed swiftc must not leave a target that looks up to date.
+.DELETE_ON_ERROR:
 
-build: $(BUILD_APP)
+build: $(BUILD_BIN)
 
-$(BUILD_APP): $(SOURCES) Resources/Info.plist
-	rm -rf $@
-	mkdir -p $@/Contents/MacOS
-	cp Resources/Info.plist $@/Contents/Info.plist
-	swiftc -O -swift-version 5 -target arm64-apple-macos14 -o $@/Contents/MacOS/$(APP_NAME) $(SOURCES)
-	codesign --force --sign - $@
+$(BUILD_BIN): $(SOURCES) Resources/Info.plist Makefile
+	rm -rf $(BUILD_APP)
+	mkdir -p $(BUILD_APP)/Contents/MacOS
+	cp Resources/Info.plist $(BUILD_APP)/Contents/Info.plist
+	swiftc -O -swift-version 5 -target arm64-apple-macos15 -o $@ $(SOURCES)
+	codesign --force --sign - $(BUILD_APP)
 
 install: build
 	launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true

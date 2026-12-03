@@ -5,13 +5,13 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 	let controller = Controller()
-	var view: MenuView?
+	var view: StatusPanel?
 	var timer: Timer?
 
 	func applicationDidFinishLaunching(_ notification: Notification) {
-		view = MenuView(controller: controller)
+		view = StatusPanel(controller: controller)
 		controller.refresh()
-		// Keeps the icon current; opening the menu refreshes too.
+		// Keeps the icon current; opening the panel refreshes too.
 		let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
 			MainActor.assumeIsolated { self?.controller.refresh() }
 		}

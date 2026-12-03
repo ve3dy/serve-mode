@@ -39,4 +39,7 @@ struct Status: Decodable, Equatable {
 	var kind: ServeModeKind { ServeModeKind(rawValue: mode) ?? .off }
 }
 
-func gib(_ value: Double) -> String { String(format: "%.1f GiB", value) }
+/// Activity Monitor's units: binary sizes labelled GB ("83.2 GB").
+func formatGiB(_ value: Double) -> String {
+	ByteCountFormatter.string(fromByteCount: Int64(value * 1_073_741_824), countStyle: .memory)
+}

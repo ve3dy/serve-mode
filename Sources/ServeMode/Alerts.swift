@@ -14,8 +14,8 @@ enum Alerts {
 			let alert = NSAlert()
 			alert.alertStyle = .warning
 			alert.messageText = "Jobs are using RAM the server needs"
-			alert.informativeText = "A server next to jobs like these ran this Mac out of memory. Stopping them ends them; 'Serve Mode Off' lists them for resuming.\n\n"
-				+ jobs.map { "pid \($0.pid) · \(gib($0.gib)) · \($0.command)" }.joined(separator: "\n")
+			alert.informativeText = "A server next to jobs like these ran this Mac out of memory. Stopping them ends them; their commands are saved in ~/.local/state/serve-mode for resuming.\n\n"
+				+ jobs.map { "pid \($0.pid) · \(formatGiB($0.gib)) · \($0.command)" }.joined(separator: "\n")
 			alert.addButton(withTitle: "Stop jobs and serve")
 			alert.addButton(withTitle: "Cancel")
 			guard alert.runModal() == .alertFirstButtonReturn else { return nil }
@@ -25,7 +25,7 @@ enum Alerts {
 			let alert = NSAlert()
 			alert.alertStyle = .warning
 			alert.messageText = "Serve \(mode.displayName): quit all other apps?"
-			alert.informativeText = "Every app except Finder, BetterDisplay, Cua Driver, Orca and ServeMode is asked to quit. Apps still open after 30 seconds are force-quit, and unsaved work in them is lost.\n\n'Serve Mode Off' reopens them."
+			alert.informativeText = "Every app except Finder, BetterDisplay, Cua Driver, Orca and ServeMode is asked to quit. Apps still open after 30 seconds are force-quit, and unsaved work in them is lost.\n\nReopen Apps in ServeMode brings them back."
 			alert.addButton(withTitle: "Serve \(mode.displayName)")
 			alert.addButton(withTitle: "Cancel")
 			alert.showsSuppressionButton = true

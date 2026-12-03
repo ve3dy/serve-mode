@@ -29,11 +29,15 @@ make uninstall
 
 Log: `~/Library/Logs/serve-mode.log`.
 
-## Menu
+## Panel
 
-- Status: mode, Darkbloom (running + model count), MLX-Serve, RAM used/free, jobs using RAM.
-- **Serve Darkbloom / Serve MLX**: asks first (quits apps; "Don't ask again" available), and asks
-  to stop jobs if any hold RAM.
-- **Serve Mode Off (reopen apps)**, **Clean RAM** (shows GiB freed next to the icon), **Open Log**, **Quit**.
+Click the chip icon in the menu bar (or run `pkill -USR1 ServeMode`) to open the panel. Escape or a click
+elsewhere closes it.
 
-The icon turns green while a serve mode is on.
+- **Darkbloom / MLX-Serve**: click one to serve with it. The active one is filled. Before switching it asks
+  (other apps get quit; "Don't ask again" is available), and if jobs hold RAM it asks to stop them.
+- **Memory**: used of total, with jobs using 4 GB or more listed under the bar.
+- **Clean RAM** (shows the amount freed next to the icon), **Reopen Apps** (while serving; the server keeps
+  serving), **Open Log**, **Quit ServeMode**.
+
+The icon is a plain template image: an outlined chip when not serving, a filled chip while serving.
