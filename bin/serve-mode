@@ -1,0 +1,342 @@
+#!/bin/zsh
+# serve-mode: hand this Mac's memory to a local model server while you're away, and take it back after.
+#   serve-mode darkbloom   free memory, then make sure Darkbloom runs with every configured model loaded
+#   serve-mode mlx         free memory, stop Darkbloom (drains first), then make sure MLX-Serve answers
+#   … darkbloom|mlx --stop-jobs   also stop background jobs holding >= HEAVY_GIB of RAM (see below)
+#   serve-mode off         reopen the apps and services that serve mode closed; serving continues
+#   serve-mode status      what is serving, what is loaded, memory in use, competing jobs
+#   serve-mode status --json   the same as one JSON object (for the ServeMode menu-bar app)
+#   serve-mode clean       clean RAM without quitting anything: kill KILL_DAEMONS, drop the file cache
+#
+# Background jobs (not apps: Ergo passes, training/quantize scripts, agent experiments) holding
+# HEAVY_GIB or more make a mode command refuse to start: a server plus such a job ran this Mac out of
+# RAM and kernel-panicked it twice (2026-12-02). --stop-jobs stops them instead, script wrappers that
+# would restart them first (run_resumable.sh, chain_resume.sh, …); `off` lists them for resuming.
+#
+# Freeing memory means:
+#   1. quit every app except KEEP_APPS (and the server being started): politely first, and after
+#      QUIT_WAIT_SECS force-quit whatever is still open, so unsaved work in those apps is lost;
+#   2. kill what those apps leave behind (helpers); Orca and its terminal host are left running;
+#   3. kill the Apple daemons in KILL_DAEMONS (SIP keeps them enabled, so they come back on demand);
+#   4. drop the file cache (`purge`), so the server's free-memory check sees the room.
+# Background services (Hermes, Tailscale, ssh-agent, …) keep running: Hermes uses the local models.
+# Darkbloom only loads models at startup, so it is restarted when a configured model isn't loaded.
+# A mode command detaches from the terminal first, so it survives quitting the terminal it was typed in.
+set -u
+
+MLX_SERVE_APP=com.dalcu.mlx-core
+MLX_SERVE_URL=http://127.0.0.1:11234/v1/models
+DARKBLOOM_APP=io.darkbloom.provider
+# Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
+# display firmware before); Cua Driver lets agents drive the Mac; Orca keeps its terminals and
+# agent sessions running (and is often the terminal serve-mode is typed in); the ServeMode menu-bar
+# app is what runs serve-mode.
+KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.veedy.serve-mode-tray $DARKBLOOM_APP)
+KILL_DAEMONS=(mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd)
+# Background processes apps leave running after they quit. (Orca's are kept: Orca stays open.)
+LEFTOVER_PATTERNS=()
+STATE_DIR=$HOME/.local/state/serve-mode
+QUIT_LIST=$STATE_DIR/quit-apps
+MODE_FILE=$STATE_DIR/mode
+LOG=$HOME/Library/Logs/serve-mode.log
+DARKBLOOM=$HOME/.darkbloom/bin/darkbloom
+DARKBLOOM_CONFIG=$HOME/.config/darkbloom/provider.toml
+ASKPASS=$HOME/.local/bin/sudo-askpass
+QUIT_WAIT_SECS=30
+HEAVY_GIB=4
+STOPPED_JOBS=$STATE_DIR/stopped-jobs
+
+log() { print -r -- "$(date '+%F %T') $*" | tee -a "$LOG"; }
+
+mem_in_use() {
+	vm_stat | awk '
+		/page size of/ { ps = $8 }
+		/Pages wired down/ { w = $4 }
+		/Anonymous pages/ { a = $3 }
+		/Pages occupied by compressor/ { c = $5 }
+		/Pages free/ { f = $3 }
+		END { printf "%.1f GiB in use (wired %.1f, apps+system %.1f, compressed %.1f), %.1f GiB free\n",
+			(w+a+c)*ps/2^30, w*ps/2^30, a*ps/2^30, c*ps/2^30, f*ps/2^30 }'
+}
+
+# "GiB-in-use GiB-free", the numbers mem_in_use prints first and last.
+mem_used_free() {
+	vm_stat | awk '
+		/page size of/ { ps = $8 }
+		/Pages wired down/ { w = $4 }
+		/Anonymous pages/ { a = $3 }
+		/Pages occupied by compressor/ { c = $5 }
+		/Pages free/ { f = $3 }
+		END { printf "%.1f %.1f\n", (w+a+c)*ps/2^30, f*ps/2^30 }'
+}
+
+is_running() { [[ -n $(lsappinfo info -only pid -app "$1" 2>/dev/null) ]]; }
+
+# "bundleID<TAB>type<TAB>bundle path" for every running app with a window or menu-bar item.
+running_apps() {
+	lsappinfo list | awk '
+		function emit() { if (id != "" && (type == "Foreground" || type == "UIElement")) print id "\t" type "\t" path }
+		/^ *[0-9]+\) "/ { emit(); id = path = type = "" }
+		/^ *bundleID="/ { id = $0; sub(/^ *bundleID="/, "", id); sub(/".*/, "", id) }
+		/^ *bundle path="/ { path = $0; sub(/^ *bundle path="/, "", path); sub(/".*/, "", path) }
+		/ type="/ { type = $0; sub(/.* type="/, "", type); sub(/".*/, "", type) }
+		END { emit() }' | sort -u
+}
+
+# "bundleID<TAB>bundle path" of apps to quit: every app with a window, plus third-party menu-bar
+# apps; never macOS's own menu-bar and system agents.
+apps_to_quit() {
+	local keep=($KEEP_APPS "$@") id type bundle  # not `path`: zsh ties it to $PATH
+	running_apps | while IFS=$'\t' read -r id type bundle; do
+		(( ${keep[(Ie)$id]} )) && continue
+		[[ $type == UIElement && ( $id == com.apple.* || $bundle == /System/* || $bundle == /Library/Apple/* ) ]] && continue
+		print -r -- "$id"$'\t'"$bundle"
+	done
+}
+
+quit_apps() {
+	local -A paths
+	local id bundle
+	while IFS=$'\t' read -r id bundle; do paths[$id]=$bundle; done < <(apps_to_quit "$@")
+	# Keep apps quit by an earlier mode command that hasn't been undone, so `off` still reopens them.
+	local record=(${(k)paths})
+	[[ -f $QUIT_LIST ]] && record+=(${(f)"$(<$QUIT_LIST)"})
+	print -l -- ${(u)record:#} > "$QUIT_LIST"
+	(( ${#paths} )) || return 0
+	log "quitting: ${(k)paths}"
+	for id in ${(k)paths}; do osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1 & done
+	local deadline=$((SECONDS + QUIT_WAIT_SECS)) left=()
+	while :; do
+		left=()
+		for id in ${(k)paths}; do is_running "$id" && left+=("$id"); done
+		(( ${#left} == 0 || SECONDS >= deadline )) && break
+		sleep 1
+	done
+	if (( ${#left} )); then
+		log "force-quitting after ${QUIT_WAIT_SECS}s: ${left[*]}"
+		for id in $left; do kill_matching TERM "${paths[$id]}/"; done
+		sleep 3
+		for id in $left; do kill_matching KILL "${paths[$id]}/"; done
+	fi
+	# Helpers outside the main process (renderers, plugin hosts) that outlived their app.
+	for id in ${(k)paths}; do kill_matching KILL "${paths[$id]}/"; done
+}
+
+# Signal every process of this user whose command line starts with $2 (a path prefix).
+kill_matching() {
+	local sig=$1 prefix=$2 pids
+	pids=(${(f)"$(ps -axww -o pid=,uid=,args= | awk -v u=$UID -v p="$prefix" '$2 == u { a = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", a); if (index(a, p) == 1) print $1 }')"})
+	pids=(${pids:#})
+	(( ${#pids} )) && kill -$sig $pids 2>/dev/null
+	return 0
+}
+
+# "pid<TAB>GiB<TAB>command" of this user's processes holding >= HEAVY_GIB, except the model servers,
+# Orca and omp (agent sessions: their own kernels and jobs are listed on their own), and processes
+# inside a running app's bundle (browsers, Blender, Resolve and their helpers): quit_apps quits those.
+heavy_jobs() {
+	local pid rss args b bundles=(${(f)"$(running_apps | cut -f3)"})
+	bundles=(${bundles:#})
+	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
+		while read -r pid rss args; do
+			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
+			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
+			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
+		done
+}
+
+# Stop every heavy job, outermost script wrapper first so nothing restarts it, and record what ran.
+stop_jobs() {
+	local pid gib args p pp cmd targets=() line
+	while IFS=$'\t' read -r pid gib args; do
+		[[ -n $pid ]] || continue
+		local chain=($pid)
+		p=$pid
+		while pp=$(ps -o ppid= -p $p 2>/dev/null | tr -d ' ') && (( pp > 1 )); do
+			cmd=$(ps -o args= -p $pp)
+			[[ $cmd == (/bin/|/usr/bin/|)(ba|z|)sh\ [^-]* ]] || break  # a shell running a script
+			chain=($pp $chain)
+			p=$pp
+		done
+		line="$(date '+%F %T') ${gib} GiB, cwd $(lsof -a -p $chain[1] -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'): $(ps -o args= -p $chain[1])"
+		print -r -- "$line" >> "$STOPPED_JOBS"
+		log "stopping job ($gib GiB, pids ${chain[*]}): ${args[1,120]}"
+		targets+=($chain)
+	done < <(heavy_jobs)
+	(( ${#targets} )) || return 0
+	kill -TERM $targets 2>/dev/null
+	local deadline=$((SECONDS + 15))
+	while (( SECONDS < deadline )) && kill -0 $targets 2>/dev/null; do sleep 1; done
+	kill -KILL $targets 2>/dev/null
+	return 0
+}
+
+kill_daemons() {
+	local name killed=()
+	for name in $KILL_DAEMONS; do pkill -KILL -u $UID -x "$name" 2>/dev/null && killed+=("$name"); done
+	(( ${#killed} )) && log "killed Apple daemons (they restart on demand): ${killed[*]}"
+	return 0
+}
+
+purge_cache() {
+	SUDO_ASKPASS=$ASKPASS sudo -A purge 2>>"$LOG" && log "purged file cache" || { log "purge failed (sudo askpass)"; return 1; }
+}
+
+free_memory() {
+	quit_apps "$@"
+	local pattern
+	for pattern in $LEFTOVER_PATTERNS; do kill_matching TERM "$pattern"; done
+	kill_daemons
+	purge_cache
+}
+
+# Clean RAM while everything keeps running: no apps, servers or jobs are touched.
+clean_ram() {
+	mkdir -p "${LOG:h}"
+	local before=($(mem_used_free)) after freed rc=0
+	log "serve-mode clean: before: $(mem_in_use)"
+	kill_daemons
+	purge_cache || rc=1
+	after=($(mem_used_free))
+	log "serve-mode clean: after: $(mem_in_use)"
+	freed=$(( after[2] - before[2] )); (( freed < 0 )) && freed=0
+	log "$(printf 'serve-mode clean: freed %.1f GiB' $freed)"
+	(( rc )) && print -u2 "serve-mode clean: purge failed (sudo askpass); see $LOG"
+	return $rc
+}
+
+# The models in provider.toml's `enabled_models = [ 'a', 'b' ]`, one per line.
+configured_models() {
+	sed -nE "s/^enabled_models *= *\[(.*)\]/\1/p" "$DARKBLOOM_CONFIG" | grep -oE "'[^']+'|\"[^\"]+\"" | tr -d "'\""
+}
+
+darkbloom_running() { "$DARKBLOOM" status 2>/dev/null | grep -q '^Daemon: running'; }
+
+# Configured models that ~/.darkbloom/loaded-models.json doesn't list as loaded.
+missing_models() {
+	local loaded=$(<$HOME/.darkbloom/loaded-models.json 2>/dev/null)
+	for m in ${(f)"$(configured_models)"}; do [[ $loaded == *\"$m\"* ]] || print -r -- "$m"; done
+}
+
+mlx_serve_answering() { curl -fsS -m 3 -o /dev/null "$MLX_SERVE_URL" 2>/dev/null; }
+
+serve_darkbloom() {
+	free_memory   # MLX-Serve is quit like any other app.
+	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
+	if darkbloom_running && (( ${#missing} == 0 )); then
+		log "darkbloom already running with all models loaded"
+	elif darkbloom_running; then
+		# Startup preload is the only automatic load, and it sizes KV memory at load time,
+		# so restart (drains in-flight requests first) to load into the memory just freed.
+		log "darkbloom running without: ${missing[*]}; restarting it"
+		"$DARKBLOOM" restart </dev/null >>"$LOG" 2>&1 || log "darkbloom restart failed (see $LOG)"
+	else
+		local models=(${(f)"$(configured_models)"}) args=(); models=(${models:#})
+		for m in $models; do args+=(--model "$m"); done
+		if (( ${#args} == 0 )); then
+			log "no enabled_models in $DARKBLOOM_CONFIG; not starting darkbloom"
+		else
+			log "starting darkbloom: ${models[*]}"
+			"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
+		fi
+	fi
+}
+
+serve_mlx() {
+	if darkbloom_running; then
+		log "stopping darkbloom (drains in-flight requests first) to give MLX-Serve its memory"
+		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
+	fi
+	free_memory $MLX_SERVE_APP
+	# Opened hidden, MLX-Serve would otherwise be eligible for App Nap, which throttles its timers and I/O.
+	defaults write $MLX_SERVE_APP NSAppSleepDisabled -bool YES
+	is_running $MLX_SERVE_APP || { log "opening MLX-Serve"; open -g -b $MLX_SERVE_APP; }
+	local deadline=$((SECONDS + 60))
+	until mlx_serve_answering || (( SECONDS >= deadline )); do sleep 2; done
+	mlx_serve_answering && log "MLX-Serve answering at $MLX_SERVE_URL" \
+		|| log "MLX-Serve not answering at $MLX_SERVE_URL after 60s"
+}
+
+serve() {
+	mkdir -p "$STATE_DIR"
+	print -r -- "$MODE" > "$MODE_FILE"
+	log "serve-mode $MODE: before: $(mem_in_use)"
+	[[ ${STOP_JOBS:-} == --stop-jobs ]] && stop_jobs
+	serve_$MODE
+	log "serve-mode $MODE: after: $(mem_in_use)"
+}
+
+turn_off() {
+	local id
+	if [[ -s $QUIT_LIST ]]; then
+		for id in ${(f)"$(<$QUIT_LIST)"}; do
+			open -g -b "$id" && log "reopened $id" || log "could not reopen $id"
+		done
+	fi
+	rm -f "$QUIT_LIST" "$MODE_FILE"
+	if [[ -s $STOPPED_JOBS ]]; then
+		print "Jobs serve-mode stopped (resume them from their directory; Ergo passes resume where they left off):"
+		sed 's/^/  /' "$STOPPED_JOBS"
+		mv "$STOPPED_JOBS" "$STOPPED_JOBS.$(date +%Y%m%d-%H%M%S)"
+	fi
+	log "serve-mode off (whatever is serving keeps serving)"
+}
+
+show_status() {
+	[[ -s $MODE_FILE ]] && print "serve-mode: $(<$MODE_FILE) (\`serve-mode off\` reopens: $(tr '\n' ' ' < "$QUIT_LIST" 2>/dev/null))" \
+		|| print "serve-mode: off"
+	"$DARKBLOOM" status 2>/dev/null | grep -E '^Daemon:' | sed 's/^/Darkbloom /'
+	print "Darkbloom loaded models: $(<$HOME/.darkbloom/loaded-models.json 2>/dev/null)"
+	mlx_serve_answering && print "MLX-Serve: answering at $MLX_SERVE_URL" || print "MLX-Serve: not answering"
+	mem_in_use
+	local heavy=$(heavy_jobs)
+	[[ -n $heavy ]] && print "Jobs competing for RAM (>= ${HEAVY_GIB} GiB):\n$(print -r -- $heavy | awk -F'\t' '{printf "  pid %s  %s GiB  %s\n", $1, $2, $3}')"
+}
+
+# show_status as one JSON object; heavy_jobs as [{pid, gib, command}].
+status_json() {
+	local mode=off db=false loaded='[]' mlx=false mem=($(mem_used_free))
+	[[ -s $MODE_FILE ]] && mode=$(<$MODE_FILE)
+	if darkbloom_running; then
+		db=true
+		loaded=$(jq -c '.models // []' $HOME/.darkbloom/loaded-models.json 2>/dev/null) || loaded='[]'
+	fi
+	mlx_serve_answering && mlx=true
+	heavy_jobs | jq -Rn --arg mode "$mode" --argjson db $db --argjson loaded "${loaded:-[]}" --argjson mlx $mlx \
+		--argjson used $mem[1] --argjson free $mem[2] --argjson heavy $HEAVY_GIB '
+		{mode: $mode, darkbloom_running: $db, darkbloom_loaded_models: $loaded, mlx_answering: $mlx,
+		 mem_used_gib: $used, mem_free_gib: $free, heavy_gib: $heavy,
+		 heavy_jobs: [inputs | select(length > 0) | split("\t")
+			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
+}
+
+usage() { print -u2 "usage: serve-mode darkbloom | mlx [--stop-jobs] | off | status [--json] | clean"; exit 2; }
+
+case ${1:-} in
+	darkbloom|mlx)
+		[[ -z ${2:-} || $2 == --stop-jobs ]] || usage
+		mkdir -p "${LOG:h}" "$STATE_DIR"
+		heavy=$(heavy_jobs)
+		if [[ -n $heavy && ${2:-} != --stop-jobs ]]; then
+			print -u2 "serve-mode $1: not starting. These jobs hold RAM the server needs (a server next to jobs like these panicked this Mac):"
+			print -r -- $heavy | awk -F'\t' '{printf "  pid %s  %s GiB  %s\n", $1, $2, $3}' >&2
+			print -u2 "Wait for them to finish, or run: serve-mode $1 --stop-jobs"
+			exit 1
+		fi
+		# New session: survives the terminal that started it being quit.
+		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+			"$0" _serve "$1" ${2:-} </dev/null >/dev/null 2>&1 &!
+		print "serve-mode $1: closing apps and starting $1 in the background; log: $LOG"
+		;;
+	_serve) MODE=$2; STOP_JOBS=${3:-}; serve ;;
+	off) turn_off ;;
+	status)
+		case ${2:-} in
+			'') show_status ;;
+			--json) status_json ;;
+			*) usage ;;
+		esac
+		;;
+	clean) clean_ram ;;
+	*) usage ;;
+esac
