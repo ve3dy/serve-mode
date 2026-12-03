@@ -21,6 +21,7 @@ ps() {
 	print -r -- ' 6 1000000 python small.py'
 	print -r -- ' 7 6000000 /bin/zsh ./train.sh'
 	print -r -- ' 8 6000000 /Applications/Brave Browser Nightly.app/Contents/MacOS/Brave Browser Nightly'
+	print -r -- ' 9 190000000 /Users/veedy/.local/tensorfold/current/bin/tensorfold-native serve /Users/veedy/models/Inkling-2-Small'
 }
 
 got=$(heavy_jobs | cut -f1 | tr '\n' ' ')

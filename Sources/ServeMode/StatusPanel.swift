@@ -139,6 +139,9 @@ struct PanelView: View {
 			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")),
 			             detail: status.map { $0.mlx_answering ? "Answering" : "Stopped" } ?? "–",
 			             active: mode == .mlx, enabled: idle && status != nil) { perform(.serve(.mlx)) }
+			ServerToggle(title: "TensorFold", icon: AnyView(AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")),
+			             detail: status.map { $0.tensorfold_serving ? "Answering" : ($0.tensorfold_running ? "Ready" : "Stopped") } ?? "–",
+			             active: mode == .tensorfold, enabled: idle && status != nil) { perform(.serve(.tensorfold)) }
 
 			PanelDivider()
 			if let status { MemoryGauge(status: status) }
@@ -149,7 +152,7 @@ struct PanelView: View {
 			if mode != .off {
 				// `serve-mode off` ends serve mode only: the server keeps serving.
 				ActionRow(title: "Reopen Apps", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
-					.help("Ends serve mode and reopens the apps it closed. \(mode == .mlx ? "MLX-Serve" : "Darkbloom") keeps serving.")
+					.help("Ends serve mode and reopens the apps it closed. \(mode == .mlx ? "MLX-Serve" : mode.displayName) keeps serving.")
 			}
 			ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
 			PanelDivider()
@@ -182,7 +185,13 @@ struct PanelView: View {
 	/// "Optimized · MLX" only when the mode's server is actually up; a stale mode says so.
 	private func headerState(mode: ServeModeKind) -> String {
 		guard mode != .off else { return "Not optimized" }
-		let up = mode == .mlx ? controller.status?.mlx_answering : controller.status?.darkbloom_running
+		let up: Bool?
+		switch mode {
+		case .mlx: up = controller.status?.mlx_answering
+		case .darkbloom: up = controller.status?.darkbloom_running
+		case .tensorfold: up = controller.status.map { $0.tensorfold_serving || $0.tensorfold_running }
+		case .off: up = nil
+		}
 		return up == false ? "Optimized · \(mode.displayName) stopped" : "Optimized · \(mode.displayName)"
 	}
 }
