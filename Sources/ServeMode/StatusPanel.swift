@@ -32,10 +32,11 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 			popover.setValue(true, forKey: "shouldHideAnchor")
 		}
 
+		statusItem.autosaveName = "ServeModeStatusItem"
 		if let button = statusItem.button {
 			button.target = self
 			button.action = #selector(toggle)
-			button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+			button.sendAction(on: [.leftMouseDown, .rightMouseDown])
 			button.imagePosition = .imageLeading
 		}
 		controller.onChange = { [weak self] in
@@ -68,15 +69,25 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	}
 
 	@objc private func toggle() {
-		popover.isShown ? popover.performClose(nil) : show()
+		if popover.isShown && popover.contentViewController?.view.window?.isVisible == true {
+			popover.performClose(nil)
+		} else {
+			if popover.isShown { popover.performClose(nil) }
+			show()
+		}
 	}
 
 	private func show() {
-		guard let button = statusItem.button, !popover.isShown else { return }
+		guard let button = statusItem.button else { return }
 		controller.refresh()
-		// Active app, so the rows get hover and keyboard (Escape) like a menu's.
-		NSApp.activate(ignoringOtherApps: true)
+		// Show before activating so .transient doesn't race with another UIElement app (e.g. MLX-Serve)
+		// yielding focus, then lift the popover window to popUpMenu level and make it key.
 		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+		NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+		if let win = popover.contentViewController?.view.window {
+			win.level = .popUpMenu
+			win.makeKeyAndOrderFront(nil)
+		}
 		button.highlight(true)
 	}
 

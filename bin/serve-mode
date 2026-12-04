@@ -32,6 +32,7 @@ MLX_SERVE_URL=http://127.0.0.1:11234/v1/models
 TENSORFOLD_APP=dev.tensorfold.studio
 TENSORFOLD_URL=http://127.0.0.1:11235/v1/models
 SUSHI_BIN=${SUSHI_BIN:-/opt/homebrew/bin/sushi}
+SUSHIBAR_BIN=${SUSHIBAR_BIN:-/opt/homebrew/bin/sushibar}
 SUSHI_URL=http://127.0.0.1:12345/v1/models
 SUSHI_LOG=$HOME/Library/Logs/sushi.log
 DARKBLOOM_APP=io.darkbloom.provider
@@ -40,7 +41,7 @@ DARKBLOOM_APP=io.darkbloom.provider
 # and agent sessions running (force-quitting a terminal kills every job in it, and one is often the
 # terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
 KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.mitchellh.ghostty
-           com.veedy.serve-mode-tray $DARKBLOOM_APP)
+           com.veedy.serve-mode-tray)
 KILL_DAEMONS=(mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd homed homeenergyd)
 # Background processes apps leave running after they quit. (Orca's are kept: Orca stays open.)
 LEFTOVER_PATTERNS=()
@@ -162,7 +163,7 @@ heavy_jobs() {
 	bundles=(${bundles:#})
 	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
 		while read -r pid rss args; do
-			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
+			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
 			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
 			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
 		done
@@ -252,16 +253,42 @@ tensorfold_running() {
 	is_running $TENSORFOLD_APP || tensorfold_serving
 }
 
-stop_tensorfold_cli() {
-	local pids=(${(f)"$(pgrep -u $UID -f 'tensorfold-native.* serve ' 2>/dev/null)"})
+kill_pids_graceful() {
+	local label=$1; shift
+	local pids=($@)
 	pids=(${pids:#})
 	(( ${#pids} )) || return 0
-	log "stopping standalone tensorfold-native serve (pids ${pids[*]})"
+	log "stopping $label (pids ${pids[*]})"
 	kill -TERM $pids 2>/dev/null
-	local deadline=$((SECONDS + 15))
+	local deadline=$((SECONDS + 10))
 	while (( SECONDS < deadline )) && kill -0 $pids 2>/dev/null; do sleep 1; done
 	kill -KILL $pids 2>/dev/null
 	return 0
+}
+
+stop_darkbloom() {
+	if darkbloom_running; then
+		log "stopping darkbloom daemon"
+		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 &
+		local spid=$! deadline=$((SECONDS + 15))
+		while (( SECONDS < deadline )) && kill -0 $spid 2>/dev/null; do sleep 1; done
+		kill -KILL $spid 2>/dev/null || true
+	fi
+	quit_single_app $DARKBLOOM_APP
+	local pids=(${(f)"$(pgrep -u $UID -f '/\.darkbloom/bin/darkbloom' 2>/dev/null)"})
+	kill_pids_graceful "lingering darkbloom daemon" $pids
+}
+
+stop_mlx() {
+	quit_single_app $MLX_SERVE_APP
+	local pids=(${(f)"$(pgrep -u $UID -f '(MLX-Serve\.app|MLXCore|(^|/)mlx-serve([[:space:]]|$))' 2>/dev/null)"})
+	kill_pids_graceful "lingering MLX-Serve runner" $pids
+}
+
+stop_tensorfold() {
+	quit_single_app $TENSORFOLD_APP
+	local pids=(${(f)"$(pgrep -u $UID -f '(TensorFold\.app|(^|/)tensorfold-native([[:space:]]|$))' 2>/dev/null)"})
+	kill_pids_graceful "lingering TensorFold runner" $pids
 }
 
 sushi_answering() { curl -fsS -m 2 -o /dev/null "$SUSHI_URL" 2>/dev/null; }
@@ -273,41 +300,45 @@ sushi_running() {
 
 stop_sushi() {
 	local pids=(${(f)"$(pgrep -u $UID -f '(^|/)sushi([[:space:]]+serve|[[:space:]]+--serve|[[:space:]]+run)([[:space:]]|$)' 2>/dev/null)"})
-	pids=(${pids:#})
-	(( ${#pids} )) || return 0
-	log "stopping sushi server (pids ${pids[*]})"
-	kill -TERM $pids 2>/dev/null
-	local deadline=$((SECONDS + 15))
-	while (( SECONDS < deadline )) && kill -0 $pids 2>/dev/null; do sleep 1; done
-	kill -KILL $pids 2>/dev/null
-	return 0
+	kill_pids_graceful "sushi server" $pids
+	local bpids=(${(f)"$(pgrep -u $UID -x sushibar 2>/dev/null)"})
+	kill_pids_graceful "sushibar tray" $bpids
 }
 
 start_sushi() {
 	if sushi_answering; then
 		log "Sushi already answering at $SUSHI_URL"
-		return 0
+	else
+		local bin=$SUSHI_BIN
+		[[ -x $bin ]] || bin=$(command -v sushi 2>/dev/null || true)
+		if [[ -z $bin || ! -x $bin ]]; then
+			log "sushi binary not found ($SUSHI_BIN); install with: brew install beamivalice/tap/sushi"
+			return 1
+		fi
+		mkdir -p "${SUSHI_LOG:h}"
+		log "starting Sushi server ($bin serve); log: $SUSHI_LOG"
+		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+			"$bin" serve </dev/null >>"$SUSHI_LOG" 2>&1 &!
+		local deadline=$((SECONDS + 30))
+		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
+		sushi_answering && log "Sushi answering at $SUSHI_URL" \
+			|| log "Sushi not answering at $SUSHI_URL after 30s (see $SUSHI_LOG)"
 	fi
-	local bin=$SUSHI_BIN
-	[[ -x $bin ]] || bin=$(command -v sushi 2>/dev/null || true)
-	if [[ -z $bin || ! -x $bin ]]; then
-		log "sushi binary not found ($SUSHI_BIN); install with: brew install beamivalice/tap/sushi"
-		return 1
+	if ! pgrep -u $UID -x sushibar >/dev/null 2>&1; then
+		local bar=$SUSHIBAR_BIN
+		[[ -x $bar ]] || bar=$(command -v sushibar 2>/dev/null || true)
+		if [[ -n $bar && -x $bar ]]; then
+			log "starting sushibar tray"
+			"$bar" </dev/null >>"$SUSHI_LOG" 2>&1 || true
+		fi
 	fi
-	mkdir -p "${SUSHI_LOG:h}"
-	log "starting Sushi server ($bin serve); log: $SUSHI_LOG"
-	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-		"$bin" serve </dev/null >>"$SUSHI_LOG" 2>&1 &!
-	local deadline=$((SECONDS + 30))
-	until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
-	sushi_answering && log "Sushi answering at $SUSHI_URL" \
-		|| log "Sushi not answering at $SUSHI_URL after 30s (see $SUSHI_LOG)"
 }
 
 serve_darkbloom() {
-	stop_tensorfold_cli
+	stop_mlx
+	stop_tensorfold
 	stop_sushi
-	free_memory   # MLX-Serve and TensorFold.app are quit like any other app.
+	free_memory $DARKBLOOM_APP
 	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
 	if darkbloom_running && (( ${#missing} == 0 )); then
 		log "darkbloom already running with all models loaded"
@@ -409,33 +440,26 @@ start_tensorfold_tray() {
 }
 
 serve_mlx() {
-	if darkbloom_running; then
-		log "stopping darkbloom (drains in-flight requests first) to give MLX-Serve its memory"
-		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
-	fi
-	stop_tensorfold_cli
+	stop_darkbloom
+	stop_tensorfold
 	stop_sushi
 	free_memory $MLX_SERVE_APP
 	start_mlx_tray
 }
 
 serve_tensorfold() {
-	if darkbloom_running; then
-		log "stopping darkbloom (drains in-flight requests first) to give TensorFold its memory"
-		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
-	fi
+	stop_darkbloom
+	stop_mlx
 	stop_sushi
-	free_memory $TENSORFOLD_APP   # MLX-Serve is quit like any other app.
+	free_memory $TENSORFOLD_APP
 	start_tensorfold_tray
 }
 
 serve_sushi() {
-	if darkbloom_running; then
-		log "stopping darkbloom (drains in-flight requests first) to give Sushi its memory"
-		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
-	fi
-	stop_tensorfold_cli
-	free_memory   # MLX-Serve and TensorFold.app are quit like any other app.
+	stop_darkbloom
+	stop_mlx
+	stop_tensorfold
+	free_memory
 	start_sushi
 }
 
@@ -444,39 +468,27 @@ restore_mode() {
 	log "serve-mode restore $mode: starting in background/tray"
 	case $mode in
 		mlx)
-			if darkbloom_running; then
-				log "stopping darkbloom to restore MLX-Serve"
-				"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
-			fi
-			stop_tensorfold_cli
+			stop_darkbloom
+			stop_tensorfold
 			stop_sushi
-			quit_single_app $TENSORFOLD_APP
 			start_mlx_tray
 			;;
 		tensorfold)
-			if darkbloom_running; then
-				log "stopping darkbloom to restore TensorFold"
-				"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
-			fi
+			stop_darkbloom
+			stop_mlx
 			stop_sushi
-			quit_single_app $MLX_SERVE_APP
 			start_tensorfold_tray
 			;;
 		sushi)
-			if darkbloom_running; then
-				log "stopping darkbloom to restore Sushi"
-				"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
-			fi
-			stop_tensorfold_cli
-			quit_single_app $MLX_SERVE_APP
-			quit_single_app $TENSORFOLD_APP
+			stop_darkbloom
+			stop_mlx
+			stop_tensorfold
 			start_sushi
 			;;
 		darkbloom)
-			stop_tensorfold_cli
+			stop_mlx
+			stop_tensorfold
 			stop_sushi
-			quit_single_app $MLX_SERVE_APP
-			quit_single_app $TENSORFOLD_APP
 			if darkbloom_running; then
 				log "darkbloom already running in background"
 			else
