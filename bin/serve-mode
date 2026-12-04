@@ -259,10 +259,10 @@ kill_pids_graceful() {
 	pids=(${pids:#})
 	(( ${#pids} )) || return 0
 	log "stopping $label (pids ${pids[*]})"
-	kill -TERM $pids 2>/dev/null
+	kill -TERM $pids 2>/dev/null || true
 	local deadline=$((SECONDS + 10))
 	while (( SECONDS < deadline )) && kill -0 $pids 2>/dev/null; do sleep 1; done
-	kill -KILL $pids 2>/dev/null
+	kill -KILL $pids 2>/dev/null || true
 	return 0
 }
 
