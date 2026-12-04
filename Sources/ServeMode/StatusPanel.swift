@@ -142,6 +142,9 @@ struct PanelView: View {
 			ServerToggle(title: "TensorFold", icon: AnyView(AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")),
 			             detail: status.map { $0.tensorfold_serving ? "Answering" : ($0.tensorfold_running ? "Ready" : "Stopped") } ?? "–",
 			             active: mode == .tensorfold, enabled: idle && status != nil) { perform(.serve(.tensorfold)) }
+			ServerToggle(title: "Sushi", icon: AnyView(SushiIcon()),
+			             detail: status.map { $0.sushi_answering ? "Answering" : ($0.sushi_running ? "Starting" : "Stopped") } ?? "–",
+			             active: mode == .sushi, enabled: idle && status != nil) { perform(.serve(.sushi)) }
 
 			PanelDivider()
 			if let status { MemoryGauge(status: status) }
@@ -190,6 +193,7 @@ struct PanelView: View {
 		case .mlx: up = controller.status?.mlx_answering
 		case .darkbloom: up = controller.status?.darkbloom_running
 		case .tensorfold: up = controller.status.map { $0.tensorfold_serving || $0.tensorfold_running }
+		case .sushi: up = controller.status.map { $0.sushi_answering || $0.sushi_running }
 		case .off: up = nil
 		}
 		return up == false ? "Optimized · \(mode.displayName) stopped" : "Optimized · \(mode.displayName)"
@@ -246,6 +250,29 @@ private struct AppIcon: View {
 				.aspectRatio(contentMode: .fit)
 		} else {
 			Image(systemName: fallbackSymbol).font(.system(size: 15))
+		}
+	}
+}
+
+/// Sushi ships as a CLI binary (`sushi` / `sushibar`), so draw a clean macOS squircle tile matching DarkbloomIcon.
+private struct SushiIcon: View {
+	var body: some View {
+		GeometryReader { geo in
+			let side = geo.size.width * 0.8
+			ZStack {
+				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+					.fill(Color(red: 0.11, green: 0.12, blue: 0.15))
+					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+				// Stylized maki roll: nori ring, rice, salmon core
+				Circle()
+					.fill(Color.white)
+					.frame(width: side * 0.60, height: side * 0.60)
+				Circle()
+					.fill(Color(red: 0.96, green: 0.42, blue: 0.34))
+					.frame(width: side * 0.30, height: side * 0.30)
+			}
+			.frame(width: side, height: side)
+			.position(x: geo.size.width / 2, y: geo.size.height / 2)
 		}
 	}
 }

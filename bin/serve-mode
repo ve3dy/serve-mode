@@ -1,9 +1,11 @@
 #!/bin/zsh
 # serve-mode: hand this Mac's memory to a local model server while you're away, and take it back after.
 #   serve-mode darkbloom   free memory, then make sure Darkbloom runs with every configured model loaded
-#   serve-mode mlx         free memory, stop Darkbloom & TensorFold, then make sure MLX-Serve answers
-#   serve-mode tensorfold  free memory, stop Darkbloom & MLX-Serve, then open TensorFold Studio
-#   … darkbloom|mlx|tensorfold --stop-jobs   also stop background jobs holding >= HEAVY_GIB of RAM (see below)
+#   serve-mode mlx         free memory, stop other servers, then start MLX-Serve (tray only)
+#   serve-mode tensorfold  free memory, stop other servers, then start TensorFold (tray only)
+#   serve-mode sushi       free memory, stop other servers, then start Sushi server (127.0.0.1:12345)
+#   … darkbloom|mlx|tensorfold|sushi --stop-jobs   also stop background jobs holding >= HEAVY_GIB of RAM (see below)
+#   serve-mode restore [--force]  on boot, restore the previously selected serve mode in background/tray
 #   serve-mode off         reopen the apps and services that serve mode closed; serving continues
 #   serve-mode status      what is serving, what is loaded, memory in use, competing jobs
 #   serve-mode status --json   the same as one JSON object (for the ServeMode menu-bar app)
@@ -29,6 +31,9 @@ MLX_SERVE_APP=com.dalcu.mlx-core
 MLX_SERVE_URL=http://127.0.0.1:11234/v1/models
 TENSORFOLD_APP=dev.tensorfold.studio
 TENSORFOLD_URL=http://127.0.0.1:11235/v1/models
+SUSHI_BIN=${SUSHI_BIN:-/opt/homebrew/bin/sushi}
+SUSHI_URL=http://127.0.0.1:12345/v1/models
+SUSHI_LOG=$HOME/Library/Logs/sushi.log
 DARKBLOOM_APP=io.darkbloom.provider
 # Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
 # display firmware before); Cua Driver lets agents drive the Mac; Orca and Ghostty keep their terminals
@@ -36,12 +41,13 @@ DARKBLOOM_APP=io.darkbloom.provider
 # terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
 KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.mitchellh.ghostty
            com.veedy.serve-mode-tray $DARKBLOOM_APP)
-KILL_DAEMONS=(mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd)
+KILL_DAEMONS=(mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd homed homeenergyd)
 # Background processes apps leave running after they quit. (Orca's are kept: Orca stays open.)
 LEFTOVER_PATTERNS=()
 STATE_DIR=$HOME/.local/state/serve-mode
 QUIT_LIST=$STATE_DIR/quit-apps
 MODE_FILE=$STATE_DIR/mode
+BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
 LOG=$HOME/Library/Logs/serve-mode.log
 DARKBLOOM=$HOME/.darkbloom/bin/darkbloom
 DARKBLOOM_CONFIG=$HOME/.config/darkbloom/provider.toml
@@ -156,7 +162,7 @@ heavy_jobs() {
 	bundles=(${bundles:#})
 	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
 		while read -r pid rss args; do
-			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
+			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
 			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
 			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
 		done
@@ -258,8 +264,49 @@ stop_tensorfold_cli() {
 	return 0
 }
 
+sushi_answering() { curl -fsS -m 2 -o /dev/null "$SUSHI_URL" 2>/dev/null; }
+
+sushi_running() {
+	sushi_answering \
+		|| pgrep -u $UID -f '(^|/)sushi([[:space:]]+serve|[[:space:]]+--serve|[[:space:]]+run)([[:space:]]|$)' >/dev/null 2>&1
+}
+
+stop_sushi() {
+	local pids=(${(f)"$(pgrep -u $UID -f '(^|/)sushi([[:space:]]+serve|[[:space:]]+--serve|[[:space:]]+run)([[:space:]]|$)' 2>/dev/null)"})
+	pids=(${pids:#})
+	(( ${#pids} )) || return 0
+	log "stopping sushi server (pids ${pids[*]})"
+	kill -TERM $pids 2>/dev/null
+	local deadline=$((SECONDS + 15))
+	while (( SECONDS < deadline )) && kill -0 $pids 2>/dev/null; do sleep 1; done
+	kill -KILL $pids 2>/dev/null
+	return 0
+}
+
+start_sushi() {
+	if sushi_answering; then
+		log "Sushi already answering at $SUSHI_URL"
+		return 0
+	fi
+	local bin=$SUSHI_BIN
+	[[ -x $bin ]] || bin=$(command -v sushi 2>/dev/null || true)
+	if [[ -z $bin || ! -x $bin ]]; then
+		log "sushi binary not found ($SUSHI_BIN); install with: brew install beamivalice/tap/sushi"
+		return 1
+	fi
+	mkdir -p "${SUSHI_LOG:h}"
+	log "starting Sushi server ($bin serve); log: $SUSHI_LOG"
+	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+		"$bin" serve </dev/null >>"$SUSHI_LOG" 2>&1 &!
+	local deadline=$((SECONDS + 30))
+	until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
+	sushi_answering && log "Sushi answering at $SUSHI_URL" \
+		|| log "Sushi not answering at $SUSHI_URL after 30s (see $SUSHI_LOG)"
+}
+
 serve_darkbloom() {
 	stop_tensorfold_cli
+	stop_sushi
 	free_memory   # MLX-Serve and TensorFold.app are quit like any other app.
 	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
 	if darkbloom_running && (( ${#missing} == 0 )); then
@@ -281,20 +328,95 @@ serve_darkbloom() {
 	fi
 }
 
+# Close any window an app auto-opens on launch so it stays menu-bar / tray-only.
+# Polls briefly because SwiftUI / Electron windows appear a moment after `open` returns.
+close_app_windows() {
+	local bundle=$1 deadline=$((SECONDS + 10)) closed=0 count err
+	while (( SECONDS < deadline )); do
+		err=$(osascript -e "tell application \"System Events\"
+			set procs to every process whose bundle identifier is \"$bundle\"
+			if (count of procs) is 0 then return -1
+			set p to item 1 of procs
+			set n to count of windows of p
+			repeat with w in (windows of p)
+				try
+					click (first button of w whose subrole is \"AXCloseButton\")
+				end try
+			end repeat
+			return n
+		end tell" 2>&1)
+		if [[ $err =~ ^-?[0-9]+$ ]]; then
+			count=$err
+		else
+			log "could not close auto-opened window for $bundle: $err (allow ServeMode in System Settings > Privacy & Security > Accessibility)"
+			return 0
+		fi
+		if (( count > 0 )); then
+			closed=1
+			sleep 0.5
+		elif (( closed )); then
+			break
+		else
+			sleep 0.5
+		fi
+	done
+	(( closed )) && log "closed auto-opened window(s) for $bundle (tray-only)"
+	return 0
+}
+
+quit_single_app() {
+	local id=$1 bundle
+	is_running "$id" || return 0
+	bundle=$(lsappinfo info -only bundlepath -app "$id" 2>/dev/null | sed -nE 's/^.*"([^"]+)".*$/\1/p')
+	log "quitting $id"
+	osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1
+	local deadline=$((SECONDS + 15))
+	while (( SECONDS < deadline )) && is_running "$id"; do sleep 1; done
+	if is_running "$id" && [[ -n $bundle ]]; then
+		kill_matching TERM "$bundle/"
+		sleep 2
+		kill_matching KILL "$bundle/"
+	fi
+	return 0
+}
+
+start_mlx_tray() {
+	# Opened hidden, MLX-Serve would otherwise be eligible for App Nap, which throttles its timers and I/O.
+	defaults write $MLX_SERVE_APP NSAppSleepDisabled -bool YES
+	if ! is_running $MLX_SERVE_APP; then
+		log "opening MLX-Serve (tray only)"
+		open -g -j -b $MLX_SERVE_APP
+		close_app_windows $MLX_SERVE_APP
+	else
+		log "MLX-Serve already running"
+	fi
+	local deadline=$((SECONDS + 60))
+	until mlx_serve_answering || (( SECONDS >= deadline )); do sleep 2; done
+	mlx_serve_answering && log "MLX-Serve answering at $MLX_SERVE_URL" \
+		|| log "MLX-Serve not answering at $MLX_SERVE_URL after 60s"
+}
+
+start_tensorfold_tray() {
+	defaults write $TENSORFOLD_APP NSAppSleepDisabled -bool YES
+	if tensorfold_serving; then
+		log "TensorFold engine already serving"
+	elif ! is_running $TENSORFOLD_APP; then
+		log "opening TensorFold Studio (tray only)"
+		open -g -j -b $TENSORFOLD_APP
+	else
+		log "TensorFold Studio already running"
+	fi
+}
+
 serve_mlx() {
 	if darkbloom_running; then
 		log "stopping darkbloom (drains in-flight requests first) to give MLX-Serve its memory"
 		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
 	fi
 	stop_tensorfold_cli
+	stop_sushi
 	free_memory $MLX_SERVE_APP
-	# Opened hidden, MLX-Serve would otherwise be eligible for App Nap, which throttles its timers and I/O.
-	defaults write $MLX_SERVE_APP NSAppSleepDisabled -bool YES
-	is_running $MLX_SERVE_APP || { log "opening MLX-Serve"; open -g -b $MLX_SERVE_APP; }
-	local deadline=$((SECONDS + 60))
-	until mlx_serve_answering || (( SECONDS >= deadline )); do sleep 2; done
-	mlx_serve_answering && log "MLX-Serve answering at $MLX_SERVE_URL" \
-		|| log "MLX-Serve not answering at $MLX_SERVE_URL after 60s"
+	start_mlx_tray
 }
 
 serve_tensorfold() {
@@ -302,21 +424,81 @@ serve_tensorfold() {
 		log "stopping darkbloom (drains in-flight requests first) to give TensorFold its memory"
 		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
 	fi
+	stop_sushi
 	free_memory $TENSORFOLD_APP   # MLX-Serve is quit like any other app.
-	defaults write $TENSORFOLD_APP NSAppSleepDisabled -bool YES
-	if tensorfold_serving; then
-		log "TensorFold engine already serving"
-	elif ! is_running $TENSORFOLD_APP; then
-		log "opening TensorFold Studio"
-		open -b $TENSORFOLD_APP
-	else
-		log "TensorFold Studio already open"
+	start_tensorfold_tray
+}
+
+serve_sushi() {
+	if darkbloom_running; then
+		log "stopping darkbloom (drains in-flight requests first) to give Sushi its memory"
+		"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
 	fi
+	stop_tensorfold_cli
+	free_memory   # MLX-Serve and TensorFold.app are quit like any other app.
+	start_sushi
+}
+
+restore_mode() {
+	local mode=$1
+	log "serve-mode restore $mode: starting in background/tray"
+	case $mode in
+		mlx)
+			if darkbloom_running; then
+				log "stopping darkbloom to restore MLX-Serve"
+				"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
+			fi
+			stop_tensorfold_cli
+			stop_sushi
+			quit_single_app $TENSORFOLD_APP
+			start_mlx_tray
+			;;
+		tensorfold)
+			if darkbloom_running; then
+				log "stopping darkbloom to restore TensorFold"
+				"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
+			fi
+			stop_sushi
+			quit_single_app $MLX_SERVE_APP
+			start_tensorfold_tray
+			;;
+		sushi)
+			if darkbloom_running; then
+				log "stopping darkbloom to restore Sushi"
+				"$DARKBLOOM" stop </dev/null >>"$LOG" 2>&1 || log "darkbloom stop failed (see $LOG)"
+			fi
+			stop_tensorfold_cli
+			quit_single_app $MLX_SERVE_APP
+			quit_single_app $TENSORFOLD_APP
+			start_sushi
+			;;
+		darkbloom)
+			stop_tensorfold_cli
+			stop_sushi
+			quit_single_app $MLX_SERVE_APP
+			quit_single_app $TENSORFOLD_APP
+			if darkbloom_running; then
+				log "darkbloom already running in background"
+			else
+				local models=(${(f)"$(configured_models)"}) args=(); models=(${models:#})
+				for m in $models; do args+=(--model "$m"); done
+				if (( ${#args} == 0 )); then
+					log "no enabled_models in $DARKBLOOM_CONFIG; not starting darkbloom"
+				else
+					log "starting darkbloom in background: ${models[*]}"
+					"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
+				fi
+			fi
+			;;
+	esac
+	log "serve-mode restore $mode: done ($(mem_in_use))"
 }
 
 serve() {
 	mkdir -p "$STATE_DIR"
 	print -r -- "$MODE" > "$MODE_FILE"
+	local boot_id=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
+	[[ -n $boot_id ]] && print -r -- "$boot_id" > "$BOOT_RESTORED_FILE"
 	log "serve-mode $MODE: before: $(mem_in_use)"
 	[[ ${STOP_JOBS:-} == --stop-jobs ]] && stop_jobs
 	serve_$MODE
@@ -358,6 +540,13 @@ show_status() {
 	else
 		print "TensorFold: stopped"
 	fi
+	if sushi_answering; then
+		print "Sushi: answering at $SUSHI_URL"
+	elif sushi_running; then
+		print "Sushi: starting"
+	else
+		print "Sushi: stopped"
+	fi
 	mem_in_use
 	local heavy=$(heavy_jobs)
 	[[ -n $heavy ]] && print "Jobs competing for RAM (>= ${HEAVY_GIB} GiB):\n$(print -r -- $heavy | awk -F'\t' '{printf "  pid %s  %s GiB  %s\n", $1, $2, $3}')"
@@ -366,7 +555,7 @@ show_status() {
 
 # show_status as one JSON object; heavy_jobs as [{pid, gib, command}].
 status_json() {
-	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false mem=($(mem_used_free))
+	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false mem=($(mem_used_free))
 	[[ -s $MODE_FILE ]] && mode=$(<$MODE_FILE)
 	if darkbloom_running; then
 		db=true
@@ -375,20 +564,24 @@ status_json() {
 	mlx_serve_answering && mlx=true
 	tensorfold_serving && tf_srv=true
 	(is_running $TENSORFOLD_APP || [[ $tf_srv == true ]]) && tf_run=true
+	sushi_answering && sushi_ans=true
+	(sushi_running || [[ $sushi_ans == true ]]) && sushi_run=true
 	heavy_jobs | jq -Rn --arg mode "$mode" --argjson db $db --argjson loaded "${loaded:-[]}" --argjson mlx $mlx \
 		--argjson tf_run $tf_run --argjson tf_srv $tf_srv \
+		--argjson sushi_run $sushi_run --argjson sushi_ans $sushi_ans \
 		--argjson used $mem[1] --argjson free $mem[2] --argjson heavy $HEAVY_GIB '
 		{mode: $mode, darkbloom_running: $db, darkbloom_loaded_models: $loaded, mlx_answering: $mlx,
 		 tensorfold_running: $tf_run, tensorfold_serving: $tf_srv,
+		 sushi_running: $sushi_run, sushi_answering: $sushi_ans,
 		 mem_used_gib: $used, mem_free_gib: $free, heavy_gib: $heavy,
 		 heavy_jobs: [inputs | select(length > 0) | split("\t")
 			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
 }
 
-usage() { print -u2 "usage: serve-mode darkbloom | mlx | tensorfold [--stop-jobs] | off | status [--json] | clean"; exit 2; }
+usage() { print -u2 "usage: serve-mode darkbloom | mlx | tensorfold | sushi [--stop-jobs] | restore [--force] | off | status [--json] | clean"; exit 2; }
 
 case ${1:-} in
-	darkbloom|mlx|tensorfold)
+	darkbloom|mlx|tensorfold|sushi)
 		[[ -z ${2:-} || $2 == --stop-jobs ]] || usage
 		mkdir -p "${LOG:h}" "$STATE_DIR"
 		heavy=$(heavy_jobs)
@@ -404,6 +597,28 @@ case ${1:-} in
 		print "serve-mode $1: closing apps and starting $1 in the background; log: $LOG"
 		;;
 	_serve) trim_log; MODE=$2; STOP_JOBS=${3:-}; serve ;;
+	restore)
+		[[ -z ${2:-} || $2 == --force ]] || usage
+		[[ -s $MODE_FILE ]] || exit 0
+		saved_mode=$(<$MODE_FILE)
+		[[ $saved_mode == (darkbloom|mlx|tensorfold|sushi) ]] || exit 0
+		mkdir -p "${LOG:h}" "$STATE_DIR"
+		boot_id=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
+		if [[ ${2:-} != --force && -n $boot_id && -f $BOOT_RESTORED_FILE && $(<$BOOT_RESTORED_FILE) == $boot_id ]]; then
+			exit 0
+		fi
+		[[ -n $boot_id ]] && print -r -- "$boot_id" > "$BOOT_RESTORED_FILE"
+		heavy=$(heavy_jobs)
+		if [[ -n $heavy ]]; then
+			trim_log
+			log "serve-mode restore $saved_mode: skipped (heavy jobs >= ${HEAVY_GIB} GiB already running)"
+			exit 0
+		fi
+		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+			"$0" _restore "$saved_mode" </dev/null >/dev/null 2>&1 &!
+		print "serve-mode restore $saved_mode: starting in background/tray; log: $LOG"
+		;;
+	_restore) trim_log; restore_mode "$2" ;;
 	off) trim_log; turn_off ;;
 	status)
 		case ${2:-} in

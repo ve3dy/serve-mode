@@ -15,13 +15,14 @@ struct HeavyJob: Decodable, Equatable {
 }
 
 enum ServeModeKind: String {
-	case darkbloom, mlx, tensorfold, off
+	case darkbloom, mlx, tensorfold, sushi, off
 
 	var displayName: String {
 		switch self {
 		case .darkbloom: return "Darkbloom"
 		case .mlx: return "MLX"
 		case .tensorfold: return "TensorFold"
+		case .sushi: return "Sushi"
 		case .off: return "Off"
 		}
 	}
@@ -34,6 +35,8 @@ struct Status: Decodable, Equatable {
 	let mlx_answering: Bool
 	let tensorfold_running: Bool
 	let tensorfold_serving: Bool
+	let sushi_running: Bool
+	let sushi_answering: Bool
 	let mem_used_gib: Double
 	let mem_free_gib: Double
 	let heavy_gib: Double
