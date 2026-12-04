@@ -14,10 +14,11 @@ SOURCES   := $(wildcard Sources/ServeMode/*.swift)
 
 build: $(BUILD_BIN)
 
-$(BUILD_BIN): $(SOURCES) Resources/Info.plist Makefile
+$(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Makefile
 	rm -rf $(BUILD_APP)
-	mkdir -p $(BUILD_APP)/Contents/MacOS
+	mkdir -p $(BUILD_APP)/Contents/MacOS $(BUILD_APP)/Contents/Resources
 	cp Resources/Info.plist $(BUILD_APP)/Contents/Info.plist
+	cp Resources/AppIcon.icns $(BUILD_APP)/Contents/Resources/AppIcon.icns
 	swiftc -O -swift-version 5 -target arm64-apple-macos15 -o $@ $(SOURCES)
 	codesign --force --sign - $(BUILD_APP)
 

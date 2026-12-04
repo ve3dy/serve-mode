@@ -6,6 +6,8 @@
 	<string>Serve Mode</string>
 	<key>CFBundleExecutable</key>
 	<string>ServeMode</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.veedy.serve-mode-tray</string>
 	<key>CFBundleName</key>
