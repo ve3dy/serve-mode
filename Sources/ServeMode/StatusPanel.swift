@@ -83,7 +83,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		// Show before activating so .transient doesn't race with another UIElement app (e.g. MLX-Serve)
 		// yielding focus, then lift the popover window to popUpMenu level and make it key.
 		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-		NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+		NSRunningApplication.current.activate()
 		if let win = popover.contentViewController?.view.window {
 			win.level = .popUpMenu
 			win.makeKeyAndOrderFront(nil)
@@ -99,6 +99,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		popover.performClose(nil)
 		switch action {
 		case .serve(let mode): controller.serve(mode)
+		case .stopServers: controller.stopServers()
 		case .reopenApps: controller.turnOff()
 		case .cleanRAM: controller.cleanRAM()
 		case .openLog: controller.openLog()
@@ -110,7 +111,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case serve(ServeModeKind), reopenApps, cleanRAM, openLog, quit
+	case serve(ServeModeKind), stopServers, reopenApps, cleanRAM, openLog, quit
 }
 
 @MainActor
@@ -151,18 +152,30 @@ struct PanelView: View {
 			             detail: status.map { $0.mlx_answering ? "Answering" : "Stopped" } ?? "–",
 			             active: mode == .mlx, enabled: idle && status != nil) { perform(.serve(.mlx)) }
 			ServerToggle(title: "TensorFold", icon: AnyView(AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")),
-			             detail: status.map { $0.tensorfold_serving ? "Answering" : ($0.tensorfold_running ? "Ready" : "Stopped") } ?? "–",
+			             detail: status.map { $0.tensorfold_serving ? engineDetail("Answering", models: $0.active_models) : ($0.tensorfold_running ? "Ready" : "Stopped") } ?? "–",
 			             active: mode == .tensorfold, enabled: idle && status != nil) { perform(.serve(.tensorfold)) }
 			ServerToggle(title: "Sushi", icon: AnyView(SushiIcon()),
-			             detail: status.map { $0.sushi_answering ? "Answering" : ($0.sushi_running ? "Starting" : "Stopped") } ?? "–",
+			             detail: status.map { $0.sushi_answering ? engineDetail("Answering", models: $0.active_models) : ($0.sushi_running ? "Starting" : "Stopped") } ?? "–",
 			             active: mode == .sushi, enabled: idle && status != nil) { perform(.serve(.sushi)) }
+				.help(status?.sushi_answering == true ? (status?.active_models ?? []).joined(separator: "\n") : "")
+			ServerToggle(title: "oMLX", icon: AnyView(AppIcon(bundleID: "app.omlx", fallbackSymbol: "cpu")),
+			             detail: status.map { $0.omlx_answering ? engineDetail("Answering", models: $0.active_models) : ($0.omlx_running ? "Starting" : "Stopped") } ?? "–",
+			             active: mode == .omlx, enabled: idle && status != nil) { perform(.serve(.omlx)) }
+				.help(status?.omlx_answering == true ? (status?.active_models ?? []).joined(separator: "\n") : "")
 
 			PanelDivider()
-			if let status { MemoryGauge(status: status) }
+			if let status {
+				RouterStatusRow(status: status)
+				MemoryGauge(status: status)
+			}
 			PanelDivider()
 
 			ActionRow(title: "Clean RAM", glyph: AnyView(BroomGlyph()),
 			          detail: controller.lastClean.map(cleanedDetail), enabled: idle) { perform(.cleanRAM) }
+			if status?.anyServerRunning == true {
+				ActionRow(title: "Stop Servers (Free GPU)", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
+					.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM. Auto-swap router will restart them on demand.")
+			}
 			if mode != .off {
 				// `serve-mode off` ends serve mode only: the server keeps serving.
 				ActionRow(title: "Reopen Apps", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
@@ -205,6 +218,7 @@ struct PanelView: View {
 		case .darkbloom: up = controller.status?.darkbloom_running
 		case .tensorfold: up = controller.status.map { $0.tensorfold_serving || $0.tensorfold_running }
 		case .sushi: up = controller.status.map { $0.sushi_answering || $0.sushi_running }
+		case .omlx: up = controller.status.map { $0.omlx_answering || $0.omlx_running }
 		case .off: up = nil
 		}
 		return up == false ? "Optimized · \(mode.displayName) stopped" : "Optimized · \(mode.displayName)"
@@ -413,6 +427,39 @@ private struct RowChrome: ViewModifier {
 	}
 }
 
+private struct RouterStatusRow: View {
+	let status: Status
+
+	private var label: String {
+		if let target = status.router_swapping_to, !target.isEmpty {
+			return "Swapping to \(target)…"
+		}
+		guard status.router_running == true else { return "Stopped" }
+		let inFlight = status.router_in_flight ?? 0
+		if inFlight > 0 { return "\(plural(inFlight, "request")) active" }
+		return status.router_auto_swap == true ? "Auto-swap ready" : "Manual"
+	}
+
+	private var dotColor: Color {
+		if let target = status.router_swapping_to, !target.isEmpty { return .orange }
+		guard status.router_running == true else { return .secondary }
+		return (status.router_in_flight ?? 0) > 0 ? .blue : .green
+	}
+
+	var body: some View {
+		HStack(spacing: 6) {
+			Circle().fill(dotColor).frame(width: 6, height: 6)
+			Text("Router :11230").font(.system(size: 11, weight: .medium))
+			Spacer(minLength: 8)
+			Text(label).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+		}
+		.padding(.horizontal, 10)
+		.padding(.top, 2)
+		.padding(.bottom, 4)
+		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (Tailscale served to ridge and Hermes)")
+	}
+}
+
 private struct MemoryGauge: View {
 	let status: Status
 	private let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
@@ -469,6 +516,21 @@ private struct PanelDivider: View {
 // MARK: Formatting
 
 private func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+
+private func shortModelName(_ id: String) -> String {
+	let base = id.split(separator: "/").last.map(String.init) ?? id
+	if base.contains("DeepSeek-V4.1") && base.contains("Abliterated") { return "DeepSeek-V4.1 Unc." }
+	if base.contains("DeepSeek-V4.1") { return "DeepSeek-V4.1" }
+	if base.contains("Qwen4-35B") { return "Qwen4-35B oQ8" }
+	if base.contains("inkling-2-small") { return "Inkling-2-Small" }
+	return base.count > 22 ? String(base.prefix(21)) + "…" : base
+}
+
+private func engineDetail(_ base: String, models: [String]?) -> String {
+	guard let models, !models.isEmpty else { return base }
+	if models.count == 1 { return "\(base) · \(shortModelName(models[0]))" }
+	return "\(base) · \(plural(models.count, "model"))"
+}
 
 /// "freed 8.0 GiB" -> "8 GB".
 private func freedAmount(_ freed: String) -> String {

@@ -15,7 +15,7 @@ struct HeavyJob: Decodable, Equatable {
 }
 
 enum ServeModeKind: String {
-	case darkbloom, mlx, tensorfold, sushi, off
+	case darkbloom, mlx, tensorfold, sushi, omlx, off
 
 	var displayName: String {
 		switch self {
@@ -23,6 +23,7 @@ enum ServeModeKind: String {
 		case .mlx: return "MLX"
 		case .tensorfold: return "TensorFold"
 		case .sushi: return "Sushi"
+		case .omlx: return "oMLX"
 		case .off: return "Off"
 		}
 	}
@@ -37,12 +38,23 @@ struct Status: Decodable, Equatable {
 	let tensorfold_serving: Bool
 	let sushi_running: Bool
 	let sushi_answering: Bool
+	let omlx_running: Bool
+	let omlx_answering: Bool
+	let router_running: Bool?
+	let router_auto_swap: Bool?
+	let router_swapping_to: String?
+	let router_in_flight: Int?
+	let active_models: [String]?
 	let mem_used_gib: Double
 	let mem_free_gib: Double
 	let heavy_gib: Double
 	let heavy_jobs: [HeavyJob]
 
 	var kind: ServeModeKind { ServeModeKind(rawValue: mode) ?? .off }
+	var anyServerRunning: Bool {
+		darkbloom_running || mlx_answering || tensorfold_running || tensorfold_serving
+			|| sushi_running || sushi_answering || omlx_running || omlx_answering
+	}
 }
 
 /// Activity Monitor's units: binary sizes labelled GB ("83.2 GB").

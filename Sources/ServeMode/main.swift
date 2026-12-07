@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	func applicationDidFinishLaunching(_ notification: Notification) {
 		view = StatusPanel(controller: controller)
 		controller.refresh()
+		controller.restoreOnBoot()
 		// Keeps the icon current; opening the panel refreshes too.
 		let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
 			MainActor.assumeIsolated { self?.controller.refresh() }

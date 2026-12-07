@@ -26,6 +26,13 @@ final class Controller {
 		}
 	}
 
+	/// Restores the previously selected serve mode once per boot in background/tray mode.
+	func restoreOnBoot() {
+		ServeModeScript.run(["restore"]) { [weak self] _ in
+			self?.refresh()
+		}
+	}
+
 	private func setBusy(_ label: String?) {
 		busy = label
 		onChange()
@@ -44,6 +51,10 @@ final class Controller {
 
 	func turnOff() {
 		runCommand(["off"], busy: "Turning serve mode off…", failure: "serve-mode off failed")
+	}
+
+	func stopServers() {
+		runCommand(["stop"], busy: "Stopping servers…", failure: "serve-mode stop failed")
 	}
 
 	func cleanRAM() {
