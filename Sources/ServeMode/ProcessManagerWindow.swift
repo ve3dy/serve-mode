@@ -40,8 +40,8 @@ final class ProcessManagerWindow: NSObject, NSWindowDelegate {
 enum ProcessFilterTab: String, CaseIterable, Identifiable {
 	case all = "All"
 	case apps = "Apps"
-	case jobs = "Jobs & Procs"
-	case engines = "LLM Servers"
+	case jobs = "Jobs"
+	case engines = "Servers"
 
 	var id: String { rawValue }
 }
@@ -285,14 +285,15 @@ struct ProcessManagerView: View {
 				}
 			}
 			.pickerStyle(.segmented)
+			.controlSize(.small)
 			.labelsHidden()
-			.frame(width: 280)
+			.fixedSize()
 
 			HStack(spacing: 5) {
 				Image(systemName: "magnifyingglass")
 					.font(.system(size: 11))
 					.foregroundStyle(.secondary)
-				TextField("Filter apps or processes…", text: $model.searchText)
+				TextField("Filter…", text: $model.searchText)
 					.textFieldStyle(.plain)
 					.font(.system(size: 12))
 				if !model.searchText.isEmpty {
@@ -306,16 +307,17 @@ struct ProcessManagerView: View {
 			}
 			.padding(.horizontal, 8)
 			.padding(.vertical, 4)
+			.frame(minWidth: 130, maxWidth: .infinity)
 			.background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
-
-			Spacer(minLength: 4)
 
 			Button("Clean RAM") { model.cleanRAM() }
 				.controlSize(.small)
+				.fixedSize()
 				.help("Kills idle Apple media/Siri daemons and purges file cache without quitting apps or servers.")
 
 			Button("Quit Other Apps") { model.quitNonEssentialApps() }
 				.controlSize(.small)
+				.fixedSize()
 				.disabled(model.reclaimableAppsGiB < 0.05)
 				.help("Quits all non-protected desktop apps (keeps Finder, Orca, Ghostty, BetterDisplay, Serve Mode and running LLM servers).")
 

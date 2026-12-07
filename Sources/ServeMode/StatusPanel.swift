@@ -220,7 +220,7 @@ struct PanelView: View {
 			ActionRow(title: "Quit Serve Mode", symbol: "power", enabled: true) { perform(.quit) }
 		}
 		.padding(6)
-		.frame(width: 298)
+		.frame(width: 312)
 		.fixedSize(horizontal: false, vertical: true)
 	}
 
@@ -650,7 +650,7 @@ private struct MemoryGauge: View {
 			.frame(height: 9)
 			.accessibilityHidden(true)
 
-			HStack(spacing: 8) {
+			HStack(spacing: 5) {
 				Text("Wired \(formatGiB(wired))")
 				Text("·")
 				Text("Apps \(formatGiB(apps))")
@@ -664,6 +664,7 @@ private struct MemoryGauge: View {
 			.foregroundStyle(.secondary)
 			.monospacedDigit()
 			.lineLimit(1)
+			.minimumScaleFactor(0.9)
 
 			MetalLimitSliderRow(
 				wiredLimitMB: status.metal_wired_limit_mb ?? 0,

@@ -161,5 +161,6 @@ struct ProcSnapshot: Decodable, Equatable {
 
 /// Activity Monitor's units: binary sizes labelled GB ("83.2 GB").
 func formatGiB(_ value: Double) -> String {
-	ByteCountFormatter.string(fromByteCount: Int64(max(0, value) * 1_073_741_824), countStyle: .memory)
+	if value < 0.005 { return "0 GB" }
+	return ByteCountFormatter.string(fromByteCount: Int64(max(0, value) * 1_073_741_824), countStyle: .memory)
 }
