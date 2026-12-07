@@ -1,6 +1,6 @@
 // The view layer: a plain template status item that opens a small popover hanging from it, in the
-// style of Control Center and menu-bar utilities (Vorssaint, MLX-Serve): two server toggles, a memory
-// gauge, and a short action list. All state and actions live in Controller.
+// style of Control Center and menu-bar utilities: server toggles (including Darkbloom + oMLX dual
+// co-serve), a segmented memory gauge, and quick actions including the Memory & Processes manager.
 import AppKit
 import SwiftUI
 
@@ -58,7 +58,11 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	private func updateIcon() {
 		guard let button = statusItem.button else { return }
 		let mode = controller.mode
-		button.image = markIcon(serving: mode != .off)
+		let serving = mode != .off || (controller.status?.anyServerRunning == true)
+		button.image = markIcon(serving: serving)
+		if let s = controller.status {
+			button.toolTip = "Serve Mode: \(mode.displayName) · \(formatGiB(s.mem_used_gib)) used (\(formatGiB(s.mem_free_gib)) free)"
+		}
 		button.image?.accessibilityDescription = "Serve Mode: \(mode == .off ? "not optimized" : "optimized for \(mode.displayName)")"
 	}
 
@@ -97,11 +101,13 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 
 	private func perform(_ action: PanelAction) {
 		popover.performClose(nil)
+		let optionHeld = NSEvent.modifierFlags.contains(.option)
 		switch action {
-		case .serve(let mode): controller.serve(mode)
+		case .serve(let mode): controller.serve(mode, keepAppsShortcut: optionHeld)
 		case .stopServers: controller.stopServers()
 		case .reopenApps: controller.turnOff()
 		case .cleanRAM: controller.cleanRAM()
+		case .openProcessManager: controller.openProcessManager()
 		case .openLog: controller.openLog()
 		case .quit: NSApp.terminate(nil)
 		}
@@ -111,7 +117,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case serve(ServeModeKind), stopServers, reopenApps, cleanRAM, openLog, quit
+	case serve(ServeModeKind), stopServers, reopenApps, cleanRAM, openProcessManager, openLog, quit
 }
 
 @MainActor
@@ -144,50 +150,133 @@ struct PanelView: View {
 					.help(error)
 			}
 
+			ServerToggle(title: "Darkbloom + oMLX", icon: AnyView(DualIcon()),
+			             detail: dualDetail(status),
+			             active: mode == .dual || (status?.isDualActive == true),
+			             running: status?.isDualActive == true,
+			             enabled: idle && status != nil) { perform(.serve(.dual)) }
+				.help("Co-serve Darkbloom (earning) alongside oMLX (local Qwen4) on 256 GB with safe memory guard. ⌥-click to keep apps open.")
+
+			PanelDivider()
+
 			ServerToggle(title: "Darkbloom", icon: AnyView(DarkbloomIcon()),
-			             detail: status.map { $0.darkbloom_running ? plural($0.darkbloom_loaded_models.count, "model") + " loaded" : "Stopped" } ?? "–",
-			             active: mode == .darkbloom, enabled: idle && status != nil) { perform(.serve(.darkbloom)) }
-				.help(status?.darkbloom_running == true ? status!.darkbloom_loaded_models.joined(separator: "\n") : "")
-			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")),
-			             detail: status.map { $0.mlx_answering ? "Answering" : "Stopped" } ?? "–",
-			             active: mode == .mlx, enabled: idle && status != nil) { perform(.serve(.mlx)) }
-			ServerToggle(title: "TensorFold", icon: AnyView(AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")),
-			             detail: status.map { $0.tensorfold_serving ? engineDetail("Answering", models: $0.active_models) : ($0.tensorfold_running ? "Ready" : "Stopped") } ?? "–",
-			             active: mode == .tensorfold, enabled: idle && status != nil) { perform(.serve(.tensorfold)) }
-			ServerToggle(title: "Sushi", icon: AnyView(SushiIcon()),
-			             detail: status.map { $0.sushi_answering ? engineDetail("Answering", models: $0.active_models) : ($0.sushi_running ? "Starting" : "Stopped") } ?? "–",
-			             active: mode == .sushi, enabled: idle && status != nil) { perform(.serve(.sushi)) }
-				.help(status?.sushi_answering == true ? (status?.active_models ?? []).joined(separator: "\n") : "")
+			             detail: darkbloomDetail(status),
+			             active: mode == .darkbloom,
+			             running: status?.darkbloom_running == true,
+			             enabled: idle && status != nil) { perform(.serve(.darkbloom)) }
+				.help(status?.darkbloom_running == true ? status!.darkbloom_loaded_models.joined(separator: "\n") : "Serve Darkbloom solo. ⌥-click to keep apps open.")
 			ServerToggle(title: "oMLX", icon: AnyView(AppIcon(bundleID: "app.omlx", fallbackSymbol: "cpu")),
-			             detail: status.map { $0.omlx_answering ? engineDetail("Answering", models: $0.active_models) : ($0.omlx_running ? "Starting" : "Stopped") } ?? "–",
-			             active: mode == .omlx, enabled: idle && status != nil) { perform(.serve(.omlx)) }
-				.help(status?.omlx_answering == true ? (status?.active_models ?? []).joined(separator: "\n") : "")
+			             detail: omlxDetail(status),
+			             active: mode == .omlx,
+			             running: status?.omlx_answering == true,
+			             enabled: idle && status != nil) { perform(.serve(.omlx)) }
+				.help(status?.omlx_answering == true ? (status?.models(for: "omlx") ?? []).joined(separator: "\n") : "Serve oMLX solo (32 GB hot cache). ⌥-click to keep apps open.")
+			ServerToggle(title: "Sushi", icon: AnyView(SushiIcon()),
+			             detail: genericEngineDetail(answering: status?.sushi_answering, running: status?.sushi_running, status: status, key: "sushi"),
+			             active: mode == .sushi,
+			             running: status?.sushi_answering == true,
+			             enabled: idle && status != nil) { perform(.serve(.sushi)) }
+				.help(status?.sushi_answering == true ? (status?.models(for: "sushi") ?? []).joined(separator: "\n") : "Serve DeepSeek-V4.1 Sushi (~200 GB).")
+			ServerToggle(title: "TensorFold", icon: AnyView(AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")),
+			             detail: genericEngineDetail(answering: status?.tensorfold_serving, running: status?.tensorfold_running, status: status, key: "tensorfold", readyLabel: "Ready"),
+			             active: mode == .tensorfold,
+			             running: status?.tensorfold_serving == true,
+			             enabled: idle && status != nil) { perform(.serve(.tensorfold)) }
+			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")),
+			             detail: mlxDetail(status),
+			             active: mode == .mlx,
+			             running: status?.mlx_answering == true,
+			             enabled: idle && status != nil) { perform(.serve(.mlx)) }
 
 			PanelDivider()
 			if let status {
 				RouterStatusRow(status: status)
-				MemoryGauge(status: status)
+				MemoryGauge(status: status, onSetMetalLimit: { gib in
+					controller.setMetalLimit(gib: gib)
+				})
 			}
 			PanelDivider()
 
+			ActionRow(title: "Memory & Processes…", symbol: "list.bullet.rectangle.portrait",
+			          detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\(plural($0.heavy_jobs.count, "heavy"))" } ?? nil,
+			          enabled: true) { perform(.openProcessManager) }
+				.help("Inspect RAM usage by app, job and server, and selectively quit apps or stop processes.")
 			ActionRow(title: "Clean RAM", glyph: AnyView(BroomGlyph()),
 			          detail: controller.lastClean.map(cleanedDetail), enabled: idle) { perform(.cleanRAM) }
 			if status?.anyServerRunning == true {
 				ActionRow(title: "Stop Servers (Free GPU)", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
 					.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM. Auto-swap router will restart them on demand.")
 			}
-			if mode != .off {
-				// `serve-mode off` ends serve mode only: the server keeps serving.
-				ActionRow(title: "Reopen Apps", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
-					.help("Ends serve mode and reopens the apps it closed. \(mode == .mlx ? "MLX-Serve" : mode.displayName) keeps serving.")
+			if (status?.closedAppsCount ?? 0) > 0 {
+				let n = status?.closedAppsCount ?? 0
+				ActionRow(title: "Reopen Apps (\(n))", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
+					.help("Ends serve mode and reopens the \(plural(n, "app")) it closed. Running servers keep serving.")
+			} else if mode != .off {
+				ActionRow(title: "Exit Serve Mode", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
+					.help("Clears the active serve mode state. Running servers keep serving.")
 			}
 			ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
 			PanelDivider()
 			ActionRow(title: "Quit Serve Mode", symbol: "power", enabled: true) { perform(.quit) }
 		}
 		.padding(6)
-		.frame(width: 288)
+		.frame(width: 298)
 		.fixedSize(horizontal: false, vertical: true)
+	}
+
+	private func dualDetail(_ status: Status?) -> String {
+		guard let s = status else { return "–" }
+		let combinedMem = s.memGiB(for: "darkbloom") + s.memGiB(for: "omlx")
+		let memSuffix = combinedMem >= 1 ? " · \(formatGiB(combinedMem))" : ""
+		if s.isDualActive {
+			return "Both active\(memSuffix)"
+		}
+		if s.darkbloom_running && s.omlx_running {
+			return "Starting oMLX…"
+		}
+		if s.darkbloom_running {
+			return "Darkbloom up · click to add oMLX"
+		}
+		if s.omlx_answering {
+			return "oMLX up · click to add Darkbloom"
+		}
+		return "Co-serve · Earning + Local Qwen4"
+	}
+
+	private func darkbloomDetail(_ status: Status?) -> String {
+		guard let s = status else { return "–" }
+		guard s.darkbloom_running else { return "Stopped" }
+		let mem = s.memGiB(for: "darkbloom")
+		let base = plural(s.darkbloom_loaded_models.count, "model") + " loaded"
+		return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
+	}
+
+	private func omlxDetail(_ status: Status?) -> String {
+		guard let s = status else { return "–" }
+		if s.omlx_answering {
+			let base = engineDetail("Answering", models: s.models(for: "omlx"))
+			let mem = s.memGiB(for: "omlx")
+			return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
+		}
+		return s.omlx_running ? "Starting" : "Stopped"
+	}
+
+	private func mlxDetail(_ status: Status?) -> String {
+		guard let s = status else { return "–" }
+		guard s.mlx_answering else { return "Stopped" }
+		let base = engineDetail("Answering", models: s.models(for: "mlx"))
+		let mem = s.memGiB(for: "mlx")
+		return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
+	}
+
+	private func genericEngineDetail(answering: Bool?, running: Bool?, status: Status?, key: String, readyLabel: String = "Starting") -> String {
+		guard let s = status else { return "–" }
+		if answering == true {
+			let base = engineDetail("Answering", models: s.models(for: key))
+			let mem = s.memGiB(for: key)
+			return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
+		}
+		return running == true ? readyLabel : "Stopped"
 	}
 
 	private func header(mode: ServeModeKind) -> some View {
@@ -209,9 +298,15 @@ struct PanelView: View {
 		.padding(.bottom, 8)
 	}
 
-	/// "Optimized · MLX" only when the mode's server is actually up; a stale mode says so.
+	/// "Optimized · Dual" only when the mode's server(s) are actually up; a stale mode says so.
 	private func headerState(mode: ServeModeKind) -> String {
 		guard mode != .off else { return "Not optimized" }
+		if mode == .dual {
+			guard let s = controller.status else { return "Optimized · Dual" }
+			if s.isDualActive { return "Optimized · Dual" }
+			if s.darkbloom_running || s.omlx_running || s.omlx_answering { return "Optimized · Dual (partial)" }
+			return "Optimized · Dual stopped"
+		}
 		let up: Bool?
 		switch mode {
 		case .mlx: up = controller.status?.mlx_answering
@@ -219,9 +314,9 @@ struct PanelView: View {
 		case .tensorfold: up = controller.status.map { $0.tensorfold_serving || $0.tensorfold_running }
 		case .sushi: up = controller.status.map { $0.sushi_answering || $0.sushi_running }
 		case .omlx: up = controller.status.map { $0.omlx_answering || $0.omlx_running }
-		case .off: up = nil
+		case .dual, .off: up = nil
 		}
-		return up == false ? "Optimized · \(mode.displayName) stopped" : "Optimized · \(mode.displayName)"
+		return up == false ? "Optimized · \(mode.shortName) stopped" : "Optimized · \(mode.shortName)"
 	}
 }
 
@@ -231,6 +326,7 @@ private struct ServerToggle: View {
 	let icon: AnyView
 	let detail: String
 	let active: Bool
+	var running: Bool = false
 	let enabled: Bool
 	let action: () -> Void
 	@State private var hovered = false
@@ -240,13 +336,18 @@ private struct ServerToggle: View {
 			icon.frame(width: 30, height: 30)
 			VStack(alignment: .leading, spacing: 1) {
 				Text(title).font(.system(size: 13, weight: .medium))
-				Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+				Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
 			}
-			Spacer(minLength: 0)
+			Spacer(minLength: 4)
 			if active {
 				Image(systemName: "checkmark.circle.fill")
 					.font(.system(size: 15))
-					.foregroundStyle(.primary)
+					.foregroundStyle(running ? Color.accentColor : Color.primary)
+			} else if running {
+				Circle()
+					.fill(Color.green)
+					.frame(width: 7, height: 7)
+					.padding(.trailing, 4)
 			}
 		}
 		.padding(.leading, 5)
@@ -259,7 +360,32 @@ private struct ServerToggle: View {
 		.modifier(RowChrome(hovered: $hovered, enabled: enabled, action: action))
 		.accessibilityElement(children: .combine)
 		.accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
-		.accessibilityHint(active ? "Serving. Click to make sure it is up." : "Quits other apps and serves with \(title)")
+		.accessibilityHint(active ? "Serving. Click to make sure it is up." : "Starts \(title)")
+	}
+}
+
+/// Combined badge for Darkbloom + oMLX dual co-serve mode.
+private struct DualIcon: View {
+	var body: some View {
+		GeometryReader { geo in
+			let side = geo.size.width * 0.8
+			ZStack {
+				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+					.fill(
+						LinearGradient(
+							colors: [Color(red: 0x14 / 255, green: 0x56 / 255, blue: 1), Color(red: 0.25, green: 0.72, blue: 0.62)],
+							startPoint: .topLeading,
+							endPoint: .bottomTrailing
+						)
+					)
+					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+				Image(systemName: "square.stack.3d.up.fill")
+					.font(.system(size: side * 0.48, weight: .semibold))
+					.foregroundStyle(.white)
+			}
+			.frame(width: side, height: side)
+			.position(x: geo.size.width / 2, y: geo.size.height / 2)
+		}
 	}
 }
 
@@ -437,6 +563,7 @@ private struct RouterStatusRow: View {
 		guard status.router_running == true else { return "Stopped" }
 		let inFlight = status.router_in_flight ?? 0
 		if inFlight > 0 { return "\(plural(inFlight, "request")) active" }
+		if status.isDualActive { return "Dual ready · no swap" }
 		return status.router_auto_swap == true ? "Auto-swap ready" : "Manual"
 	}
 
@@ -456,18 +583,42 @@ private struct RouterStatusRow: View {
 		.padding(.horizontal, 10)
 		.padding(.top, 2)
 		.padding(.bottom, 4)
-		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (Tailscale served to ridge and Hermes)")
+		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (co-serves Darkbloom + oMLX or auto-swaps heavy models)")
 	}
 }
 
 private struct MemoryGauge: View {
 	let status: Status
+	let onSetMetalLimit: (Int?) -> Void
 	private let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
 
+	private var pressureColor: Color {
+		switch status.mem_pressure {
+		case "critical": return .red
+		case "warn": return .orange
+		default: return .secondary
+		}
+	}
+
 	var body: some View {
-		VStack(alignment: .leading, spacing: 6) {
+		let wired = status.mem_wired_gib ?? 0
+		let apps = status.mem_apps_gib ?? max(0, status.mem_used_gib - wired)
+		let comp = status.mem_compressed_gib ?? 0
+		let cached = status.mem_cached_gib ?? 0
+		let denom = max(total, 1)
+		let effectiveMetal = MetalLimit.effectiveGiB(wiredLimitMB: status.metal_wired_limit_mb)
+
+		VStack(alignment: .leading, spacing: 5) {
 			HStack(alignment: .firstTextBaseline) {
 				Text("Memory").font(.system(size: 13, weight: .medium))
+				if let p = status.mem_pressure, p != "normal" {
+					Text(p.capitalized)
+						.font(.system(size: 10, weight: .semibold))
+						.foregroundStyle(pressureColor)
+						.padding(.horizontal, 5)
+						.padding(.vertical, 1)
+						.background(Capsule().fill(pressureColor.opacity(0.15)))
+				}
 				Spacer()
 				Text("\(formatGiB(status.mem_used_gib)) of \(formatGiB(total))")
 					.font(.system(size: 11))
@@ -475,31 +626,140 @@ private struct MemoryGauge: View {
 					.monospacedDigit()
 			}
 			GeometryReader { geo in
+				let w = geo.size.width
+				let wiredW = w * min(1, wired / denom)
+				let appsW = w * min(max(0, 1 - wired / denom), apps / denom)
+				let compW = w * min(max(0, 1 - (wired + apps) / denom), comp / denom)
+				let cacheW = w * min(max(0, 1 - (wired + apps + comp) / denom), cached / denom)
+				let limitX = max(2, min(w - 2, w * min(1, effectiveMetal / denom)))
 				ZStack(alignment: .leading) {
 					Capsule().fill(.quaternary)
-					Capsule().fill(.secondary)
-						.frame(width: max(4, geo.size.width * min(1, status.mem_used_gib / max(total, 1))))
+					HStack(spacing: 0) {
+						Rectangle().fill(Color.accentColor.opacity(0.85)).frame(width: wiredW)
+						Rectangle().fill(Color.orange.opacity(0.8)).frame(width: appsW)
+						Rectangle().fill(Color.purple.opacity(0.8)).frame(width: compW)
+						Rectangle().fill(Color.secondary.opacity(0.28)).frame(width: cacheW)
+					}
+					.clipShape(Capsule())
+					Rectangle()
+						.fill(effectiveMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.65))
+						.frame(width: 1.5, height: 9)
+						.offset(x: limitX - 0.75)
 				}
 			}
-			.frame(height: 4)
+			.frame(height: 9)
 			.accessibilityHidden(true)
+
+			HStack(spacing: 8) {
+				Text("Wired \(formatGiB(wired))")
+				Text("·")
+				Text("Apps \(formatGiB(apps))")
+				if cached >= 1 {
+					Text("·")
+					Text("Cache \(formatGiB(cached))")
+				}
+				Spacer(minLength: 0)
+			}
+			.font(.system(size: 10))
+			.foregroundStyle(.secondary)
+			.monospacedDigit()
+			.lineLimit(1)
+
+			MetalLimitSliderRow(
+				wiredLimitMB: status.metal_wired_limit_mb ?? 0,
+				onApply: onSetMetalLimit
+			)
+
 			ForEach(status.heavy_jobs, id: \.pid) { job in
 				HStack(spacing: 6) {
 					Image(systemName: "exclamationmark.triangle.fill")
 						.font(.system(size: 10))
+						.foregroundStyle(.orange)
 					Text(job.shortCommand).lineLimit(1)
 					Spacer(minLength: 8)
 					Text(formatGiB(job.gib)).monospacedDigit()
 				}
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
-				.help("pid \(String(job.pid)): \(job.command)\nStopped (after asking) when you start serving.")
+				.help("pid \(String(job.pid)): \(job.command)\nOpen Memory & Processes to stop individually, or start serving to stop all heavy jobs.")
 			}
 		}
 		.padding(.horizontal, 10)
 		.padding(.vertical, 6)
-		.accessibilityElement(children: .combine)
-		.accessibilityLabel("Memory: \(formatGiB(status.mem_used_gib)) used of \(formatGiB(total)), \(formatGiB(status.mem_free_gib)) free")
+		.accessibilityElement(children: .contain)
+	}
+}
+
+private struct MetalLimitSliderRow: View {
+	let wiredLimitMB: Int
+	let onApply: (Int?) -> Void
+
+	@State private var draftGiB: Double = Double(MetalLimit.cautionGiB)
+	@State private var dragging = false
+	@State private var initialized = false
+
+	private var isAuto: Bool { wiredLimitMB <= 0 && !dragging }
+	private var effectiveGiB: Double { MetalLimit.effectiveGiB(wiredLimitMB: wiredLimitMB) }
+	private var shownGiB: Int {
+		let v = dragging ? draftGiB : effectiveGiB
+		return Int(v.rounded())
+	}
+	private var osReserveGiB: Int { max(0, MetalLimit.totalGiB - shownGiB) }
+	private var isCaution: Bool { shownGiB > MetalLimit.cautionGiB }
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 3) {
+			HStack(spacing: 6) {
+				Text("Metal Limit")
+					.font(.system(size: 11, weight: .medium))
+					.foregroundStyle(.secondary)
+				Spacer(minLength: 4)
+				Text(isAuto ? "\(shownGiB) GB · Auto" : "\(shownGiB) GB (\(osReserveGiB) GB OS)")
+					.font(.system(size: 10.5, weight: isCaution ? .semibold : .regular))
+					.foregroundStyle(isCaution ? .orange : .secondary)
+					.monospacedDigit()
+				if wiredLimitMB > 0 {
+					Button("Auto") {
+						onApply(nil)
+					}
+					.buttonStyle(.borderless)
+					.font(.system(size: 10, weight: .medium))
+					.foregroundStyle(Color.accentColor)
+					.help("Reset iogpu.wired_limit_mb to 0 (macOS automatic default)")
+				}
+			}
+			Slider(
+				value: $draftGiB,
+				in: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
+				step: 4,
+				onEditingChanged: { editing in
+					dragging = editing
+					if !editing {
+						let target = Int(draftGiB.rounded())
+						if target * 1024 != wiredLimitMB {
+							onApply(target)
+						}
+					}
+				}
+			)
+			.controlSize(.mini)
+		}
+		.padding(.top, 3)
+		.onAppear {
+			syncFromSystem()
+			initialized = true
+		}
+		.onChange(of: wiredLimitMB) {
+			if !dragging { syncFromSystem() }
+		}
+		.help("Controls sysctl iogpu.wired_limit_mb (Metal GPU working set limit). Persists across reboots via ServeMode; new/restarted Metal processes pick up changes immediately.")
+	}
+
+	private func syncFromSystem() {
+		let clamped = min(Double(MetalLimit.maxGiB), max(Double(MetalLimit.minGiB), (effectiveGiB / 4.0).rounded() * 4.0))
+		if !initialized || !dragging {
+			draftGiB = clamped
+		}
 	}
 }
 
@@ -523,12 +783,14 @@ private func shortModelName(_ id: String) -> String {
 	if base.contains("DeepSeek-V4.1") { return "DeepSeek-V4.1" }
 	if base.contains("Qwen4-35B") { return "Qwen4-35B oQ8" }
 	if base.contains("inkling-2-small") { return "Inkling-2-Small" }
+	if base.contains("gemma-4-26b") { return "Gemma-4-26B" }
+	if base.contains("gpt-oss-20b") { return "GPT-OSS-20B" }
 	return base.count > 22 ? String(base.prefix(21)) + "…" : base
 }
 
 private func engineDetail(_ base: String, models: [String]?) -> String {
 	guard let models, !models.isEmpty else { return base }
-	if models.count == 1 { return "\(base) · \(shortModelName(models[0]))" }
+	if models.count == 1 { return shortModelName(models[0]) }
 	return "\(base) · \(plural(models.count, "model"))"
 }
 

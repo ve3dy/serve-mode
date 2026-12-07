@@ -5,10 +5,17 @@
 #   serve-mode tensorfold  free memory, stop other servers, then start TensorFold server (127.0.0.1:11235)
 #   serve-mode sushi       free memory, stop other servers, then start Sushi server (127.0.0.1:12345)
 #   serve-mode omlx        free memory, stop other servers, then start oMLX server (127.0.0.1:11236)
-#   … darkbloom|mlx|tensorfold|sushi|omlx --stop-jobs   also stop background jobs holding >= HEAVY_GIB of RAM (see below)
+#   serve-mode dual        co-serve Darkbloom (earning) + oMLX (local Qwen4) together with safe RAM guard
+#   … <mode> [--stop-jobs] [--keep-apps]   optionally stop heavy jobs (>= HEAVY_GIB) and/or keep GUI apps open
 #   serve-mode restore [--force]  on boot, restore the previously selected serve mode in background/tray
 #   serve-mode off         reopen the apps and services that serve mode closed; serving continues
 #   serve-mode stop        stop all LLM servers and purge file cache (free GPU/RAM for ComfyUI without quitting apps)
+#   serve-mode stop-engine <engine>   stop a single LLM engine without touching others
+#   serve-mode quit-apps   quit non-essential apps and purge cache without stopping running servers
+#   serve-mode quit-app <bundle-id> [--force]   quit one app (recorded for `off` / Reopen Apps)
+#   serve-mode kill-pid <pid> [--force]         stop one user process (SIGTERM, or SIGKILL with --force)
+#   serve-mode procs [--json]  list apps, jobs and servers sorted by RAM for selective cleanup
+#   serve-mode metal-limit [GB | auto]  show or set Metal GPU wired memory limit (iogpu.wired_limit_mb)
 #   serve-mode status      what is serving, what is loaded, memory in use, competing jobs
 #   serve-mode status --json   the same as one JSON object (for the ServeMode menu-bar app)
 #   serve-mode clean       clean RAM without quitting anything: kill KILL_DAEMONS, drop the file cache
@@ -58,6 +65,7 @@ LEFTOVER_PATTERNS=()
 STATE_DIR=$HOME/.local/state/serve-mode
 QUIT_LIST=$STATE_DIR/quit-apps
 MODE_FILE=$STATE_DIR/mode
+METAL_LIMIT_FILE=$STATE_DIR/metal-limit-mb
 BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
 LOG=$HOME/Library/Logs/serve-mode.log
 DARKBLOOM=$HOME/.darkbloom/bin/darkbloom
@@ -88,6 +96,37 @@ mem_in_use() {
 		/Pages free/ { f = $3 }
 		END { printf "%.1f GiB in use (wired %.1f, apps+system %.1f, compressed %.1f), %.1f GiB free\n",
 			(w+a+c)*ps/2^30, w*ps/2^30, a*ps/2^30, c*ps/2^30, f*ps/2^30 }'
+}
+
+# "used free wired apps compressed cached" in GiB.
+mem_breakdown() {
+	vm_stat | awk '
+		/page size of/ { ps = $8 }
+		/Pages wired down/ { w = $4 }
+		/Anonymous pages/ { a = $3 }
+		/Pages occupied by compressor/ { c = $5 }
+		/Pages free/ { f = $3 }
+		/File-backed pages/ { fb = $3 }
+		/Pages purgeable/ { pg = $3 }
+		END {
+			used = (w+a+c)*ps/2^30
+			free = f*ps/2^30
+			wired = w*ps/2^30
+			apps = a*ps/2^30
+			comp = c*ps/2^30
+			cached = (fb+pg)*ps/2^30
+			printf "%.1f %.1f %.1f %.1f %.1f %.1f\n", used, free, wired, apps, comp, cached
+		}'
+}
+
+mem_pressure_level() {
+	local lvl
+	lvl=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || print 1)
+	case $lvl in
+		4) print critical ;;
+		2) print warn ;;
+		*) print normal ;;
+	esac
 }
 
 # "GiB-in-use GiB-free", the numbers mem_in_use prints first and last.
@@ -216,12 +255,166 @@ purge_cache() {
 	SUDO_ASKPASS=$ASKPASS sudo -A purge 2>>"$LOG" && log "purged file cache" || { log "purge failed (sudo askpass)"; return 1; }
 }
 
+metal_limit_mb() {
+	sysctl -n iogpu.wired_limit_mb 2>/dev/null || print 0
+}
+
+total_mem_gib() {
+	local bytes
+	bytes=$(sysctl -n hw.memsize 2>/dev/null || print 0)
+	print $(( bytes / 1073741824 ))
+}
+
+set_metal_limit() {
+	local arg=${1:-}
+	local total=$(total_mem_gib)
+	local cur_mb=$(metal_limit_mb)
+	if [[ -z $arg ]]; then
+		if (( cur_mb == 0 )); then
+			print "Metal wired limit: auto (iogpu.wired_limit_mb=0; total RAM ${total} GiB)"
+		else
+			print "Metal wired limit: $(( cur_mb / 1024 )) GiB (${cur_mb} MiB; total RAM ${total} GiB)"
+		fi
+		return 0
+	fi
+	mkdir -p "${LOG:h}" "$STATE_DIR"
+	local mb=0
+	if [[ $arg == auto || $arg == default || $arg == 0 ]]; then
+		mb=0
+	elif [[ $arg =~ ^[0-9]+$ ]]; then
+		local gb=$arg
+		local max_gb=$(( total - 4 ))
+		(( max_gb < 32 )) && max_gb=32
+		if (( gb < 32 || gb > max_gb )); then
+			print -u2 "metal-limit: ${gb} GiB out of safe range (32..${max_gb} GiB on ${total} GiB Mac)"
+			return 2
+		fi
+		mb=$(( gb * 1024 ))
+	else
+		print -u2 "usage: serve-mode metal-limit [GB | auto]"
+		return 2
+	fi
+	if SUDO_ASKPASS=$ASKPASS sudo -A sysctl "iogpu.wired_limit_mb=${mb}" >/dev/null 2>>"$LOG"; then
+		if (( mb == 0 )); then
+			rm -f "$METAL_LIMIT_FILE"
+			log "metal wired limit set to auto (iogpu.wired_limit_mb=0)"
+			print "Metal wired limit: auto (0)"
+		else
+			print -r -- "$mb" > "$METAL_LIMIT_FILE"
+			log "metal wired limit set to $(( mb / 1024 )) GiB (iogpu.wired_limit_mb=${mb})"
+			print "Metal wired limit: $(( mb / 1024 )) GiB (${mb} MiB)"
+		fi
+		return 0
+	else
+		log "metal-limit failed (sudo askpass)"
+		print -u2 "metal-limit: failed to set iogpu.wired_limit_mb=${mb} (sudo askpass); see $LOG"
+		return 1
+	fi
+}
+
+restore_metal_limit() {
+	[[ -s $METAL_LIMIT_FILE ]] || return 0
+	local saved_mb=$(<$METAL_LIMIT_FILE)
+	[[ $saved_mb =~ ^[0-9]+$ && $saved_mb -gt 0 ]] || return 0
+	local total=$(total_mem_gib)
+	local max_mb=$(( (total - 4) * 1024 ))
+	(( saved_mb <= max_mb )) || return 0
+	SUDO_ASKPASS=$ASKPASS sudo -A sysctl "iogpu.wired_limit_mb=${saved_mb}" >/dev/null 2>>"$LOG" \
+		&& log "restored metal wired limit: $(( saved_mb / 1024 )) GiB (iogpu.wired_limit_mb=${saved_mb})" \
+		|| log "failed to restore metal wired limit (${saved_mb} MiB)"
+}
+
 free_memory() {
+	if [[ ${KEEP_APPS_MODE:-0} == 1 ]]; then
+		kill_daemons
+		purge_cache || true
+		return 0
+	fi
 	quit_apps "$@"
 	local pattern
 	for pattern in $LEFTOVER_PATTERNS; do kill_matching TERM "$pattern"; done
 	kill_daemons
 	purge_cache
+}
+
+# Quit non-essential GUI apps and purge file cache while keeping any running LLM servers untouched.
+quit_non_essential_apps() {
+	mkdir -p "${LOG:h}" "$STATE_DIR"
+	local before=($(mem_used_free)) after freed
+	log "serve-mode quit-apps: before: $(mem_in_use)"
+	quit_apps $DARKBLOOM_APP $MLX_SERVE_APP $TENSORFOLD_APP $OMLX_APP
+	local pattern
+	for pattern in $LEFTOVER_PATTERNS; do kill_matching TERM "$pattern"; done
+	kill_daemons
+	purge_cache || true
+	after=($(mem_used_free))
+	log "serve-mode quit-apps: after: $(mem_in_use)"
+	freed=$(( after[2] - before[2] )); (( freed < 0 )) && freed=0
+	log "$(printf 'serve-mode quit-apps: freed %.1f GiB' $freed)"
+}
+
+# Quit a single GUI app by bundle ID (recorded in QUIT_LIST so Reopen Apps restores it).
+quit_one_app() {
+	local id=$1 force=${2:-0}
+	[[ -n $id ]] || { print -u2 "quit-app: missing bundle id"; return 2; }
+	if (( ! force && ${KEEP_APPS[(Ie)$id]} )); then
+		print -u2 "quit-app: $id is protected in KEEP_APPS (pass --force to override)"
+		return 1
+	fi
+	mkdir -p "${LOG:h}" "$STATE_DIR"
+	local bundle
+	bundle=$(lsappinfo info -only bundlepath -app "$id" 2>/dev/null | sed -nE 's/^.*"([^"]+)".*$/\1/p')
+	if [[ $id != $MLX_SERVE_APP && $id != $DARKBLOOM_APP && $id != $TENSORFOLD_APP && $id != $OMLX_APP ]]; then
+		local record=($id)
+		[[ -f $QUIT_LIST ]] && record+=(${(f)"$(<$QUIT_LIST)"})
+		print -l -- ${(u)record:#} > "$QUIT_LIST"
+	fi
+	if (( force )); then
+		log "force-quitting app $id"
+		if [[ -n $bundle ]]; then
+			kill_matching TERM "$bundle/"
+			sleep 1
+			kill_matching KILL "$bundle/"
+		else
+			osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1 || true
+		fi
+	else
+		quit_single_app "$id"
+		[[ -n $bundle ]] && kill_matching KILL "$bundle/"
+	fi
+	return 0
+}
+
+# Stop a single user process by PID (graceful TERM, escalating to KILL when --force or unresponsive).
+kill_one_pid() {
+	local pid=$1 force=${2:-0}
+	[[ $pid =~ ^[0-9]+$ && $pid -gt 1 && $pid -ne $$ ]] || { print -u2 "kill-pid: invalid pid '$pid'"; return 2; }
+	local owner cmd
+	owner=$(ps -o uid= -p "$pid" 2>/dev/null | tr -d ' ')
+	if [[ -z $owner ]]; then
+		print -u2 "kill-pid: pid $pid not running"
+		return 0
+	fi
+	if [[ $owner != $UID ]]; then
+		print -u2 "kill-pid: refusing to signal pid $pid owned by uid $owner"
+		return 1
+	fi
+	cmd=$(ps -o args= -p "$pid" 2>/dev/null)
+	mkdir -p "${LOG:h}"
+	if (( force )); then
+		log "force-killing pid $pid: ${cmd[1,120]}"
+		kill -KILL "$pid" 2>/dev/null || true
+	else
+		log "stopping pid $pid: ${cmd[1,120]}"
+		kill -TERM "$pid" 2>/dev/null || true
+		local deadline=$((SECONDS + 5))
+		while (( SECONDS < deadline )) && kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+		if kill -0 "$pid" 2>/dev/null; then
+			log "escalating pid $pid to SIGKILL"
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+	fi
+	return 0
 }
 
 # Clean RAM while everything keeps running: no apps, servers or jobs are touched.
@@ -350,6 +543,7 @@ stop_omlx() {
 }
 
 start_omlx() {
+	local profile=${1:-solo}
 	if omlx_answering; then
 		log "oMLX already answering at $OMLX_URL"
 		return 0
@@ -359,13 +553,20 @@ start_omlx() {
 		return 1
 	fi
 	mkdir -p "${OMLX_LOG:h}" "$HOME/.omlx/models" "$HOME/.omlx/cache"
-	log "starting oMLX server ($OMLX_BIN serve); log: $OMLX_LOG"
+	local hot_cache=32GB mem_guard=balanced
+	if [[ $profile == dual ]]; then
+		# Co-serve profile alongside Darkbloom: 16 GiB RAM hot cache + 40 GiB SSD write-through
+		# + safe memory guard (~20% headroom) so Darkbloom + macOS never face memory pressure.
+		hot_cache=16GB
+		mem_guard=safe
+	fi
+	log "starting oMLX server ($OMLX_BIN serve, profile=$profile, hot-cache=$hot_cache, guard=$mem_guard); log: $OMLX_LOG"
 	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 		"$OMLX_BIN" serve --headless --host 127.0.0.1 --port 11236 \
 		--model-dir "$HOME/.omlx/models" --no-hf-cache \
-		--hot-cache-max-size 32GB --hot-cache-write-through \
+		--hot-cache-max-size "$hot_cache" --hot-cache-write-through \
 		--paged-ssd-cache-dir "$HOME/.omlx/cache" --paged-ssd-cache-max-size 40GB \
-		--memory-guard balanced </dev/null >>"$OMLX_LOG" 2>&1 &!
+		--memory-guard "$mem_guard" </dev/null >>"$OMLX_LOG" 2>&1 &!
 	local deadline=$((SECONDS + 60))
 	until omlx_answering || (( SECONDS >= deadline )); do sleep 1; done
 	omlx_answering && log "oMLX answering at $OMLX_URL" \
@@ -401,12 +602,8 @@ start_sushi() {
 	fi
 }
 
-serve_darkbloom() {
-	stop_mlx
-	stop_tensorfold
-	stop_sushi
-	stop_omlx
-	free_memory $DARKBLOOM_APP
+start_darkbloom_loaded() {
+	local wait_loaded=${1:-0}
 	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
 	if darkbloom_running && (( ${#missing} == 0 )); then
 		log "darkbloom already running with all models loaded"
@@ -420,6 +617,7 @@ serve_darkbloom() {
 		for m in $models; do args+=(--model "$m"); done
 		if (( ${#args} == 0 )); then
 			log "no enabled_models in $DARKBLOOM_CONFIG; not starting darkbloom"
+			return 0
 		else
 			launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
 			launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
@@ -427,6 +625,26 @@ serve_darkbloom() {
 			"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
 		fi
 	fi
+	if (( wait_loaded )); then
+		local deadline=$((SECONDS + 90))
+		while (( SECONDS < deadline )); do
+			missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
+			if darkbloom_running && (( ${#missing} == 0 )); then
+				log "darkbloom models loaded and warm"
+				break
+			fi
+			sleep 2
+		done
+	fi
+}
+
+serve_darkbloom() {
+	stop_mlx
+	stop_tensorfold
+	stop_sushi
+	stop_omlx
+	free_memory $DARKBLOOM_APP
+	start_darkbloom_loaded 0
 }
 
 # Close any window an app auto-opens on launch so it stays menu-bar / tray-only.
@@ -564,7 +782,22 @@ serve_omlx() {
 	stop_tensorfold
 	stop_sushi
 	free_memory
-	start_omlx
+	start_omlx solo
+}
+
+serve_dual() {
+	stop_mlx
+	stop_tensorfold
+	stop_sushi
+	# If Darkbloom isn't already loaded with all configured models, stop oMLX briefly so Darkbloom's
+	# startup free-memory preload check sees full headroom, then launch oMLX in safe dual profile.
+	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
+	if ! darkbloom_running || (( ${#missing} > 0 )); then
+		stop_omlx
+	fi
+	free_memory $DARKBLOOM_APP $OMLX_APP
+	start_darkbloom_loaded 1
+	start_omlx dual
 }
 
 # Reclaim file cache without quitting desktop apps so background engine swaps start with full Metal headroom.
@@ -608,7 +841,7 @@ restore_mode() {
 			stop_tensorfold
 			stop_sushi
 			reclaim_for_restore
-			start_omlx
+			start_omlx solo
 			;;
 		darkbloom)
 			stop_mlx
@@ -616,20 +849,21 @@ restore_mode() {
 			stop_sushi
 			stop_omlx
 			reclaim_for_restore
-			if darkbloom_running; then
-				log "darkbloom already running in background"
+			start_darkbloom_loaded 0
+			;;
+		dual)
+			stop_mlx
+			stop_tensorfold
+			stop_sushi
+			local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
+			if ! darkbloom_running || (( ${#missing} > 0 )); then
+				stop_omlx
+				reclaim_for_restore
+				start_darkbloom_loaded 1
 			else
-				local models=(${(f)"$(configured_models)"}) args=(); models=(${models:#})
-				for m in $models; do args+=(--model "$m"); done
-				if (( ${#args} == 0 )); then
-					log "no enabled_models in $DARKBLOOM_CONFIG; not starting darkbloom"
-				else
-					launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
-					launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
-					log "starting darkbloom in background: ${models[*]}"
-					"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
-				fi
+				omlx_answering || reclaim_for_restore
 			fi
+			start_omlx dual
 			;;
 	esac
 	log "serve-mode restore $mode: done ($(mem_in_use))"
@@ -714,9 +948,288 @@ show_status() {
 	return 0
 }
 
+stop_single_engine() {
+	local eng=$1
+	mkdir -p "${LOG:h}"
+	log "serve-mode stop-engine $eng (before: $(mem_in_use))"
+	case $eng in
+		darkbloom) stop_darkbloom ;;
+		mlx) stop_mlx ;;
+		tensorfold) stop_tensorfold ;;
+		sushi) stop_sushi ;;
+		omlx) stop_omlx ;;
+		*) print -u2 "unknown engine: $eng"; return 2 ;;
+	esac
+	reclaim_for_restore
+	log "serve-mode stop-engine $eng: done (after: $(mem_in_use))"
+}
+
+# Grouped memory snapshot of running GUI apps, LLM engines, heavy jobs and user processes.
+# Output: JSON object {memory: {...}, items: [...]} sorted by RSS descending.
+procs_json() {
+	KEEP_APPS_CSV="${(j:,:)KEEP_APPS}" HEAVY_GIB_VAL="$HEAVY_GIB" /usr/bin/python3 - <<'PY'
+import json, os, re, subprocess, sys
+
+uid = os.getuid()
+keep_apps = set(x for x in os.environ.get("KEEP_APPS_CSV", "").split(",") if x)
+heavy_gib = float(os.environ.get("HEAVY_GIB_VAL", "4"))
+
+def run_out(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return ""
+
+# 1. System memory breakdown
+total_bytes = int(run_out(["sysctl", "-n", "hw.memsize"]).strip() or "0")
+total_gib = round(total_bytes / (1024**3), 1)
+vm = run_out(["vm_stat"])
+psize = 16384
+m_ps = re.search(r"page size of (\d+) bytes", vm)
+if m_ps:
+    psize = int(m_ps.group(1))
+def vm_pages(label):
+    m = re.search(rf"{re.escape(label)}:\s+(\d+)", vm)
+    return int(m.group(1)) if m else 0
+
+wired = vm_pages("Pages wired down") * psize / (1024**3)
+apps = vm_pages("Anonymous pages") * psize / (1024**3)
+comp = vm_pages("Pages occupied by compressor") * psize / (1024**3)
+free = vm_pages("Pages free") * psize / (1024**3)
+cached = (vm_pages("File-backed pages") + vm_pages("Pages purgeable")) * psize / (1024**3)
+used = wired + apps + comp
+lvl = run_out(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip()
+pressure = {"4": "critical", "2": "warn"}.get(lvl, "normal")
+metal_limit_mb = int(run_out(["sysctl", "-n", "iogpu.wired_limit_mb"]).strip() or "0")
+
+# 2. Running GUI/menu-bar apps from lsappinfo
+apps_by_path = {}
+apps_meta = {}
+ls_out = run_out(["lsappinfo", "list"])
+cur = {}
+def flush_app():
+    bid = cur.get("bid", "")
+    bpath = cur.get("path", "")
+    atype = cur.get("type", "")
+    name = cur.get("name", "")
+    if bid and bpath and atype in ("Foreground", "UIElement") and ".app/Contents/" not in bpath:
+        is_sys_ui = (atype == "UIElement" and (bid.startswith("com.apple.") or bpath.startswith("/System/") or bpath.startswith("/Library/Apple/")))
+        if not is_sys_ui:
+            apps_by_path[bpath] = bid
+            apps_meta[bid] = {
+                "name": name or os.path.basename(bpath).removesuffix(".app"),
+                "bundle_id": bid,
+                "bundle_path": bpath,
+                "type": atype,
+                "protected": (bid in keep_apps) or bid.startswith("com.apple."),
+            }
+for line in ls_out.splitlines():
+    m_hdr = re.match(r'^\s*\d+\)\s+"([^"]+)"', line)
+    if m_hdr:
+        flush_app()
+        cur = {"name": m_hdr.group(1)}
+        continue
+    m_bid = re.search(r'bundleID="([^"]+)"', line)
+    if m_bid:
+        cur["bid"] = m_bid.group(1)
+    m_bp = re.search(r'bundle path="([^"]+)"', line)
+    if m_bp:
+        cur["path"] = m_bp.group(1)
+    m_ty = re.search(r'type="([^"]+)"', line)
+    if m_ty:
+        cur["type"] = m_ty.group(1)
+flush_app()
+
+# Longest bundle paths first for accurate prefix match
+sorted_bundle_paths = sorted(apps_by_path.keys(), key=len, reverse=True)
+
+ENGINE_RULES = [
+    ("darkbloom", "Darkbloom", "io.darkbloom.provider", re.compile(r"(/\.darkbloom/|/darkbloom\b)")),
+    ("omlx", "oMLX", "app.omlx", re.compile(r"(/oMLX\.app/|omlx\.cli\s+serve|(^|/)omlx-server(\s|$)|omlx-cli\s+serve)")),
+    ("sushi", "Sushi", None, re.compile(r"((^|/)sushi(\s+(serve|--serve|run))(\s|$)|(^|/)sushibar(\s|$))")),
+    ("tensorfold", "TensorFold", "dev.tensorfold.studio", re.compile(r"(/TensorFold\.app/|tensorfold-native)")),
+    ("mlx", "MLX-Serve", "com.dalcu.mlx-core", re.compile(r"(/MLX-Serve\.app/|MLXCore|(^|/)mlx-serve(\s|$))")),
+]
+
+def match_engine(args):
+    for key, label, bid, rx in ENGINE_RULES:
+        if rx.search(args):
+            return key, label, bid
+    return None
+
+def short_proc_name(args):
+    parts = args.split()
+    if not parts:
+        return "process"
+    exe = os.path.basename(parts[0])
+    if exe in ("python", "python3", "node", "ruby", "zsh", "bash", "sh") and len(parts) > 1:
+        for p in parts[1:4]:
+            if not p.startswith("-"):
+                script = os.path.basename(p)
+                if script:
+                    return f"{exe} · {script}"
+    return exe
+
+# 3. Inspect user processes
+ps_out = run_out(["ps", "-U", str(uid), "-o", "pid=,rss=,pcpu=,etime=,args="])
+groups = {}
+standalone = []
+
+for line in ps_out.splitlines():
+    m = re.match(r"^\s*(\d+)\s+(\d+)\s+([0-9.]+)\s+(\S+)\s+(.*)$", line)
+    if not m:
+        continue
+    pid = int(m.group(1))
+    rss_kib = int(m.group(2))
+    cpu = float(m.group(3))
+    etime = m.group(4)
+    args = m.group(5).strip()
+    if pid == os.getpid():
+        continue
+    rss_gib = rss_kib / 1048576.0
+
+    eng = match_engine(args)
+    if eng:
+        ekey, elabel, ebid = eng
+        gid = f"engine:{ekey}"
+        g = groups.setdefault(gid, {
+            "id": gid, "kind": "engine", "name": elabel, "engine": ekey,
+            "bundle_id": ebid, "bundle_path": apps_meta.get(ebid, {}).get("bundle_path"),
+            "pid": pid, "pids": [], "proc_count": 0, "rss_gib": 0.0, "cpu_pct": 0.0,
+            "protected": False, "is_heavy": False, "command": args[:200], "max_rss": -1,
+        })
+        g["pids"].append(pid)
+        g["proc_count"] += 1
+        g["rss_gib"] += rss_gib
+        g["cpu_pct"] += cpu
+        if rss_kib > g["max_rss"]:
+            g["max_rss"] = rss_kib
+            g["pid"] = pid
+            g["command"] = args[:200]
+        continue
+
+    matched_bid = None
+    for bp in sorted_bundle_paths:
+        if args.startswith(bp + "/") or args == bp:
+            matched_bid = apps_by_path[bp]
+            break
+
+    if matched_bid:
+        meta = apps_meta[matched_bid]
+        gid = f"app:{matched_bid}"
+        g = groups.setdefault(gid, {
+            "id": gid, "kind": "app", "name": meta["name"], "engine": None,
+            "bundle_id": matched_bid, "bundle_path": meta["bundle_path"],
+            "pid": pid, "pids": [], "proc_count": 0, "rss_gib": 0.0, "cpu_pct": 0.0,
+            "protected": meta["protected"], "is_heavy": False, "command": args[:200], "max_rss": -1,
+        })
+        g["pids"].append(pid)
+        g["proc_count"] += 1
+        g["rss_gib"] += rss_gib
+        g["cpu_pct"] += cpu
+        if rss_kib > g["max_rss"]:
+            g["max_rss"] = rss_kib
+            g["pid"] = pid
+            g["command"] = args[:200]
+        continue
+
+    if rss_gib < 0.05:
+        continue
+
+    # Skip Apple system agents under /System/Library/ unless very large
+    if (args.startswith("/System/") or args.startswith("/usr/libexec/")) and rss_gib < 0.5:
+        continue
+
+    is_protected = (
+        args.startswith("/System/") or args.startswith("/usr/libexec/")
+        or "local_llm_router.mjs" in args or "ServeMode.app" in args
+    )
+    is_agent = bool(re.match(r"^(omp|.*/omp)(\s|$)", args))
+    is_heavy = (not is_protected) and (not is_agent) and (rss_gib >= heavy_gib)
+    standalone.append({
+        "id": f"pid:{pid}",
+        "kind": "job" if is_heavy else "process",
+        "name": short_proc_name(args),
+        "detail": f"pid {pid} · up {etime}",
+        "engine": None,
+        "bundle_id": None,
+        "bundle_path": None,
+        "pid": pid,
+        "pids": [pid],
+        "proc_count": 1,
+        "rss_gib": round(rss_gib, 2),
+        "cpu_pct": round(cpu, 1),
+        "protected": is_protected,
+        "is_heavy": is_heavy,
+        "command": args[:240],
+    })
+
+items = []
+for g in groups.values():
+    g.pop("max_rss", None)
+    g["rss_gib"] = round(g["rss_gib"], 2)
+    g["cpu_pct"] = round(g["cpu_pct"], 1)
+    if g["kind"] == "app" and g["rss_gib"] < 0.03:
+        continue
+    if g["kind"] == "engine":
+        g["detail"] = f"LLM engine · {g['proc_count']} proc" + ("s" if g["proc_count"] != 1 else "")
+    else:
+        suffix = " · protected" if g["protected"] else ""
+        g["detail"] = f"{g['proc_count']} proc" + ("s" if g["proc_count"] != 1 else "") + suffix
+    items.append(g)
+
+items.extend(standalone)
+items.sort(key=lambda x: (-x["rss_gib"], x["name"].lower()))
+items = items[:60]
+
+print(json.dumps({
+    "memory": {
+        "total_gib": total_gib,
+        "used_gib": round(used, 1),
+        "wired_gib": round(wired, 1),
+        "apps_gib": round(apps, 1),
+        "compressed_gib": round(comp, 1),
+        "cached_gib": round(cached, 1),
+        "free_gib": round(free, 1),
+        "pressure": pressure,
+        "metal_wired_limit_mb": metal_limit_mb,
+    },
+    "items": items,
+}))
+PY
+}
+
+show_procs() {
+	procs_json | jq -r '
+		"Memory: \(.memory.used_gib) / \(.memory.total_gib) GiB (wired \(.memory.wired_gib), apps \(.memory.apps_gib), compressed \(.memory.compressed_gib), cached \(.memory.cached_gib), free \(.memory.free_gib)) · pressure: \(.memory.pressure)",
+		"",
+		(.items[:25][] | "  \(.rss_gib | tostring | (if contains(".") then . else . + ".0" end)) GiB  [\(.kind)]  \(.name)  (\(.detail))")'
+}
+
+# Per-engine summed RSS in GiB as JSON object {darkbloom, omlx, sushi, tensorfold, mlx}.
+engine_mem_json() {
+	ps -U $UID -o rss=,args= 2>/dev/null | awk '
+		{
+			rss = $1 / 1048576.0
+			$1 = ""
+			if ($0 ~ /\/\.darkbloom\/|\/darkbloom([[:space:]]|$)/) db += rss
+			else if ($0 ~ /\/oMLX\.app\/|omlx\.cli serve|omlx-server|omlx-cli serve/) omlx += rss
+			else if ($0 ~ /(^|\/)sushi (serve|--serve|run)|(^|\/)sushibar/) sushi += rss
+			else if ($0 ~ /\/TensorFold\.app\/|tensorfold-native/) tf += rss
+			else if ($0 ~ /\/MLX-Serve\.app\/|MLXCore|(^|\/)mlx-serve/) mlx += rss
+		}
+		END {
+			printf "{\"darkbloom\":%.1f,\"omlx\":%.1f,\"sushi\":%.1f,\"tensorfold\":%.1f,\"mlx\":%.1f}\n",
+				db+0, omlx+0, sushi+0, tf+0, mlx+0
+		}'
+}
+
 # show_status as one JSON object; heavy_jobs as [{pid, gib, command}].
 status_json() {
-	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false omlx_run=false omlx_ans=false mem=($(mem_used_free))
+	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false omlx_run=false omlx_ans=false dual_active=false
+	local mb=($(mem_breakdown)) pressure=$(mem_pressure_level) eng_mem=$(engine_mem_json) metal_mb=$(metal_limit_mb) empty_obj='{}'
+	local quit_cnt=0
+	[[ -s $QUIT_LIST ]] && quit_cnt=$(awk 'NF{c++} END{print c+0}' "$QUIT_LIST" 2>/dev/null)
 	[[ -s $MODE_FILE ]] && mode=$(<$MODE_FILE)
 	if darkbloom_running; then
 		db=true
@@ -729,7 +1242,8 @@ status_json() {
 	(sushi_running || [[ $sushi_ans == true ]]) && sushi_run=true
 	omlx_answering && omlx_ans=true
 	(omlx_running || [[ $omlx_ans == true ]]) && omlx_run=true
-	local r_run=false r_swap=false r_to=null r_flight=0 active_models='[]' r_json
+	[[ $db == true && $omlx_ans == true ]] && dual_active=true
+	local r_run=false r_swap=false r_to=null r_flight=0 active_models='[]' backend_models='{}' r_json
 	r_json=$(curl -fsS -m 1 "$ROUTER_URL" 2>/dev/null || true)
 	if [[ -n $r_json ]] && jq -e . >/dev/null 2>&1 <<< "$r_json"; then
 		r_run=true
@@ -737,55 +1251,81 @@ status_json() {
 		r_to=$(jq -c '.swapping_to // null' <<< "$r_json")
 		r_flight=$(jq -r '.in_flight // 0' <<< "$r_json")
 		active_models=$(jq -c '[.active_backends[]?.models[]?] | unique' <<< "$r_json" 2>/dev/null || print '[]')
+		backend_models=$(jq -c 'reduce (.active_backends // [])[] as $b ({}; .[(if $b.name == "mlx-serve" then "mlx" else $b.name end)] = ($b.models // []))' <<< "$r_json" 2>/dev/null || print '{}')
 	fi
 	heavy_jobs | jq -Rn --arg mode "$mode" --argjson db $db --argjson loaded "${loaded:-[]}" --argjson mlx $mlx \
 		--argjson tf_run $tf_run --argjson tf_srv $tf_srv \
 		--argjson sushi_run $sushi_run --argjson sushi_ans $sushi_ans \
 		--argjson omlx_run $omlx_run --argjson omlx_ans $omlx_ans \
+		--argjson dual_active $dual_active --argjson quit_cnt "${quit_cnt:-0}" \
 		--argjson r_run $r_run --argjson r_swap $r_swap --argjson r_to "${r_to:-null}" \
 		--argjson r_flight "${r_flight:-0}" --argjson active_models "${active_models:-[]}" \
-		--argjson used $mem[1] --argjson free $mem[2] --argjson heavy $HEAVY_GIB '
+		--argjson backend_models "${backend_models:-$empty_obj}" --argjson eng_mem "${eng_mem:-$empty_obj}" \
+		--argjson used "${mb[1]:-0}" --argjson free "${mb[2]:-0}" \
+		--argjson wired "${mb[3]:-0}" --argjson apps "${mb[4]:-0}" \
+		--argjson comp "${mb[5]:-0}" --argjson cached "${mb[6]:-0}" \
+		--argjson metal_mb "${metal_mb:-0}" \
+		--arg pressure "$pressure" --argjson heavy $HEAVY_GIB '
 		{mode: $mode, darkbloom_running: $db, darkbloom_loaded_models: $loaded, mlx_answering: $mlx,
 		 tensorfold_running: $tf_run, tensorfold_serving: $tf_srv,
 		 sushi_running: $sushi_run, sushi_answering: $sushi_ans,
 		 omlx_running: $omlx_run, omlx_answering: $omlx_ans,
+		 dual_active: $dual_active, quit_apps_count: $quit_cnt,
 		 router_running: $r_run, router_auto_swap: $r_swap, router_swapping_to: $r_to,
 		 router_in_flight: $r_flight, active_models: $active_models,
-		 mem_used_gib: $used, mem_free_gib: $free, heavy_gib: $heavy,
+		 backend_models: $backend_models, engine_mem_gib: $eng_mem,
+		 mem_used_gib: $used, mem_free_gib: $free,
+		 mem_wired_gib: $wired, mem_apps_gib: $apps,
+		 mem_compressed_gib: $comp, mem_cached_gib: $cached,
+		 mem_pressure: $pressure, metal_wired_limit_mb: $metal_mb, heavy_gib: $heavy,
 		 heavy_jobs: [inputs | select(length > 0) | split("\t")
 			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
 }
 
-usage() { print -u2 "usage: serve-mode darkbloom | mlx | tensorfold | sushi | omlx [--stop-jobs] | restore [--force] | stop | off | status [--json] | clean"; exit 2; }
+usage() { print -u2 "usage: serve-mode darkbloom | mlx | tensorfold | sushi | omlx | dual [--stop-jobs] [--keep-apps] | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | status [--json] | clean"; exit 2; }
 
 case ${1:-} in
-	darkbloom|mlx|tensorfold|sushi|omlx)
-		[[ -z ${2:-} || $2 == --stop-jobs ]] || usage
+	darkbloom|mlx|tensorfold|sushi|omlx|dual)
+		target_mode=$1; shift
+		stop_jobs_flag=''
+		keep_apps_flag=0
+		for arg in "$@"; do
+			case $arg in
+				--stop-jobs) stop_jobs_flag=--stop-jobs ;;
+				--keep-apps) keep_apps_flag=1 ;;
+				*) usage ;;
+			esac
+		done
 		mkdir -p "${LOG:h}" "$STATE_DIR"
 		heavy=$(heavy_jobs)
-		if [[ -n $heavy && ${2:-} != --stop-jobs ]]; then
-			print -u2 "serve-mode $1: not starting. These jobs hold RAM the server needs (a server next to jobs like these panicked this Mac):"
+		if [[ -n $heavy && -z $stop_jobs_flag ]]; then
+			print -u2 "serve-mode $target_mode: not starting. These jobs hold RAM the server needs (a server next to jobs like these panicked this Mac):"
 			print -r -- $heavy | awk -F'\t' '{printf "  pid %s  %s GiB  %s\n", $1, $2, $3}' >&2
-			print -u2 "Wait for them to finish, or run: serve-mode $1 --stop-jobs"
+			print -u2 "Wait for them to finish, or run: serve-mode $target_mode --stop-jobs"
 			exit 1
 		fi
 		# New session: survives the terminal that started it being quit.
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$0" _serve "$1" ${2:-} </dev/null >/dev/null 2>&1 &!
-		print "serve-mode $1: closing apps and starting $1 in the background; log: $LOG"
+			"$0" _serve "$target_mode" "$keep_apps_flag" "$stop_jobs_flag" </dev/null >/dev/null 2>&1 &!
+		if (( keep_apps_flag )); then
+			print "serve-mode $target_mode: starting $target_mode in the background (keeping apps open); log: $LOG"
+		else
+			print "serve-mode $target_mode: closing apps and starting $target_mode in the background; log: $LOG"
+		fi
 		;;
-	_serve) trim_log; MODE=$2; STOP_JOBS=${3:-}; serve ;;
+	_serve) trim_log; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
 	restore)
 		[[ -z ${2:-} || $2 == --force ]] || usage
-		[[ -s $MODE_FILE ]] || exit 0
-		saved_mode=$(<$MODE_FILE)
-		[[ $saved_mode == (darkbloom|mlx|tensorfold|sushi|omlx) ]] || exit 0
 		mkdir -p "${LOG:h}" "$STATE_DIR"
 		boot_id=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
 		if [[ ${2:-} != --force && -n $boot_id && -f $BOOT_RESTORED_FILE && $(<$BOOT_RESTORED_FILE) == $boot_id ]]; then
 			exit 0
 		fi
 		[[ -n $boot_id ]] && print -r -- "$boot_id" > "$BOOT_RESTORED_FILE"
+		restore_metal_limit
+		[[ -s $MODE_FILE ]] || exit 0
+		saved_mode=$(<$MODE_FILE)
+		[[ $saved_mode == (darkbloom|mlx|tensorfold|sushi|omlx|dual) ]] || exit 0
 		heavy=$(heavy_jobs)
 		if [[ -n $heavy ]]; then
 			trim_log
@@ -798,7 +1338,30 @@ case ${1:-} in
 		;;
 	_restore) trim_log; restore_mode "$2" ;;
 	stop) trim_log; stop_all_servers ;;
+	stop-engine) [[ -n ${2:-} ]] || usage; trim_log; stop_single_engine "$2" ;;
 	off) trim_log; turn_off ;;
+	quit-apps) trim_log; quit_non_essential_apps ;;
+	quit-app)
+		[[ -n ${2:-} ]] || usage
+		force_flag=0; [[ ${3:-} == --force ]] && force_flag=1
+		trim_log; quit_one_app "$2" "$force_flag"
+		;;
+	kill-pid)
+		[[ -n ${2:-} ]] || usage
+		force_flag=0; [[ ${3:-} == --force ]] && force_flag=1
+		trim_log; kill_one_pid "$2" "$force_flag"
+		;;
+	procs)
+		case ${2:-} in
+			'') show_procs ;;
+			--json) procs_json ;;
+			*) usage ;;
+		esac
+		;;
+	metal-limit)
+		[[ $# -le 2 ]] || usage
+		trim_log; set_metal_limit "${2:-}"
+		;;
 	status)
 		case ${2:-} in
 			'') show_status ;;

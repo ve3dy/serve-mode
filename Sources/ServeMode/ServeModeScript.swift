@@ -38,9 +38,28 @@ enum ServeModeScript {
 		}
 	}
 
+	/// `serve-mode procs --json`; nil snapshot plus an error text when it fails.
+	static func procs(done: @escaping @MainActor (ProcSnapshot?, String?) -> Void) {
+		run(["procs", "--json"]) { result in
+			if result.status == 0, let snap = try? JSONDecoder().decode(ProcSnapshot.self, from: Data(result.stdout.utf8)) {
+				done(snap, nil)
+			} else {
+				done(nil, result.stderr.isEmpty ? "serve-mode procs --json failed (\(result.status))" : result.stderr)
+			}
+		}
+	}
+
 	/// `serve-mode clean`; on success the "freed N GiB" part of its output.
 	static func clean(done: @escaping @MainActor (Result, String?) -> Void) {
 		run(["clean"]) { result in
+			let freed = result.stdout.range(of: #"freed [0-9.]+ GiB"#, options: .regularExpression).map { String(result.stdout[$0]) }
+			done(result, result.status == 0 ? (freed ?? "done") : nil)
+		}
+	}
+
+	/// `serve-mode quit-apps`; on success the "freed N GiB" part of its output.
+	static func quitApps(done: @escaping @MainActor (Result, String?) -> Void) {
+		run(["quit-apps"]) { result in
 			let freed = result.stdout.range(of: #"freed [0-9.]+ GiB"#, options: .regularExpression).map { String(result.stdout[$0]) }
 			done(result, result.status == 0 ? (freed ?? "done") : nil)
 		}
