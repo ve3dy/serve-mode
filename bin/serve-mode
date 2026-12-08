@@ -48,7 +48,9 @@ SUSHIBAR_BIN=${SUSHIBAR_BIN:-$HOME/.local/bin/sushibar}
 SUSHI_LOG=$HOME/Library/Logs/sushi.log
 ROUTER_PORT=${SERVE_MODE_ROUTER_PORT:-11230}
 ROUTER_URL="http://127.0.0.1:${ROUTER_PORT}/router/status"
-ROUTER_BIN=${SERVE_MODE_ROUTER_BIN:-"${0:A:h}/serve-mode-router"}
+SCRIPT_PATH="${0:A}"
+SCRIPT_DIR="${SCRIPT_PATH:h}"
+ROUTER_BIN=${SERVE_MODE_ROUTER_BIN:-"${SCRIPT_DIR}/serve-mode-router"}
 ROUTER_LOG=$HOME/Library/Logs/serve-mode-router.log
 OMLX_APP=app.omlx
 OMLX_BIN=${OMLX_BIN:-/Applications/oMLX.app/Contents/MacOS/omlx-cli}
@@ -1579,7 +1581,7 @@ start_router() {
 		return 1
 	fi
 	log "starting built-in router ($ROUTER_BIN on 127.0.0.1:${ROUTER_PORT}); log: $ROUTER_LOG"
-	SERVE_MODE_BIN="${0:A}" SERVE_MODE_ROUTER_PORT="$ROUTER_PORT" \
+	SERVE_MODE_BIN="$SCRIPT_PATH" SERVE_MODE_ROUTER_PORT="$ROUTER_PORT" \
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 		"$ROUTER_BIN" </dev/null >>"$ROUTER_LOG" 2>&1 &!
 	local deadline=$((SECONDS + 10))
@@ -1608,7 +1610,7 @@ stop_router() {
 }
 
 serve_mode_version() {
-	local vfile="${0:A:h}/../VERSION"
+	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
 	print "0.1.0"
 }
@@ -1787,7 +1789,7 @@ perform_update() {
 	fi
 
 	# If installed from a git clone, update via git pull + make install when the worktree is clean.
-	local repo_root="${0:A:h:h}"
+	local repo_root="${SCRIPT_DIR:h}"
 	if [[ -d "$repo_root/.git" ]]; then
 		if [[ -n $(git -C "$repo_root" status --porcelain 2>/dev/null) ]]; then
 			print -u2 "serve-mode update: git checkout at $repo_root has uncommitted changes; commit/stash first or install via install.sh"
