@@ -5,28 +5,86 @@ import AppKit
 final class Controller {
 	private(set) var status: Status?
 	private(set) var statusError: String?
-	private(set) var busy: String?        // "Cleaning RAM…" while a command runs
-	private(set) var lastClean: String?   // "freed 12.3 GiB at 10:36"
+	private(set) var busy: String?
+	private(set) var lastClean: CleanResult?
 	private var refreshing = false
-	/// Called on the main thread whenever any state above changes.
-	var onChange: () -> Void = {}
-	/// Called with "freed N GiB" after a successful Clean RAM / Quit Apps.
-	var onCleaned: (String) -> Void = { _ in }
 
-	var mode: ServeModeKind { status?.kind ?? .off }
+	// Multi-select engine & model draft state (never clobbered by 10 s background polls while dirty).
+	private(set) var selectedEngines: Set<EngineID> = []
+	private(set) var selectionDirty = false
+	private(set) var selectedModels: [EngineID: [String]] = [:]
+	private(set) var modelsDirty = false
+	var keepAppsOnApply = true
+
+	// Metal limit draft state (explicit Apply / Auto; zero snap-back on poll).
+	private(set) var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
+	private(set) var metalDraftDirty = false
+	private(set) var applyingMetal = false
+	/// Optimistic override while `sysctl` settles so the slider and bar never flicker back.
+	private var optimisticMetalMB: Int?
+
+	var onChange: () -> Void = {}
+	var onFlash: (String) -> Void = { _ in }
+
+	var effectiveMetalMB: Int {
+		optimisticMetalMB ?? status?.metal_wired_limit_mb ?? 0
+	}
+
+	var effectiveMetalGiB: Double {
+		MetalLimit.effectiveGiB(wiredLimitMB: effectiveMetalMB)
+	}
+
+	var metalHasUnsavedChange: Bool {
+		let draftInt = Int(metalDraftGiB.rounded())
+		let currentInt = Int(effectiveMetalGiB.rounded())
+		return metalDraftDirty && draftInt != currentInt
+	}
+
+	var hasPendingRunnerChanges: Bool {
+		guard let status else { return false }
+		return selectedEngines != status.runningEngines || modelsDirty
+	}
+
+	var estimatedSelectedGiB: Double {
+		guard let status else { return 0 }
+		return status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
+	}
 
 	func refresh() {
 		guard !refreshing else { return }
 		refreshing = true
 		ServeModeScript.status { status, error in
 			self.refreshing = false
-			if let status { self.status = status }
+			if let status {
+				self.status = status
+				self.syncFromStatus(status)
+			}
 			self.statusError = error
 			self.onChange()
 		}
 	}
 
-	/// Restores the previously selected serve mode once per boot in background/tray mode.
+	private func syncFromStatus(_ status: Status) {
+		if let opt = optimisticMetalMB, status.metal_wired_limit_mb == opt {
+			optimisticMetalMB = nil
+		}
+		if !metalDraftDirty {
+			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
+		}
+		if !selectionDirty {
+			selectedEngines = status.runningEngines
+			let est = status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
+			keepAppsOnApply = est < 185
+		}
+		if !modelsDirty {
+			var map: [EngineID: [String]] = [:]
+			for eng in EngineID.allCases {
+				map[eng] = status.selectedModels(for: eng)
+			}
+			selectedModels = map
+		}
+	}
+
 	func restoreOnBoot() {
 		ServeModeScript.run(["restore"]) { [weak self] _ in
 			self?.refresh()
@@ -38,16 +96,135 @@ final class Controller {
 		onChange()
 	}
 
-	/// Re-checks the jobs (the cached list can be 10 s old), confirms, then starts the mode.
-	func serve(_ mode: ServeModeKind, keepAppsShortcut: Bool = false) {
+	// MARK: Multi-select runners & models
+
+	func toggleEngine(_ engine: EngineID) {
+		if selectedEngines.contains(engine) {
+			selectedEngines.remove(engine)
+		} else {
+			selectedEngines.insert(engine)
+		}
+		selectionDirty = (selectedEngines != (status?.runningEngines ?? []))
+		// Default to keeping apps for lighter combos (< 185 GB), quitting apps for giant ~200 GB engines.
+		if let s = status, !selectedEngines.isEmpty {
+			let est = s.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
+			keepAppsOnApply = est < 185
+		}
+		onChange()
+	}
+
+	func toggleModel(_ modelID: String, for engine: EngineID) {
+		var current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
+		if engine.supportsMultiModel {
+			if let idx = current.firstIndex(of: modelID) {
+				// Keep at least one model selected for Darkbloom.
+				if current.count > 1 { current.remove(at: idx) }
+			} else {
+				current.append(modelID)
+			}
+		} else {
+			current = [modelID]
+		}
+		selectedModels[engine] = current
+		// Persist immediately so CLI & next launch remember the choice.
+		ServeModeScript.setModels(engine: engine, models: current) { _ in }
+		// If this engine is currently running (or selected), mark dirty so user can click Apply to reload/switch.
+		if status?.isRunning(engine) == true {
+			modelsDirty = true
+		}
+		onChange()
+	}
+
+	func setKeepApps(_ keep: Bool) {
+		keepAppsOnApply = keep
+		onChange()
+	}
+
+	func resetSelection() {
+		selectionDirty = false
+		modelsDirty = false
+		if let s = status { syncFromStatus(s) }
+		onChange()
+	}
+
+	func applySelection() {
+		let targets = EngineID.allCases.filter { selectedEngines.contains($0) }
+		if targets.isEmpty {
+			selectionDirty = false
+			modelsDirty = false
+			stopServers()
+			return
+		}
+		let csv = targets.map(\.rawValue).joined(separator: ",")
+		let label = targets.map(\.displayName).joined(separator: " + ")
+		let keepApps = keepAppsOnApply
+
 		setBusy("Checking jobs…")
 		ServeModeScript.status { fresh, _ in
 			if let fresh { self.status = fresh }
 			self.setBusy(nil)
-			guard let args = Alerts.confirmServe(mode, jobs: (fresh ?? self.status)?.heavy_jobs ?? [], keepAppsShortcut: keepAppsShortcut) else { return }
-			self.runCommand(args, busy: "Starting \(mode.shortName)…", failure: "serve-mode \(mode.rawValue) failed")
+			let jobs = (fresh ?? self.status)?.heavy_jobs ?? []
+			var args = ["serve", csv]
+			if !jobs.isEmpty {
+				guard Alerts.confirmHeavyJobs(jobs, targetLabel: label) else { return }
+				args.append("--stop-jobs")
+			}
+			if keepApps {
+				args.append("--keep-apps")
+			}
+			self.selectionDirty = false
+			self.modelsDirty = false
+			self.runCommand(args, busy: "Applying \(targets.count == 1 ? targets[0].displayName : "\(targets.count) engines")…", failure: "serve-mode \(csv) failed")
 		}
 	}
+
+	// MARK: Metal Working Set Limit (explicit Apply + Auto)
+
+	func updateMetalDraft(_ gib: Double) {
+		metalDraftGiB = MetalLimit.snappedGiB(gib)
+		metalDraftDirty = true
+		onChange()
+	}
+
+	func cancelMetalDraft() {
+		metalDraftDirty = false
+		metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
+		onChange()
+	}
+
+	func applyMetalDraft(done: ((Bool) -> Void)? = nil) {
+		let targetGiB = Int(metalDraftGiB.rounded())
+		applyMetalLimit(gib: targetGiB, done: done)
+	}
+
+	func resetMetalLimitToAuto(done: ((Bool) -> Void)? = nil) {
+		applyMetalLimit(gib: nil, done: done)
+	}
+
+	func applyMetalLimit(gib: Int?, done: ((Bool) -> Void)? = nil) {
+		let targetMB = gib.map { $0 * 1024 } ?? 0
+		optimisticMetalMB = targetMB
+		metalDraftDirty = false
+		metalDraftGiB = MetalLimit.snappedGiB(MetalLimit.effectiveGiB(wiredLimitMB: targetMB))
+		applyingMetal = true
+		onChange()
+
+		let arg = gib.map(String.init) ?? "auto"
+		ServeModeScript.run(["metal-limit", arg]) { result in
+			self.applyingMetal = false
+			if result.status != 0 {
+				self.optimisticMetalMB = nil
+				Alerts.showFailure("Set Metal memory limit failed", result)
+			} else {
+				self.onFlash(gib.map { "Metal \($0) GB" } ?? "Metal Auto")
+			}
+			self.onChange()
+			self.refresh()
+			done?(result.status == 0)
+		}
+	}
+
+	// MARK: Standard actions
 
 	func turnOff() {
 		runCommand(["off"], busy: "Turning serve mode off…", failure: "serve-mode off failed")
@@ -67,20 +244,19 @@ final class Controller {
 		}
 	}
 
-	func cleanRAM(done: ((String?) -> Void)? = nil) {
-		setBusy("Cleaning RAM…")
-		ServeModeScript.clean { result, freed in
+	func cleanRAM(deep: Bool = false, done: ((CleanResult?) -> Void)? = nil) {
+		setBusy(deep ? "Deep cleaning RAM…" : "Cleaning RAM…")
+		ServeModeScript.clean(deep: deep) { result, cleaned in
 			self.busy = nil
-			if let freed {
-				let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
-				self.lastClean = "\(freed) at \(time)"
-				self.onCleaned(freed)
+			if let cleaned {
+				self.lastClean = cleaned
+				self.onFlash(cleaned.menuFlash)
 			} else {
 				Alerts.showFailure("Clean RAM failed", result)
 			}
 			self.onChange()
 			self.refresh()
-			done?(freed)
+			done?(cleaned)
 		}
 	}
 
@@ -90,7 +266,7 @@ final class Controller {
 		ServeModeScript.quitApps { result, freed in
 			self.busy = nil
 			if let freed {
-				self.onCleaned(freed)
+				self.onFlash(freed)
 			} else {
 				Alerts.showFailure("Quit Apps failed", result)
 			}
@@ -115,18 +291,6 @@ final class Controller {
 		if force { args.append("--force") }
 		ServeModeScript.run(args) { result in
 			if result.status != 0 { Alerts.showFailure("Stop process failed", result) }
-			self.refresh()
-			done?(result.status == 0)
-		}
-	}
-
-	/// Sets `iogpu.wired_limit_mb` (nil = reset to macOS Auto / 0).
-	func setMetalLimit(gib: Int?, done: ((Bool) -> Void)? = nil) {
-		let arg = gib.map(String.init) ?? "auto"
-		ServeModeScript.run(["metal-limit", arg]) { result in
-			if result.status != 0 {
-				Alerts.showFailure("Set Metal memory limit failed", result)
-			}
 			self.refresh()
 			done?(result.status == 0)
 		}

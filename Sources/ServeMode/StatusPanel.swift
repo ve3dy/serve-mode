@@ -1,6 +1,5 @@
-// The view layer: a plain template status item that opens a small popover hanging from it, in the
-// style of Control Center and menu-bar utilities: server toggles (including Darkbloom + oMLX dual
-// co-serve), a segmented memory gauge, and quick actions including the Memory & Processes manager.
+// Menu-bar popover: multi-select LLM runners with inline model selection, segmented memory bar,
+// lag-free Metal Working Set Limit slider with Apply/Auto buttons, and quick RAM/process actions.
 import AppKit
 import SwiftUI
 
@@ -11,9 +10,6 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	let controller: Controller
 	private let model: PanelModel
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-	/// An NSPopover anchored to the status item, not a free-floating panel: with "Automatically hide and
-	/// show the menu bar" on, macOS keeps the bar shown only for a popover hanging from its status item
-	/// (as for its own menus); a separate panel let the bar hide as soon as the pointer moved into it.
 	private let popover = NSPopover()
 	private var showSignal: DispatchSourceSignal?
 
@@ -22,12 +18,11 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		model = PanelModel(controller: controller)
 		super.init()
 		let hosting = NSHostingController(rootView: PanelView(model: model, perform: { [weak self] action in self?.perform(action) }))
-		hosting.sizingOptions = .preferredContentSize   // the popover follows rows appearing/disappearing
+		hosting.sizingOptions = .preferredContentSize
 		popover.contentViewController = hosting
-		popover.behavior = .transient                   // outside click or Escape closes it
+		popover.behavior = .transient
 		popover.animates = true
 		popover.delegate = self
-		// No arrow, so it reads as a menu dropping from the icon. Private key: skipped if it ever goes away.
 		if popover.responds(to: NSSelectorFromString("setShouldHideAnchor:")) {
 			popover.setValue(true, forKey: "shouldHideAnchor")
 		}
@@ -43,9 +38,8 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 			self?.model.changed()
 			self?.updateIcon()
 		}
-		controller.onCleaned = { [weak self] freed in self?.flash("\(freedAmount(freed)) freed") }
+		controller.onFlash = { [weak self] text in self?.flash(text) }
 
-		// `pkill -USR1 ServeMode` opens the popover (keyboard launchers, scripts, screenshots).
 		signal(SIGUSR1, SIG_IGN)
 		let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
 		source.setEventHandler { [weak self] in self?.show() }
@@ -54,19 +48,18 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		updateIcon()
 	}
 
-	/// Always a template image, so the menu bar draws it plain (white on a dark bar).
 	private func updateIcon() {
 		guard let button = statusItem.button else { return }
-		let mode = controller.mode
-		let serving = mode != .off || (controller.status?.anyServerRunning == true)
+		let running = controller.status?.runningEngines ?? []
+		let serving = !running.isEmpty
 		button.image = markIcon(serving: serving)
 		if let s = controller.status {
-			button.toolTip = "Serve Mode: \(mode.displayName) · \(formatGiB(s.mem_used_gib)) used (\(formatGiB(s.mem_free_gib)) free)"
+			let label = running.isEmpty ? "Idle" : EngineID.allCases.filter { running.contains($0) }.map(\.displayName).joined(separator: " + ")
+			button.toolTip = "Serve Mode: \(label) · \(formatGiB(s.mem_used_gib)) used (\(formatGiB(s.mem_free_gib)) free)"
 		}
-		button.image?.accessibilityDescription = "Serve Mode: \(mode == .off ? "not optimized" : "optimized for \(mode.displayName)")"
+		button.image?.accessibilityDescription = serving ? "Serve Mode: serving" : "Serve Mode: idle"
 	}
 
-	/// Shows `text` next to the icon for a few seconds (the popover is closed by the time a command ends).
 	private func flash(_ text: String) {
 		statusItem.button?.title = text
 		DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.statusItem.button?.title = "" }
@@ -84,8 +77,6 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	private func show() {
 		guard let button = statusItem.button else { return }
 		controller.refresh()
-		// Show before activating so .transient doesn't race with another UIElement app (e.g. MLX-Serve)
-		// yielding focus, then lift the popover window to popUpMenu level and make it key.
 		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
 		NSRunningApplication.current.activate()
 		if let win = popover.contentViewController?.view.window {
@@ -100,16 +91,28 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	}
 
 	private func perform(_ action: PanelAction) {
-		popover.performClose(nil)
-		let optionHeld = NSEvent.modifierFlags.contains(.option)
 		switch action {
-		case .serve(let mode): controller.serve(mode, keepAppsShortcut: optionHeld)
-		case .stopServers: controller.stopServers()
-		case .reopenApps: controller.turnOff()
-		case .cleanRAM: controller.cleanRAM()
-		case .openProcessManager: controller.openProcessManager()
-		case .openLog: controller.openLog()
-		case .quit: NSApp.terminate(nil)
+		case .applySelection:
+			popover.performClose(nil)
+			controller.applySelection()
+		case .stopServers:
+			popover.performClose(nil)
+			controller.stopServers()
+		case .reopenApps:
+			popover.performClose(nil)
+			controller.turnOff()
+		case .cleanRAM:
+			popover.performClose(nil)
+			controller.cleanRAM(deep: false)
+		case .openProcessManager:
+			popover.performClose(nil)
+			controller.openProcessManager()
+		case .openLog:
+			popover.performClose(nil)
+			controller.openLog()
+		case .quit:
+			popover.performClose(nil)
+			NSApp.terminate(nil)
 		}
 	}
 }
@@ -117,7 +120,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case serve(ServeModeKind), stopServers, reopenApps, cleanRAM, openProcessManager, openLog, quit
+	case applySelection, stopServers, reopenApps, cleanRAM, openProcessManager, openLog, quit
 }
 
 @MainActor
@@ -131,15 +134,15 @@ final class PanelModel: ObservableObject {
 struct PanelView: View {
 	@ObservedObject var model: PanelModel
 	let perform: (PanelAction) -> Void
+	@State private var expandedEngine: EngineID?
 
 	private var controller: Controller { model.controller }
 
 	var body: some View {
 		let status = controller.status
-		let mode = controller.mode
 		let idle = controller.busy == nil
 		VStack(alignment: .leading, spacing: 0) {
-			header(mode: mode)
+			header(status: status)
 			if let error = controller.statusError {
 				Label(error.split(separator: "\n").first.map(String.init) ?? error, systemImage: "exclamationmark.triangle")
 					.font(.system(size: 11))
@@ -150,136 +153,70 @@ struct PanelView: View {
 					.help(error)
 			}
 
-			ServerToggle(title: "Darkbloom + oMLX", icon: AnyView(DualIcon()),
-			             detail: dualDetail(status),
-			             active: mode == .dual || (status?.isDualActive == true),
-			             running: status?.isDualActive == true,
-			             enabled: idle && status != nil) { perform(.serve(.dual)) }
-				.help("Co-serve Darkbloom (earning) alongside oMLX (local Qwen4) on 256 GB with safe memory guard. ⌥-click to keep apps open.")
+			ForEach(EngineID.allCases) { engine in
+				RunnerRow(
+					engine: engine,
+					status: status,
+					selected: controller.selectedEngines.contains(engine),
+					selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
+					expanded: expandedEngine == engine,
+					enabled: idle && status != nil,
+					onToggleEngine: { controller.toggleEngine(engine) },
+					onToggleExpand: {
+						withAnimation(.easeInOut(duration: 0.14)) {
+							expandedEngine = (expandedEngine == engine) ? nil : engine
+						}
+					},
+					onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
+				)
+			}
 
-			PanelDivider()
-
-			ServerToggle(title: "Darkbloom", icon: AnyView(DarkbloomIcon()),
-			             detail: darkbloomDetail(status),
-			             active: mode == .darkbloom,
-			             running: status?.darkbloom_running == true,
-			             enabled: idle && status != nil) { perform(.serve(.darkbloom)) }
-				.help(status?.darkbloom_running == true ? status!.darkbloom_loaded_models.joined(separator: "\n") : "Serve Darkbloom solo. ⌥-click to keep apps open.")
-			ServerToggle(title: "oMLX", icon: AnyView(AppIcon(bundleID: "app.omlx", fallbackSymbol: "cpu")),
-			             detail: omlxDetail(status),
-			             active: mode == .omlx,
-			             running: status?.omlx_answering == true,
-			             enabled: idle && status != nil) { perform(.serve(.omlx)) }
-				.help(status?.omlx_answering == true ? (status?.models(for: "omlx") ?? []).joined(separator: "\n") : "Serve oMLX solo (32 GB hot cache). ⌥-click to keep apps open.")
-			ServerToggle(title: "Sushi", icon: AnyView(SushiIcon()),
-			             detail: genericEngineDetail(answering: status?.sushi_answering, running: status?.sushi_running, status: status, key: "sushi"),
-			             active: mode == .sushi,
-			             running: status?.sushi_answering == true,
-			             enabled: idle && status != nil) { perform(.serve(.sushi)) }
-				.help(status?.sushi_answering == true ? (status?.models(for: "sushi") ?? []).joined(separator: "\n") : "Serve DeepSeek-V4.1 Sushi (~200 GB).")
-			ServerToggle(title: "TensorFold", icon: AnyView(AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")),
-			             detail: genericEngineDetail(answering: status?.tensorfold_serving, running: status?.tensorfold_running, status: status, key: "tensorfold", readyLabel: "Ready"),
-			             active: mode == .tensorfold,
-			             running: status?.tensorfold_serving == true,
-			             enabled: idle && status != nil) { perform(.serve(.tensorfold)) }
-			ServerToggle(title: "MLX-Serve", icon: AnyView(AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")),
-			             detail: mlxDetail(status),
-			             active: mode == .mlx,
-			             running: status?.mlx_answering == true,
-			             enabled: idle && status != nil) { perform(.serve(.mlx)) }
+			if controller.hasPendingRunnerChanges {
+				ApplySelectionBar(
+					controller: controller,
+					enabled: idle,
+					onApply: { perform(.applySelection) },
+					onReset: { controller.resetSelection() }
+				)
+				.padding(.top, 4)
+			}
 
 			PanelDivider()
 			if let status {
 				RouterStatusRow(status: status)
-				MemoryGauge(status: status, onSetMetalLimit: { gib in
-					controller.setMetalLimit(gib: gib)
-				})
+				MemoryGauge(status: status, controller: controller)
 			}
 			PanelDivider()
 
 			ActionRow(title: "Memory & Processes…", symbol: "list.bullet.rectangle.portrait",
 			          detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\(plural($0.heavy_jobs.count, "heavy"))" } ?? nil,
 			          enabled: true) { perform(.openProcessManager) }
-				.help("Inspect RAM usage by app, job and server, and selectively quit apps or stop processes.")
+				.help("Inspect RAM usage by app, job and server, selectively quit/stop items, or run Deep Clean.")
 			ActionRow(title: "Clean RAM", glyph: AnyView(BroomGlyph()),
-			          detail: controller.lastClean.map(cleanedDetail), enabled: idle) { perform(.cleanRAM) }
+			          detail: controller.lastClean?.shortSummary, enabled: idle) { perform(.cleanRAM) }
+				.help("Stops idle Apple daemons, trims volatile app caches (when safe), and purges file cache. Reports active RAM freed and file cache purged separately.")
 			if status?.anyServerRunning == true {
 				ActionRow(title: "Stop Servers (Free GPU)", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
-					.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM. Auto-swap router will restart them on demand.")
+					.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM.")
 			}
 			if (status?.closedAppsCount ?? 0) > 0 {
 				let n = status?.closedAppsCount ?? 0
 				ActionRow(title: "Reopen Apps (\(n))", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
 					.help("Ends serve mode and reopens the \(plural(n, "app")) it closed. Running servers keep serving.")
-			} else if mode != .off {
+			} else if let s = status, s.mode != "off" {
 				ActionRow(title: "Exit Serve Mode", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
-					.help("Clears the active serve mode state. Running servers keep serving.")
+					.help("Clears the saved serve mode state. Running servers keep serving.")
 			}
 			ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
 			PanelDivider()
 			ActionRow(title: "Quit Serve Mode", symbol: "power", enabled: true) { perform(.quit) }
 		}
 		.padding(6)
-		.frame(width: 312)
+		.frame(width: 318)
 		.fixedSize(horizontal: false, vertical: true)
 	}
 
-	private func dualDetail(_ status: Status?) -> String {
-		guard let s = status else { return "–" }
-		let combinedMem = s.memGiB(for: "darkbloom") + s.memGiB(for: "omlx")
-		let memSuffix = combinedMem >= 1 ? " · \(formatGiB(combinedMem))" : ""
-		if s.isDualActive {
-			return "Both active\(memSuffix)"
-		}
-		if s.darkbloom_running && s.omlx_running {
-			return "Starting oMLX…"
-		}
-		if s.darkbloom_running {
-			return "Darkbloom up · click to add oMLX"
-		}
-		if s.omlx_answering {
-			return "oMLX up · click to add Darkbloom"
-		}
-		return "Co-serve · Earning + Local Qwen4"
-	}
-
-	private func darkbloomDetail(_ status: Status?) -> String {
-		guard let s = status else { return "–" }
-		guard s.darkbloom_running else { return "Stopped" }
-		let mem = s.memGiB(for: "darkbloom")
-		let base = plural(s.darkbloom_loaded_models.count, "model") + " loaded"
-		return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
-	}
-
-	private func omlxDetail(_ status: Status?) -> String {
-		guard let s = status else { return "–" }
-		if s.omlx_answering {
-			let base = engineDetail("Answering", models: s.models(for: "omlx"))
-			let mem = s.memGiB(for: "omlx")
-			return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
-		}
-		return s.omlx_running ? "Starting" : "Stopped"
-	}
-
-	private func mlxDetail(_ status: Status?) -> String {
-		guard let s = status else { return "–" }
-		guard s.mlx_answering else { return "Stopped" }
-		let base = engineDetail("Answering", models: s.models(for: "mlx"))
-		let mem = s.memGiB(for: "mlx")
-		return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
-	}
-
-	private func genericEngineDetail(answering: Bool?, running: Bool?, status: Status?, key: String, readyLabel: String = "Starting") -> String {
-		guard let s = status else { return "–" }
-		if answering == true {
-			let base = engineDetail("Answering", models: s.models(for: key))
-			let mem = s.memGiB(for: key)
-			return mem >= 1 ? "\(base) · \(formatGiB(mem))" : base
-		}
-		return running == true ? readyLabel : "Stopped"
-	}
-
-	private func header(mode: ServeModeKind) -> some View {
+	private func header(status: Status?) -> some View {
 		HStack(spacing: 8) {
 			Text("Serve Mode")
 				.font(.system(size: 13, weight: .semibold))
@@ -288,7 +225,7 @@ struct PanelView: View {
 				ProgressView().controlSize(.mini)
 				Text(busy)
 			} else {
-				Text(headerState(mode: mode))
+				Text(headerState(status: status))
 			}
 		}
 		.font(.system(size: 11))
@@ -298,94 +235,236 @@ struct PanelView: View {
 		.padding(.bottom, 8)
 	}
 
-	/// "Optimized · Dual" only when the mode's server(s) are actually up; a stale mode says so.
-	private func headerState(mode: ServeModeKind) -> String {
-		guard mode != .off else { return "Not optimized" }
-		if mode == .dual {
-			guard let s = controller.status else { return "Optimized · Dual" }
-			if s.isDualActive { return "Optimized · Dual" }
-			if s.darkbloom_running || s.omlx_running || s.omlx_answering { return "Optimized · Dual (partial)" }
-			return "Optimized · Dual stopped"
+	private func headerState(status: Status?) -> String {
+		guard let s = status else { return "Checking…" }
+		let running = EngineID.allCases.filter { s.isRunning($0) }
+		if running.isEmpty {
+			return s.mode == "off" ? "Idle" : "Saved · stopped"
 		}
-		let up: Bool?
-		switch mode {
-		case .mlx: up = controller.status?.mlx_answering
-		case .darkbloom: up = controller.status?.darkbloom_running
-		case .tensorfold: up = controller.status.map { $0.tensorfold_serving || $0.tensorfold_running }
-		case .sushi: up = controller.status.map { $0.sushi_answering || $0.sushi_running }
-		case .omlx: up = controller.status.map { $0.omlx_answering || $0.omlx_running }
-		case .dual, .off: up = nil
-		}
-		return up == false ? "Optimized · \(mode.shortName) stopped" : "Optimized · \(mode.shortName)"
+		if running.count == 1 { return "Serving · \(running[0].displayName)" }
+		return "Co-serving · \(running.count) engines"
 	}
 }
 
-/// A server row: its own app icon, name and state; the active serve mode gets a tinted row and a check.
-private struct ServerToggle: View {
-	let title: String
-	let icon: AnyView
-	let detail: String
-	let active: Bool
-	var running: Bool = false
+/// A multi-selectable LLM runner row with live status, RAM footprint, and an inline model picker.
+private struct RunnerRow: View {
+	let engine: EngineID
+	let status: Status?
+	let selected: Bool
+	let selectedModels: [String]
+	let expanded: Bool
 	let enabled: Bool
-	let action: () -> Void
+	let onToggleEngine: () -> Void
+	let onToggleExpand: () -> Void
+	let onToggleModel: (String) -> Void
 	@State private var hovered = false
 
+	private var running: Bool { status?.isRunning(engine) == true }
+	private var answering: Bool { status?.isAnswering(engine) == true }
+	private var avail: [ModelInfo] { status?.availableModels(for: engine) ?? [] }
+
 	var body: some View {
-		HStack(spacing: 10) {
-			icon.frame(width: 30, height: 30)
-			VStack(alignment: .leading, spacing: 1) {
-				Text(title).font(.system(size: 13, weight: .medium))
-				Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+		VStack(alignment: .leading, spacing: 0) {
+			HStack(spacing: 8) {
+				Button(action: onToggleEngine) {
+					HStack(spacing: 9) {
+						engineIcon(engine).frame(width: 28, height: 28)
+						VStack(alignment: .leading, spacing: 1) {
+							HStack(spacing: 5) {
+								Text(engine.displayName).font(.system(size: 13, weight: .medium))
+								if running {
+									Circle()
+										.fill(answering ? Color.green : Color.orange)
+										.frame(width: 6, height: 6)
+								}
+							}
+							Text(subtitleText)
+								.font(.system(size: 11))
+								.foregroundStyle(.secondary)
+								.lineLimit(1)
+						}
+						Spacer(minLength: 4)
+					}
+					.contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+				.disabled(!enabled)
+
+				if !avail.isEmpty {
+					Button(action: onToggleExpand) {
+						Image(systemName: expanded ? "chevron.up" : "chevron.down")
+							.font(.system(size: 10, weight: .semibold))
+							.foregroundStyle(.secondary)
+							.frame(width: 22, height: 22)
+							.background(
+								RoundedRectangle(cornerRadius: 5)
+									.fill(Color.primary.opacity(expanded ? 0.1 : 0.04))
+							)
+					}
+					.buttonStyle(.plain)
+					.help("Choose model\(engine.supportsMultiModel ? "s" : "") for \(engine.displayName)")
+				}
+
+				Button(action: onToggleEngine) {
+					Image(systemName: selected ? "checkmark.square.fill" : "square")
+						.font(.system(size: 15))
+						.foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.65))
+				}
+				.buttonStyle(.plain)
+				.disabled(!enabled)
+				.help(selected ? "Uncheck to exclude \(engine.displayName)" : "Check to include \(engine.displayName) (multi-select supported)")
 			}
-			Spacer(minLength: 4)
-			if active {
-				Image(systemName: "checkmark.circle.fill")
-					.font(.system(size: 15))
-					.foregroundStyle(running ? Color.accentColor : Color.primary)
-			} else if running {
-				Circle()
-					.fill(Color.green)
-					.frame(width: 7, height: 7)
-					.padding(.trailing, 4)
+			.padding(.leading, 5)
+			.padding(.trailing, 8)
+			.padding(.vertical, 4)
+			.background(
+				RoundedRectangle(cornerRadius: 8, style: .continuous)
+					.fill(Color.primary.opacity(selected ? 0.07 : (hovered && enabled ? 0.05 : 0)))
+			)
+			.opacity(enabled ? 1 : 0.45)
+			.onHover { hovered = $0 }
+
+			if expanded && !avail.isEmpty {
+				VStack(alignment: .leading, spacing: 2) {
+					ForEach(avail) { item in
+						let isPicked = selectedModels.contains(item.id)
+						Button { onToggleModel(item.id) } label: {
+							HStack(spacing: 6) {
+								Image(systemName: engine.supportsMultiModel
+									? (isPicked ? "checkmark.circle.fill" : "circle")
+									: (isPicked ? "largecircle.fill.circle" : "circle"))
+									.font(.system(size: 11))
+									.foregroundStyle(isPicked ? Color.accentColor : Color.secondary)
+								Text(item.name)
+									.font(.system(size: 11))
+									.foregroundStyle(isPicked ? .primary : .secondary)
+									.lineLimit(1)
+								Spacer(minLength: 4)
+								if item.size_gib > 0 {
+									Text("\(Int(item.size_gib.rounded())) GB")
+										.font(.system(size: 10))
+										.foregroundStyle(.tertiary)
+										.monospacedDigit()
+								}
+							}
+							.padding(.horizontal, 8)
+							.padding(.vertical, 3)
+							.contentShape(Rectangle())
+							.background(
+								RoundedRectangle(cornerRadius: 5)
+									.fill(isPicked ? Color.accentColor.opacity(0.10) : Color.clear)
+							)
+						}
+						.buttonStyle(.plain)
+						.help(item.id)
+					}
+				}
+				.padding(.leading, 36)
+				.padding(.trailing, 8)
+				.padding(.top, 2)
+				.padding(.bottom, 4)
 			}
 		}
-		.padding(.leading, 5)
-		.padding(.trailing, 10)
-		.padding(.vertical, 4)
-		.background(
-			RoundedRectangle(cornerRadius: 8, style: .continuous)
-				.fill(Color.primary.opacity(active ? 0.07 : 0))
-		)
-		.modifier(RowChrome(hovered: $hovered, enabled: enabled, action: action))
-		.accessibilityElement(children: .combine)
-		.accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
-		.accessibilityHint(active ? "Serving. Click to make sure it is up." : "Starts \(title)")
+	}
+
+	private var subtitleText: String {
+		guard let s = status else { return "–" }
+		let mem = s.memGiB(for: engine)
+		let memStr = mem >= 1 ? " · \(formatGiB(mem))" : ""
+		if answering {
+			let live = s.models(for: engine)
+			if live.count == 1 { return "\(shortModelName(live[0]))\(memStr)" }
+			if live.count > 1 { return "\(plural(live.count, "model"))\(memStr)" }
+			return "Answering\(memStr)"
+		}
+		if running { return "Starting…" }
+		if !selectedModels.isEmpty {
+			if selectedModels.count == 1 { return "Stopped · \(shortModelName(selectedModels[0]))" }
+			return "Stopped · \(plural(selectedModels.count, "model"))"
+		}
+		return "Stopped"
+	}
+
+	@ViewBuilder
+	private func engineIcon(_ eng: EngineID) -> some View {
+		switch eng {
+		case .darkbloom: DarkbloomIcon()
+		case .omlx: AppIcon(bundleID: "app.omlx", fallbackSymbol: "cpu")
+		case .sushi: SushiIcon()
+		case .tensorfold: AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")
+		case .mlx: AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")
+		}
 	}
 }
 
-/// Combined badge for Darkbloom + oMLX dual co-serve mode.
-private struct DualIcon: View {
+/// Appears when selected engines or models differ from live state: shows estimated RAM + Keep Apps + Apply.
+private struct ApplySelectionBar: View {
+	let controller: Controller
+	let enabled: Bool
+	let onApply: () -> Void
+	let onReset: () -> Void
+
 	var body: some View {
-		GeometryReader { geo in
-			let side = geo.size.width * 0.8
-			ZStack {
-				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
-					.fill(
-						LinearGradient(
-							colors: [Color(red: 0x14 / 255, green: 0x56 / 255, blue: 1), Color(red: 0.25, green: 0.72, blue: 0.62)],
-							startPoint: .topLeading,
-							endPoint: .bottomTrailing
-						)
-					)
-					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
-				Image(systemName: "square.stack.3d.up.fill")
-					.font(.system(size: side * 0.48, weight: .semibold))
-					.foregroundStyle(.white)
+		let count = controller.selectedEngines.count
+		let est = controller.estimatedSelectedGiB
+		let limit = controller.effectiveMetalGiB
+		let overBudget = count > 0 && est > limit
+		let actionTitle: String = {
+			if count == 0 { return "Stop All" }
+			if count == 1, let only = controller.selectedEngines.first { return "Apply · \(only.displayName)" }
+			return "Co-serve (\(count))"
+		}()
+
+		VStack(alignment: .leading, spacing: 6) {
+			HStack(spacing: 6) {
+				if count > 0 {
+					Image(systemName: overBudget ? "exclamationmark.triangle.fill" : "memorychip")
+						.font(.system(size: 10))
+						.foregroundStyle(overBudget ? .orange : .secondary)
+					Text("Est. ~\(Int(est.rounded())) GB / \(Int(limit.rounded())) GB Metal")
+						.font(.system(size: 10.5, weight: overBudget ? .semibold : .regular))
+						.foregroundStyle(overBudget ? .orange : .secondary)
+						.monospacedDigit()
+				} else {
+					Text("Will stop all running engines")
+						.font(.system(size: 10.5))
+						.foregroundStyle(.secondary)
+				}
+				Spacer(minLength: 4)
 			}
-			.frame(width: side, height: side)
-			.position(x: geo.size.width / 2, y: geo.size.height / 2)
+
+			HStack(spacing: 8) {
+				if count > 0 {
+					Toggle("Keep apps", isOn: Binding(
+						get: { controller.keepAppsOnApply },
+						set: { controller.setKeepApps($0) }
+					))
+					.toggleStyle(.checkbox)
+					.controlSize(.small)
+					.font(.system(size: 11))
+					.help("Keep desktop apps open (purges file cache only) instead of quitting them.")
+				}
+				Spacer(minLength: 4)
+				Button("Cancel", action: onReset)
+					.controlSize(.small)
+					.buttonStyle(.bordered)
+				Button(actionTitle, action: onApply)
+					.controlSize(.small)
+					.buttonStyle(.borderedProminent)
+					.disabled(!enabled)
+			}
 		}
+		.padding(.horizontal, 10)
+		.padding(.vertical, 8)
+		.background(
+			RoundedRectangle(cornerRadius: 8, style: .continuous)
+				.fill(Color.accentColor.opacity(overBudget ? 0.08 : 0.10))
+				.overlay(
+					RoundedRectangle(cornerRadius: 8, style: .continuous)
+						.stroke(overBudget ? Color.orange.opacity(0.45) : Color.accentColor.opacity(0.25), lineWidth: 1)
+				)
+		)
+		.padding(.horizontal, 4)
 	}
 }
 
@@ -405,7 +484,6 @@ private struct AppIcon: View {
 	}
 }
 
-/// Sushi ships as a CLI binary (`sushi` / `sushibar`), so draw a clean macOS squircle tile matching DarkbloomIcon.
 private struct SushiIcon: View {
 	var body: some View {
 		GeometryReader { geo in
@@ -414,7 +492,6 @@ private struct SushiIcon: View {
 				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
 					.fill(Color(red: 0.11, green: 0.12, blue: 0.15))
 					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
-				// Stylized maki roll: nori ring, rice, salmon core
 				Circle()
 					.fill(Color.white)
 					.frame(width: side * 0.60, height: side * 0.60)
@@ -428,8 +505,6 @@ private struct SushiIcon: View {
 	}
 }
 
-/// Darkbloom ships no app icon, so this draws its mark (darkbloom.dev/favicon.svg, brand blue #1456FF)
-/// on a white tile sized like a macOS app icon's visible squircle.
 private struct DarkbloomIcon: View {
 	var body: some View {
 		GeometryReader { geo in
@@ -448,7 +523,6 @@ private struct DarkbloomIcon: View {
 	}
 }
 
-/// The three paths of the Darkbloom favicon (viewBox 221×253), scaled to the frame.
 private struct DarkbloomMark: Shape {
 	private static let polygons: [[(CGFloat, CGFloat)]] = [
 		[(126.46, 126.46), (94.85, 126.46), (94.85, 189.67), (63.22, 189.67), (63.22, 0), (0, 0),
@@ -473,7 +547,6 @@ private struct DarkbloomMark: Shape {
 private struct ActionRow: View {
 	let title: String
 	var symbol: String = ""
-	/// Drawn icon for actions SF Symbols has no glyph for; replaces `symbol`.
 	var glyph: AnyView? = nil
 	var detail: String? = nil
 	let enabled: Bool
@@ -487,9 +560,9 @@ private struct ActionRow: View {
 			}
 			.frame(width: 18)
 			Text(title).font(.system(size: 13))
-			Spacer(minLength: 8)
+			Spacer(minLength: 6)
 			if let detail {
-				Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+				Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
 			}
 		}
 		.padding(.horizontal, 10)
@@ -500,26 +573,24 @@ private struct ActionRow: View {
 	}
 }
 
-/// A broom mid-sweep with two motion lines, drawn to match SF Symbols' regular weight at 13 pt.
 private struct BroomGlyph: View {
 	var body: some View {
 		Canvas { context, size in
 			let unit = size.width / 18
 			func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * unit, y: y * unit) }
-			// Upright broom, then tilted so the bristles sweep down-left.
 			var broom = Path()
-			broom.move(to: point(9, 0.8)); broom.addLine(to: point(9, 8.6))                  // handle
+			broom.move(to: point(9, 0.8)); broom.addLine(to: point(9, 8.6))
 			broom.addRoundedRect(in: CGRect(origin: point(6.6, 8.6), size: CGSize(width: 4.8 * unit, height: 1.8 * unit)),
-			                     cornerSize: CGSize(width: 0.6 * unit, height: 0.6 * unit))   // binding
-			broom.move(to: point(6.8, 10.4)); broom.addLine(to: point(4.6, 15.6))            // bristle outline
+			                     cornerSize: CGSize(width: 0.6 * unit, height: 0.6 * unit))
+			broom.move(to: point(6.8, 10.4)); broom.addLine(to: point(4.6, 15.6))
 			broom.addLine(to: point(13.4, 15.6)); broom.addLine(to: point(11.2, 10.4))
-			broom.move(to: point(8.3, 11.2)); broom.addLine(to: point(7.6, 15.6))            // bristle strands
+			broom.move(to: point(8.3, 11.2)); broom.addLine(to: point(7.6, 15.6))
 			broom.move(to: point(9.7, 11.2)); broom.addLine(to: point(10.4, 15.6))
 			let tilt = CGAffineTransform(translationX: 10.4 * unit, y: 8.4 * unit)
 				.rotated(by: .pi / 5)
 				.scaledBy(x: 0.9, y: 0.9)
 				.translatedBy(x: -9.6 * unit, y: -9.6 * unit)
-			var motion = Path()                                                                // swept dust, ahead of the bristles
+			var motion = Path()
 			motion.move(to: point(1.0, 13.4)); motion.addLine(to: point(3.6, 13.4))
 			motion.move(to: point(2.4, 16.2)); motion.addLine(to: point(7.4, 16.2))
 			let stroke = StrokeStyle(lineWidth: 1.35 * unit, lineCap: .round, lineJoin: .round)
@@ -530,8 +601,6 @@ private struct BroomGlyph: View {
 	}
 }
 
-/// Hover fill, the disabled look and a real button underneath (so VoiceOver and AX can press the row),
-/// shared by every clickable row.
 private struct RowChrome: ViewModifier {
 	@Binding var hovered: Bool
 	let enabled: Bool
@@ -563,7 +632,7 @@ private struct RouterStatusRow: View {
 		guard status.router_running == true else { return "Stopped" }
 		let inFlight = status.router_in_flight ?? 0
 		if inFlight > 0 { return "\(plural(inFlight, "request")) active" }
-		if status.isDualActive { return "Dual ready · no swap" }
+		if status.runningEngines.count > 1 { return "Co-serving · \(status.runningEngines.count) active" }
 		return status.router_auto_swap == true ? "Auto-swap ready" : "Manual"
 	}
 
@@ -583,13 +652,13 @@ private struct RouterStatusRow: View {
 		.padding(.horizontal, 10)
 		.padding(.top, 2)
 		.padding(.bottom, 4)
-		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (co-serves Darkbloom + oMLX or auto-swaps heavy models)")
+		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (dynamic budget co-serve + auto-swap)")
 	}
 }
 
 private struct MemoryGauge: View {
 	let status: Status
-	let onSetMetalLimit: (Int?) -> Void
+	let controller: Controller
 	private let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
 
 	private var pressureColor: Color {
@@ -606,7 +675,7 @@ private struct MemoryGauge: View {
 		let comp = status.mem_compressed_gib ?? 0
 		let cached = status.mem_cached_gib ?? 0
 		let denom = max(total, 1)
-		let effectiveMetal = MetalLimit.effectiveGiB(wiredLimitMB: status.metal_wired_limit_mb)
+		let previewMetal = controller.metalDraftDirty ? controller.metalDraftGiB : controller.effectiveMetalGiB
 
 		VStack(alignment: .leading, spacing: 5) {
 			HStack(alignment: .firstTextBaseline) {
@@ -631,7 +700,7 @@ private struct MemoryGauge: View {
 				let appsW = w * min(max(0, 1 - wired / denom), apps / denom)
 				let compW = w * min(max(0, 1 - (wired + apps) / denom), comp / denom)
 				let cacheW = w * min(max(0, 1 - (wired + apps + comp) / denom), cached / denom)
-				let limitX = max(2, min(w - 2, w * min(1, effectiveMetal / denom)))
+				let limitX = max(2, min(w - 2, w * min(1, previewMetal / denom)))
 				ZStack(alignment: .leading) {
 					Capsule().fill(.quaternary)
 					HStack(spacing: 0) {
@@ -642,7 +711,7 @@ private struct MemoryGauge: View {
 					}
 					.clipShape(Capsule())
 					Rectangle()
-						.fill(effectiveMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.65))
+						.fill(previewMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.75))
 						.frame(width: 1.5, height: 9)
 						.offset(x: limitX - 0.75)
 				}
@@ -666,10 +735,7 @@ private struct MemoryGauge: View {
 			.lineLimit(1)
 			.minimumScaleFactor(0.9)
 
-			MetalLimitSliderRow(
-				wiredLimitMB: status.metal_wired_limit_mb ?? 0,
-				onApply: onSetMetalLimit
-			)
+			MetalLimitControl(controller: controller)
 
 			ForEach(status.heavy_jobs, id: \.pid) { job in
 				HStack(spacing: 6) {
@@ -682,85 +748,78 @@ private struct MemoryGauge: View {
 				}
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
-				.help("pid \(String(job.pid)): \(job.command)\nOpen Memory & Processes to stop individually, or start serving to stop all heavy jobs.")
+				.help("pid \(String(job.pid)): \(job.command)\nOpen Memory & Processes to stop individually.")
 			}
 		}
 		.padding(.horizontal, 10)
 		.padding(.vertical, 6)
-		.accessibilityElement(children: .contain)
 	}
 }
 
-private struct MetalLimitSliderRow: View {
-	let wiredLimitMB: Int
-	let onApply: (Int?) -> Void
-
-	@State private var draftGiB: Double = Double(MetalLimit.cautionGiB)
-	@State private var dragging = false
-	@State private var initialized = false
-
-	private var isAuto: Bool { wiredLimitMB <= 0 && !dragging }
-	private var effectiveGiB: Double { MetalLimit.effectiveGiB(wiredLimitMB: wiredLimitMB) }
-	private var shownGiB: Int {
-		let v = dragging ? draftGiB : effectiveGiB
-		return Int(v.rounded())
-	}
-	private var osReserveGiB: Int { max(0, MetalLimit.totalGiB - shownGiB) }
-	private var isCaution: Bool { shownGiB > MetalLimit.cautionGiB }
+/// Zero-lag Metal Working Set Limit slider with explicit Apply and always-available Auto buttons.
+private struct MetalLimitControl: View {
+	let controller: Controller
 
 	var body: some View {
-		VStack(alignment: .leading, spacing: 3) {
+		let isCustomActive = controller.effectiveMetalMB > 0
+		let isDirty = controller.metalHasUnsavedChange
+		let shownGiB = Int(controller.metalDraftGiB.rounded())
+		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
+		let isCaution = shownGiB > MetalLimit.cautionGiB
+
+		VStack(alignment: .leading, spacing: 4) {
 			HStack(spacing: 6) {
 				Text("Metal Limit")
 					.font(.system(size: 11, weight: .medium))
 					.foregroundStyle(.secondary)
 				Spacer(minLength: 4)
-				Text(isAuto ? "\(shownGiB) GB · Auto" : "\(shownGiB) GB (\(osReserveGiB) GB OS)")
-					.font(.system(size: 10.5, weight: isCaution ? .semibold : .regular))
-					.foregroundStyle(isCaution ? .orange : .secondary)
+				Text(!isCustomActive && !isDirty
+					? "\(shownGiB) GB · Auto"
+					: "\(shownGiB) GB (\(osReserveGiB) GB OS)")
+					.font(.system(size: 10.5, weight: (isCaution || isDirty) ? .semibold : .regular))
+					.foregroundStyle(isCaution ? .orange : (isDirty ? Color.accentColor : .secondary))
 					.monospacedDigit()
-				if wiredLimitMB > 0 {
-					Button("Auto") {
-						onApply(nil)
-					}
-					.buttonStyle(.borderless)
-					.font(.system(size: 10, weight: .medium))
-					.foregroundStyle(Color.accentColor)
-					.help("Reset iogpu.wired_limit_mb to 0 (macOS automatic default)")
-				}
 			}
+
 			Slider(
-				value: $draftGiB,
+				value: Binding(
+					get: { controller.metalDraftGiB },
+					set: { controller.updateMetalDraft($0) }
+				),
 				in: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
-				step: 4,
-				onEditingChanged: { editing in
-					dragging = editing
-					if !editing {
-						let target = Int(draftGiB.rounded())
-						if target * 1024 != wiredLimitMB {
-							onApply(target)
-						}
-					}
-				}
+				step: 4
 			)
 			.controlSize(.mini)
+
+			HStack(spacing: 6) {
+				if controller.applyingMetal {
+					ProgressView().controlSize(.mini)
+					Text("Applying…").font(.system(size: 10)).foregroundStyle(.secondary)
+				} else if isDirty {
+					Text("Unsaved")
+						.font(.system(size: 10))
+						.foregroundStyle(Color.accentColor)
+				}
+				Spacer(minLength: 4)
+				if isDirty {
+					Button("Reset") { controller.cancelMetalDraft() }
+						.controlSize(.mini)
+						.buttonStyle(.bordered)
+						.help("Cancel unsaved slider change")
+				}
+				Button("Auto") { controller.resetMetalLimitToAuto() }
+					.controlSize(.mini)
+					.buttonStyle(.bordered)
+					.disabled(!isCustomActive && !isDirty || controller.applyingMetal)
+					.help("Reset iogpu.wired_limit_mb to 0 (macOS automatic default)")
+				Button("Apply") { controller.applyMetalDraft() }
+					.controlSize(.mini)
+					.buttonStyle(.borderedProminent)
+					.disabled(!isDirty || controller.applyingMetal)
+					.help("Apply \(shownGiB) GB Metal working set limit via sysctl iogpu.wired_limit_mb")
+			}
 		}
 		.padding(.top, 3)
-		.onAppear {
-			syncFromSystem()
-			initialized = true
-		}
-		.onChange(of: wiredLimitMB) {
-			if !dragging { syncFromSystem() }
-		}
-		.help("Controls sysctl iogpu.wired_limit_mb (Metal GPU working set limit). Persists across reboots via ServeMode; new/restarted Metal processes pick up changes immediately.")
-	}
-
-	private func syncFromSystem() {
-		let clamped = min(Double(MetalLimit.maxGiB), max(Double(MetalLimit.minGiB), (effectiveGiB / 4.0).rounded() * 4.0))
-		if !initialized || !dragging {
-			draftGiB = clamped
-		}
 	}
 }
 
@@ -783,24 +842,8 @@ private func shortModelName(_ id: String) -> String {
 	if base.contains("DeepSeek-V4.1") && base.contains("Abliterated") { return "DeepSeek-V4.1 Unc." }
 	if base.contains("DeepSeek-V4.1") { return "DeepSeek-V4.1" }
 	if base.contains("Qwen4-35B") { return "Qwen4-35B oQ8" }
-	if base.contains("inkling-2-small") { return "Inkling-2-Small" }
-	if base.contains("gemma-4-26b") { return "Gemma-4-26B" }
-	if base.contains("gpt-oss-20b") { return "GPT-OSS-20B" }
+	if base.contains("inkling-2-small") || base.contains("Inkling-2-Small") { return "Inkling-2-Small" }
+	if base.contains("gemma-4-26b") { return "Gemma 4 26B" }
+	if base.contains("gpt-oss-20b") { return "GPT-OSS 20B" }
 	return base.count > 22 ? String(base.prefix(21)) + "…" : base
-}
-
-private func engineDetail(_ base: String, models: [String]?) -> String {
-	guard let models, !models.isEmpty else { return base }
-	if models.count == 1 { return shortModelName(models[0]) }
-	return "\(base) · \(plural(models.count, "model"))"
-}
-
-/// "freed 8.0 GiB" -> "8 GB".
-private func freedAmount(_ freed: String) -> String {
-	formatGiB(freed.split(separator: " ").compactMap { Double($0) }.first ?? 0)
-}
-
-/// "freed 8.0 GiB at 10:36" -> "8 GB at 10:36".
-private func cleanedDetail(_ last: String) -> String {
-	"\(freedAmount(last)) at \(last.components(separatedBy: " at ").last ?? "")"
 }

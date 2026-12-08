@@ -1,13 +1,15 @@
 #!/bin/zsh
 # serve-mode: hand this Mac's memory to a local model server while you're away, and take it back after.
-#   serve-mode darkbloom   free memory, then make sure Darkbloom runs with every configured model loaded
+#   serve-mode darkbloom   free memory, then make sure Darkbloom runs with selected/configured models loaded
 #   serve-mode mlx         free memory, stop other servers, then start MLX-Serve (tray only)
 #   serve-mode tensorfold  free memory, stop other servers, then start TensorFold server (127.0.0.1:11235)
 #   serve-mode sushi       free memory, stop other servers, then start Sushi server (127.0.0.1:12345)
 #   serve-mode omlx        free memory, stop other servers, then start oMLX server (127.0.0.1:11236)
-#   serve-mode dual        co-serve Darkbloom (earning) + oMLX (local Qwen4) together with safe RAM guard
-#   … <mode> [--stop-jobs] [--keep-apps]   optionally stop heavy jobs (>= HEAVY_GIB) and/or keep GUI apps open
-#   serve-mode restore [--force]  on boot, restore the previously selected serve mode in background/tray
+#   serve-mode serve <e1,e2,...> [--stop-jobs] [--keep-apps]   co-serve any combination of engines (e.g. darkbloom,omlx)
+#   serve-mode dual        alias for `serve-mode serve darkbloom,omlx`
+#   serve-mode models [--json]                  list discovered local models and selected models per runner
+#   serve-mode set-models <engine> <m1,m2,...>  save selected model(s) for a runner (also updates Darkbloom config)
+#   serve-mode restore [--force]  on boot, restore saved Metal limit and selected engine(s) in background/tray
 #   serve-mode off         reopen the apps and services that serve mode closed; serving continues
 #   serve-mode stop        stop all LLM servers and purge file cache (free GPU/RAM for ComfyUI without quitting apps)
 #   serve-mode stop-engine <engine>   stop a single LLM engine without touching others
@@ -18,7 +20,7 @@
 #   serve-mode metal-limit [GB | auto]  show or set Metal GPU wired memory limit (iogpu.wired_limit_mb)
 #   serve-mode status      what is serving, what is loaded, memory in use, competing jobs
 #   serve-mode status --json   the same as one JSON object (for the ServeMode menu-bar app)
-#   serve-mode clean       clean RAM without quitting anything: kill KILL_DAEMONS, drop the file cache
+#   serve-mode clean [--deep]  clean RAM without quitting apps: stop idle Apple daemons, trim volatile caches, purge file cache
 #
 # Background jobs (not apps: Ergo passes, training/quantize scripts, agent experiments) holding
 # HEAVY_GIB or more make a mode command refuse to start: a server plus such a job ran this Mac out of
@@ -59,12 +61,19 @@ DARKBLOOM_APP=io.darkbloom.provider
 # terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
 KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.mitchellh.ghostty
            com.veedy.serve-mode-tray)
-KILL_DAEMONS=(mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd homed homeenergyd)
+KILL_DAEMONS=(
+	mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd
+	homed homeenergyd corespotlightd amsengagementd TGOnDeviceInferenceProviderService
+	generativeexperiencesd intelligenceplatformd modelmanagerd spotlightknowledged
+	suggestd duetexpertd knowledge-agent parsecd BiomeAgent triald
+	proactiveeventtrackerd newsd stocksd tipsd parsec-fbf WallpaperImageExtension
+)
 # Background processes apps leave running after they quit. (Orca's are kept: Orca stays open.)
 LEFTOVER_PATTERNS=()
 STATE_DIR=$HOME/.local/state/serve-mode
 QUIT_LIST=$STATE_DIR/quit-apps
 MODE_FILE=$STATE_DIR/mode
+SELECTED_MODELS_FILE=$STATE_DIR/selected-models.json
 METAL_LIMIT_FILE=$STATE_DIR/metal-limit-mb
 BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
 LOG=$HOME/Library/Logs/serve-mode.log
@@ -417,32 +426,273 @@ kill_one_pid() {
 	return 0
 }
 
-# Clean RAM while everything keeps running: no apps, servers or jobs are touched.
+# Simulate a brief non-allocating memory pressure warning so macOS apps (browsers, Electron,
+# AppKit NSCache, WebKit, Metal purgeable buffers) drop volatile caches without touching swap.
+trim_app_caches() {
+	SUDO_ASKPASS=$ASKPASS sudo -A memory_pressure -S -l warn -s 2 >/dev/null 2>>"$LOG" \
+		&& log "trimmed volatile app caches (memory_pressure -S -l warn)" \
+		|| log "memory_pressure trim skipped/failed"
+}
+
+any_engine_running() {
+	darkbloom_running || mlx_serve_answering || tensorfold_running || sushi_running || omlx_running
+}
+
+# Clean RAM while everything keeps running: kills idle Apple bloat daemons, triggers non-allocating
+# volatile cache trim (when safe or with --deep), and purges file cache.
+# Reports ACTUAL active RAM freed separately from file cache purged (never conflates the two).
 clean_ram() {
+	local deep=${1:-0}
 	mkdir -p "${LOG:h}"
-	local before=($(mem_used_free)) after freed rc=0
-	log "serve-mode clean: before: $(mem_in_use)"
+	local before=($(mem_breakdown)) after ram_freed cache_freed rc=0
+	log "serve-mode clean: before: $(mem_in_use) (cache ${before[6]} GiB)"
 	kill_daemons
+	if (( deep )) || ! any_engine_running; then
+		trim_app_caches
+	else
+		log "skipping memory_pressure trim while LLM engine is serving (use --deep to force)"
+	fi
 	purge_cache || rc=1
-	after=($(mem_used_free))
-	log "serve-mode clean: after: $(mem_in_use)"
-	freed=$(( after[2] - before[2] )); (( freed < 0 )) && freed=0
-	log "$(printf 'serve-mode clean: freed %.1f GiB' $freed)"
+	sleep 1
+	after=($(mem_breakdown))
+	log "serve-mode clean: after: $(mem_in_use) (cache ${after[6]} GiB)"
+	ram_freed=$(awk -v b="${before[1]}" -v a="${after[1]}" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.1f", d }')
+	cache_freed=$(awk -v b="${before[6]}" -v a="${after[6]}" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.1f", d }')
+	log "serve-mode clean: ram_freed ${ram_freed} GiB, cache_purged ${cache_freed} GiB"
 	(( rc )) && print -u2 "serve-mode clean: purge failed (sudo askpass); see $LOG"
 	return $rc
 }
 
-# The models in provider.toml's `enabled_models = [ 'a', 'b' ]`, one per line.
+# Discover local models per engine + current selections as JSON:
+# {available: {engine: [{id, name, path, size_gib}]}, selected: {engine: [id,...]}}
+models_catalog_json() {
+	DARKBLOOM_CFG="$DARKBLOOM_CONFIG" SELECTED_FILE="$SELECTED_MODELS_FILE" /usr/bin/python3 - <<'PY'
+import json, os, re
+
+home = os.path.expanduser("~")
+db_cfg = os.environ.get("DARKBLOOM_CFG", os.path.join(home, ".config/darkbloom/provider.toml"))
+sel_file = os.environ.get("SELECTED_FILE", os.path.join(home, ".local/state/serve-mode/selected-models.json"))
+
+def dir_size_gib(path, skip_engram=False):
+    total = 0
+    seen_inodes = set()
+    try:
+        for root, _, files in os.walk(path, followlinks=False):
+            for f in files:
+                if skip_engram and f.startswith("engram-") and f.endswith(".safetensors"):
+                    continue
+                fp = os.path.join(root, f)
+                try:
+                    st = os.stat(fp)
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
+                    total += st.st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return round(total / (1024**3), 1)
+
+def short_name(mid):
+    base = mid.split("/")[-1]
+    if "DeepSeek-V4.1" in base and "Abliterated" in base:
+        return "DeepSeek-V4.1 Unc."
+    if "DeepSeek-V4.1" in base:
+        return "DeepSeek-V4.1"
+    if "Qwen4-35B" in base:
+        return "Qwen4-35B oQ8"
+    if "inkling-2-small" in base.lower():
+        return "Inkling-2-Small"
+    if base == "gemma-4-26b-qat-4bit":
+        return "Gemma 4 26B"
+    if base == "gpt-oss-20b":
+        return "GPT-OSS 20B"
+    return base if len(base) <= 28 else base[:27] + "…"
+
+def read_darkbloom_enabled():
+    try:
+        with open(db_cfg, "r", encoding="utf-8") as f:
+            raw = f.read()
+        m = re.search(r"^\s*enabled_models\s*=\s*\[([^\]]*)\]", raw, re.M)
+        if not m:
+            return []
+        return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+    except OSError:
+        return []
+
+def discover_darkbloom():
+    enabled = read_darkbloom_enabled()
+    hub = os.path.join(home, ".cache/huggingface/hub")
+    items = {}
+    NON_LLM_HINTS = ("whisper", "audioset", "forcedaligner", "ast-finetuned")
+    if os.path.isdir(hub):
+        for entry in sorted(os.listdir(hub)):
+            if not entry.startswith("models--"):
+                continue
+            mid = entry[len("models--"):].replace("--", "/")
+            low = mid.lower()
+            if any(h in low for h in NON_LLM_HINTS):
+                continue
+            p = os.path.join(hub, entry)
+            sz = dir_size_gib(p)
+            if sz < 0.5 and mid not in enabled:
+                continue
+            items[mid] = {"id": mid, "name": short_name(mid), "path": p, "size_gib": sz}
+    for mid in enabled:
+        if mid not in items:
+            items[mid] = {"id": mid, "name": short_name(mid), "path": "", "size_gib": 0.0}
+    return sorted(items.values(), key=lambda x: x["name"].lower()), enabled
+
+def discover_flat(base_dir):
+    out = []
+    if not os.path.isdir(base_dir):
+        return out
+    for entry in sorted(os.listdir(base_dir)):
+        if entry.startswith("."):
+            continue
+        p = os.path.join(base_dir, entry)
+        if os.path.isdir(p) and os.path.isfile(os.path.join(p, "config.json")):
+            out.append({"id": entry, "name": short_name(entry), "path": p, "size_gib": dir_size_gib(p)})
+    return out
+
+def discover_sushi(base_dir):
+    out = []
+    if not os.path.isdir(base_dir):
+        return out
+    for entry in sorted(os.listdir(base_dir)):
+        if entry.startswith("."):
+            continue
+        p1 = os.path.join(base_dir, entry)
+        if not os.path.isdir(p1):
+            continue
+        if os.path.isfile(os.path.join(p1, "config.json")):
+            out.append({"id": entry, "name": short_name(entry), "path": p1, "size_gib": dir_size_gib(p1, skip_engram=True)})
+            continue
+        for sub in sorted(os.listdir(p1)):
+            if sub.startswith("."):
+                continue
+            p2 = os.path.join(p1, sub)
+            if os.path.isdir(p2) and os.path.isfile(os.path.join(p2, "config.json")):
+                mid = f"{entry}/{sub}"
+                out.append({"id": mid, "name": short_name(mid), "path": p2, "size_gib": dir_size_gib(p2, skip_engram=True)})
+    return out
+
+db_models, db_enabled = discover_darkbloom()
+available = {
+    "darkbloom": db_models,
+    "omlx": discover_flat(os.path.join(home, ".omlx/models")),
+    "sushi": discover_sushi(os.path.join(home, ".sushi/models")),
+    "tensorfold": discover_flat(os.path.join(home, "models")),
+    "mlx": discover_flat(os.path.join(home, ".mlx-serve/models")),
+}
+
+saved = {}
+try:
+    with open(sel_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+        if isinstance(data, dict):
+            saved = data
+except Exception:
+    pass
+
+selected = {}
+for eng, list_items in available.items():
+    valid_ids = {m["id"] for m in list_items}
+    cur = saved.get(eng)
+    if isinstance(cur, list):
+        cur = [m for m in cur if m in valid_ids]
+    else:
+        cur = []
+    if not cur:
+        if eng == "darkbloom":
+            cur = [m for m in db_enabled if m in valid_ids] or [m["id"] for m in list_items]
+        elif list_items:
+            # Prefer abliterated DeepSeek for Sushi if present
+            pref = next((m["id"] for m in list_items if "Abliterated" in m["id"]), list_items[0]["id"])
+            cur = [pref]
+    selected[eng] = cur
+
+print(json.dumps({"available": available, "selected": selected}))
+PY
+}
+
+# Save selected model IDs for an engine (comma-separated). Updates Darkbloom provider.toml too.
+set_engine_models() {
+	local eng=$1 csv=${2:-}
+	[[ $eng == (darkbloom|omlx|sushi|tensorfold|mlx) ]] || { print -u2 "set-models: unknown engine '$eng'"; return 2; }
+	mkdir -p "$STATE_DIR" "${LOG:h}"
+	ENG="$eng" CSV="$csv" SEL_FILE="$SELECTED_MODELS_FILE" DB_CFG="$DARKBLOOM_CONFIG" /usr/bin/python3 - <<'PY'
+import json, os, re
+
+eng = os.environ["ENG"]
+csv = os.environ["CSV"]
+sel_file = os.environ["SEL_FILE"]
+db_cfg = os.environ["DB_CFG"]
+models = [x.strip() for x in csv.split(",") if x.strip()]
+
+data = {}
+try:
+    with open(sel_file, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+except Exception:
+    pass
+
+data[eng] = models
+with open(sel_file, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+
+# Keep Darkbloom's provider.toml enabled_models synced so restarts & watchdog honor selection
+if eng == "darkbloom" and models and os.path.isfile(db_cfg):
+    with open(db_cfg, "r", encoding="utf-8") as f:
+        raw = f.read()
+    arr = "[ " + ", ".join(f"'{m}'" for m in models) + " ]"
+    new_raw, count = re.subn(r"(^\s*enabled_models\s*=\s*)\[[^\]]*\]", rf"\1{arr}", raw, count=1, flags=re.M)
+    if count > 0 and new_raw != raw:
+        with open(db_cfg, "w", encoding="utf-8") as f:
+            f.write(new_raw)
+PY
+	log "set-models $eng: ${csv:-<default>}"
+}
+
+selected_models_for() {
+	local eng=$1
+	models_catalog_json | jq -r --arg e "$eng" '.selected[$e][]?' 2>/dev/null
+}
+
+selected_model_path_for() {
+	local eng=$1
+	models_catalog_json | jq -r --arg e "$eng" '
+		(.selected[$e][0] // "") as $id |
+		(.available[$e][] | select(.id == $id) | .path) // ""' 2>/dev/null | head -n 1
+}
+
+# Selected models for Darkbloom (from selected-models.json, falling back to provider.toml's enabled_models).
 configured_models() {
+	local sel=(${(f)"$(selected_models_for darkbloom)"}); sel=(${sel:#})
+	if (( ${#sel} > 0 )); then
+		print -l -- $sel
+		return 0
+	fi
 	sed -nE "s/^enabled_models *= *\[(.*)\]/\1/p" "$DARKBLOOM_CONFIG" | grep -oE "'[^']+'|\"[^\"]+\"" | tr -d "'\""
 }
 
 darkbloom_running() { "$DARKBLOOM" status 2>/dev/null | grep -q '^Daemon: running'; }
 
-# Configured models that ~/.darkbloom/loaded-models.json doesn't list as loaded.
+# Configured models that ~/.darkbloom/loaded-models.json doesn't list as loaded,
+# OR extra models loaded that are no longer selected.
 missing_models() {
 	local loaded=$(<$HOME/.darkbloom/loaded-models.json 2>/dev/null)
 	for m in ${(f)"$(configured_models)"}; do [[ $loaded == *\"$m\"* ]] || print -r -- "$m"; done
+}
+
+darkbloom_models_match() {
+	local want=(${(f)"$(configured_models)"}); want=(${want:#})
+	local loaded=(${(f)"$(jq -r '.models[]?' "$HOME/.darkbloom/loaded-models.json" 2>/dev/null)"}); loaded=(${loaded:#})
+	[[ "${(j:,:)${(o)want}}" == "${(j:,:)${(o)loaded}}" ]]
 }
 
 mlx_serve_answering() { curl -fsS -m 3 -o /dev/null "$MLX_SERVE_URL" 2>/dev/null; }
@@ -574,6 +824,7 @@ start_omlx() {
 }
 
 start_sushi() {
+	local model_path=$(selected_model_path_for sushi)
 	if sushi_answering; then
 		log "Sushi already answering at $SUSHI_URL"
 	else
@@ -584,9 +835,11 @@ start_sushi() {
 			return 1
 		fi
 		mkdir -p "${SUSHI_LOG:h}"
-		log "starting Sushi server ($bin serve); log: $SUSHI_LOG"
+		local extra_args=()
+		[[ -n $model_path && -d $model_path ]] && extra_args+=(--model "$model_path")
+		log "starting Sushi server ($bin serve ${extra_args[*]}); log: $SUSHI_LOG"
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$bin" serve --prefix-cache-mem 16GB --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem 216GB --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
+			"$bin" serve "${extra_args[@]}" --prefix-cache-mem 16GB --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem 216GB --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
 		local deadline=$((SECONDS + 30))
 		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
 		sushi_answering && log "Sushi answering at $SUSHI_URL" \
@@ -604,33 +857,30 @@ start_sushi() {
 
 start_darkbloom_loaded() {
 	local wait_loaded=${1:-0}
-	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
-	if darkbloom_running && (( ${#missing} == 0 )); then
-		log "darkbloom already running with all models loaded"
+	local models=(${(f)"$(configured_models)"}) args=(); models=(${models:#})
+	for m in $models; do args+=(--model "$m"); done
+	if (( ${#args} == 0 )); then
+		log "no enabled_models configured; not starting darkbloom"
+		return 0
+	fi
+	if darkbloom_running && darkbloom_models_match; then
+		log "darkbloom already running with selected models: ${models[*]}"
 	elif darkbloom_running; then
-		# Startup preload is the only automatic load, and it sizes KV memory at load time,
-		# so restart (drains in-flight requests first) to load into the memory just freed.
-		log "darkbloom running without: ${missing[*]}; restarting it"
-		"$DARKBLOOM" restart </dev/null >>"$LOG" 2>&1 || log "darkbloom restart failed (see $LOG)"
+		log "darkbloom switching models to: ${models[*]}"
+		"$DARKBLOOM" switch "${args[@]}" --timeout 30 </dev/null >>"$LOG" 2>&1 \
+			|| "$DARKBLOOM" restart </dev/null >>"$LOG" 2>&1 \
+			|| log "darkbloom switch/restart failed (see $LOG)"
 	else
-		local models=(${(f)"$(configured_models)"}) args=(); models=(${models:#})
-		for m in $models; do args+=(--model "$m"); done
-		if (( ${#args} == 0 )); then
-			log "no enabled_models in $DARKBLOOM_CONFIG; not starting darkbloom"
-			return 0
-		else
-			launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
-			launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
-			log "starting darkbloom: ${models[*]}"
-			"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
-		fi
+		launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
+		launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
+		log "starting darkbloom: ${models[*]}"
+		"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
 	fi
 	if (( wait_loaded )); then
 		local deadline=$((SECONDS + 90))
 		while (( SECONDS < deadline )); do
-			missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
-			if darkbloom_running && (( ${#missing} == 0 )); then
-				log "darkbloom models loaded and warm"
+			if darkbloom_running && darkbloom_models_match; then
+				log "darkbloom models loaded and warm: ${models[*]}"
 				break
 			fi
 			sleep 2
@@ -721,10 +971,11 @@ start_tensorfold_tray() {
 		return 0
 	fi
 	if [[ -x $TENSORFOLD_SERVE ]]; then
+		local tf_model=$(selected_model_path_for tensorfold)
 		if ! pgrep -u $UID -f 'tensorfold-native.*--port[= ]11235' >/dev/null 2>&1; then
 			mkdir -p "${TENSORFOLD_LOG:h}"
-			log "starting TensorFold server ($TENSORFOLD_SERVE); log: $TENSORFOLD_LOG"
-			/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+			log "starting TensorFold server ($TENSORFOLD_SERVE${tf_model:+ INKLING_MODEL=$tf_model}); log: $TENSORFOLD_LOG"
+			INKLING_MODEL="${tf_model:-}" /usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 				"$TENSORFOLD_SERVE" </dev/null >>"$TENSORFOLD_LOG" 2>&1 &!
 		else
 			log "TensorFold server already starting on :11235"
@@ -744,140 +995,100 @@ start_tensorfold_tray() {
 	fi
 }
 
-serve_mlx() {
-	stop_darkbloom
-	stop_tensorfold
-	stop_sushi
-	stop_omlx
-	free_memory $MLX_SERVE_APP
-	start_mlx_tray
-}
-
-serve_tensorfold() {
-	stop_darkbloom
-	stop_mlx
-	stop_sushi
-	stop_omlx
-	if [[ -x $TENSORFOLD_SERVE ]]; then
-		tensorfold_answering || stop_tensorfold
-		free_memory
-	else
-		free_memory $TENSORFOLD_APP
-	fi
-	start_tensorfold_tray
-}
-
-serve_sushi() {
-	stop_darkbloom
-	stop_mlx
-	stop_tensorfold
-	stop_omlx
-	free_memory
-	start_sushi
-}
-
-serve_omlx() {
-	stop_darkbloom
-	stop_mlx
-	stop_tensorfold
-	stop_sushi
-	free_memory
-	start_omlx solo
-}
-
-serve_dual() {
-	stop_mlx
-	stop_tensorfold
-	stop_sushi
-	# If Darkbloom isn't already loaded with all configured models, stop oMLX briefly so Darkbloom's
-	# startup free-memory preload check sees full headroom, then launch oMLX in safe dual profile.
-	local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
-	if ! darkbloom_running || (( ${#missing} > 0 )); then
-		stop_omlx
-	fi
-	free_memory $DARKBLOOM_APP $OMLX_APP
-	start_darkbloom_loaded 1
-	start_omlx dual
-}
-
 # Reclaim file cache without quitting desktop apps so background engine swaps start with full Metal headroom.
 reclaim_for_restore() {
 	sleep 1
 	purge_cache || true
 }
 
+# Normalize a mode string ("dual", "omlx", "darkbloom,omlx", ...) into unique valid engine names.
+parse_engines() {
+	local raw=$1
+	[[ $raw == dual ]] && raw="darkbloom,omlx"
+	local parts=(${(s:,:)raw}) out=() e
+	for e in $parts; do
+		case $e in
+			darkbloom|omlx|sushi|tensorfold|mlx)
+				(( ${out[(Ie)$e]} )) || out+=("$e")
+				;;
+			*) return 1 ;;
+		esac
+	done
+	(( ${#out} > 0 )) || return 1
+	print -l -- $out
+}
+
+# Start any combination of engines cleanly (stops unselected engines, frees RAM, starts Darkbloom
+# first when co-serving so its startup free-memory preload check sees full headroom).
+apply_engines() {
+	local mode_csv=$1 is_restore=${2:-0}
+	local engines=(${(f)"$(parse_engines "$mode_csv")"})
+	engines=(${engines:#})
+	(( ${#engines} > 0 )) || { log "no valid engines in '$mode_csv'"; return 1; }
+	local is_multi=$(( ${#engines} > 1 ))
+	local all=(darkbloom omlx sushi tensorfold mlx) e keep_apps_args=()
+
+	# Stop every engine NOT in the requested set
+	for e in $all; do
+		if (( ! ${engines[(Ie)$e]} )); then
+			stop_$e
+		fi
+	done
+
+	# Build keep-apps list for selected GUI apps
+	(( ${engines[(Ie)darkbloom]} )) && keep_apps_args+=($DARKBLOOM_APP)
+	(( ${engines[(Ie)omlx]} )) && keep_apps_args+=($OMLX_APP)
+	(( ${engines[(Ie)mlx]} )) && keep_apps_args+=($MLX_SERVE_APP)
+	(( ${engines[(Ie)tensorfold]} )) && [[ ! -x $TENSORFOLD_SERVE ]] && keep_apps_args+=($TENSORFOLD_APP)
+
+	# If Darkbloom is selected alongside other engines and isn't already loaded with selected models,
+	# briefly stop oMLX so Darkbloom's preload check sees full free RAM before oMLX starts.
+	if (( is_multi && ${engines[(Ie)darkbloom]} )) && ! (darkbloom_running && darkbloom_models_match); then
+		(( ${engines[(Ie)omlx]} )) && stop_omlx
+	fi
+
+	if (( is_restore )); then
+		reclaim_for_restore
+	else
+		free_memory "${keep_apps_args[@]}"
+	fi
+
+	# Always start Darkbloom first when selected alongside others so it passes startup preload cleanly.
+	if (( ${engines[(Ie)darkbloom]} )); then
+		start_darkbloom_loaded $(( is_multi ? 1 : 0 ))
+	fi
+	for e in $engines; do
+		case $e in
+			darkbloom) ;;
+			omlx) start_omlx $( (( is_multi )) && print dual || print solo ) ;;
+			sushi) start_sushi ;;
+			tensorfold)
+				[[ -x $TENSORFOLD_SERVE ]] && { tensorfold_answering || stop_tensorfold; }
+				start_tensorfold_tray
+				;;
+			mlx) start_mlx_tray ;;
+		esac
+	done
+}
+
 restore_mode() {
 	local mode=$1
 	log "serve-mode restore $mode: starting in background/tray"
-	case $mode in
-		mlx)
-			stop_darkbloom
-			stop_tensorfold
-			stop_sushi
-			stop_omlx
-			reclaim_for_restore
-			start_mlx_tray
-			;;
-		tensorfold)
-			stop_darkbloom
-			stop_mlx
-			stop_sushi
-			stop_omlx
-			[[ -x $TENSORFOLD_SERVE ]] && { tensorfold_answering || stop_tensorfold; }
-			reclaim_for_restore
-			start_tensorfold_tray
-			;;
-		sushi)
-			stop_darkbloom
-			stop_mlx
-			stop_tensorfold
-			stop_omlx
-			reclaim_for_restore
-			start_sushi
-			;;
-		omlx)
-			stop_darkbloom
-			stop_mlx
-			stop_tensorfold
-			stop_sushi
-			reclaim_for_restore
-			start_omlx solo
-			;;
-		darkbloom)
-			stop_mlx
-			stop_tensorfold
-			stop_sushi
-			stop_omlx
-			reclaim_for_restore
-			start_darkbloom_loaded 0
-			;;
-		dual)
-			stop_mlx
-			stop_tensorfold
-			stop_sushi
-			local missing=(${(f)"$(missing_models)"}); missing=(${missing:#})
-			if ! darkbloom_running || (( ${#missing} > 0 )); then
-				stop_omlx
-				reclaim_for_restore
-				start_darkbloom_loaded 1
-			else
-				omlx_answering || reclaim_for_restore
-			fi
-			start_omlx dual
-			;;
-	esac
+	apply_engines "$mode" 1
 	log "serve-mode restore $mode: done ($(mem_in_use))"
 }
 
 serve() {
 	mkdir -p "$STATE_DIR"
-	print -r -- "$MODE" > "$MODE_FILE"
+	local engines=(${(f)"$(parse_engines "$MODE")"})
+	local canonical="${(j:,:)engines}"
+	print -r -- "$canonical" > "$MODE_FILE"
 	local boot_id=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
 	[[ -n $boot_id ]] && print -r -- "$boot_id" > "$BOOT_RESTORED_FILE"
-	log "serve-mode $MODE: before: $(mem_in_use)"
+	log "serve-mode $canonical: before: $(mem_in_use)"
 	[[ ${STOP_JOBS:-} == --stop-jobs ]] && stop_jobs
-	serve_$MODE
-	log "serve-mode $MODE: after: $(mem_in_use)"
+	apply_engines "$canonical" 0
+	log "serve-mode $canonical: after: $(mem_in_use)"
 }
 
 stop_all_servers() {
@@ -1228,6 +1439,9 @@ engine_mem_json() {
 status_json() {
 	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false omlx_run=false omlx_ans=false dual_active=false
 	local mb=($(mem_breakdown)) pressure=$(mem_pressure_level) eng_mem=$(engine_mem_json) metal_mb=$(metal_limit_mb) empty_obj='{}'
+	local catalog_json=$(models_catalog_json)
+	local avail_models=$(jq -c '.available // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
+	local sel_models=$(jq -c '.selected // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
 	local quit_cnt=0
 	[[ -s $QUIT_LIST ]] && quit_cnt=$(awk 'NF{c++} END{print c+0}' "$QUIT_LIST" 2>/dev/null)
 	[[ -s $MODE_FILE ]] && mode=$(<$MODE_FILE)
@@ -1261,6 +1475,7 @@ status_json() {
 		--argjson r_run $r_run --argjson r_swap $r_swap --argjson r_to "${r_to:-null}" \
 		--argjson r_flight "${r_flight:-0}" --argjson active_models "${active_models:-[]}" \
 		--argjson backend_models "${backend_models:-$empty_obj}" --argjson eng_mem "${eng_mem:-$empty_obj}" \
+		--argjson avail_models "${avail_models:-$empty_obj}" --argjson sel_models "${sel_models:-$empty_obj}" \
 		--argjson used "${mb[1]:-0}" --argjson free "${mb[2]:-0}" \
 		--argjson wired "${mb[3]:-0}" --argjson apps "${mb[4]:-0}" \
 		--argjson comp "${mb[5]:-0}" --argjson cached "${mb[6]:-0}" \
@@ -1274,6 +1489,7 @@ status_json() {
 		 router_running: $r_run, router_auto_swap: $r_swap, router_swapping_to: $r_to,
 		 router_in_flight: $r_flight, active_models: $active_models,
 		 backend_models: $backend_models, engine_mem_gib: $eng_mem,
+		 available_models: $avail_models, selected_models: $sel_models,
 		 mem_used_gib: $used, mem_free_gib: $free,
 		 mem_wired_gib: $wired, mem_apps_gib: $apps,
 		 mem_compressed_gib: $comp, mem_cached_gib: $cached,
@@ -1282,11 +1498,16 @@ status_json() {
 			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
 }
 
-usage() { print -u2 "usage: serve-mode darkbloom | mlx | tensorfold | sushi | omlx | dual [--stop-jobs] [--keep-apps] | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | status [--json] | clean"; exit 2; }
+usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
-	darkbloom|mlx|tensorfold|sushi|omlx|dual)
+	serve|darkbloom|mlx|tensorfold|sushi|omlx|dual|*,*)
+		if [[ $1 == serve ]]; then
+			shift
+			[[ -n ${1:-} ]] || usage
+		fi
 		target_mode=$1; shift
+		parse_engines "$target_mode" >/dev/null || usage
 		stop_jobs_flag=''
 		keep_apps_flag=0
 		for arg in "$@"; do
@@ -1301,7 +1522,7 @@ case ${1:-} in
 		if [[ -n $heavy && -z $stop_jobs_flag ]]; then
 			print -u2 "serve-mode $target_mode: not starting. These jobs hold RAM the server needs (a server next to jobs like these panicked this Mac):"
 			print -r -- $heavy | awk -F'\t' '{printf "  pid %s  %s GiB  %s\n", $1, $2, $3}' >&2
-			print -u2 "Wait for them to finish, or run: serve-mode $target_mode --stop-jobs"
+			print -u2 "Wait for them to finish, or run: serve-mode serve $target_mode --stop-jobs"
 			exit 1
 		fi
 		# New session: survives the terminal that started it being quit.
@@ -1314,6 +1535,17 @@ case ${1:-} in
 		fi
 		;;
 	_serve) trim_log; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
+	models)
+		case ${2:-} in
+			'') models_catalog_json | jq -r '.available | to_entries[] | "\(.key): " + ([.value[] | "\(.id) (\(.size_gib) GB)"] | join(", "))' ;;
+			--json) models_catalog_json ;;
+			*) usage ;;
+		esac
+		;;
+	set-models)
+		[[ -n ${2:-} ]] || usage
+		trim_log; set_engine_models "$2" "${3:-}"
+		;;
 	restore)
 		[[ -z ${2:-} || $2 == --force ]] || usage
 		mkdir -p "${LOG:h}" "$STATE_DIR"
@@ -1325,7 +1557,7 @@ case ${1:-} in
 		restore_metal_limit
 		[[ -s $MODE_FILE ]] || exit 0
 		saved_mode=$(<$MODE_FILE)
-		[[ $saved_mode == (darkbloom|mlx|tensorfold|sushi|omlx|dual) ]] || exit 0
+		parse_engines "$saved_mode" >/dev/null || exit 0
 		heavy=$(heavy_jobs)
 		if [[ -n $heavy ]]; then
 			trim_log
@@ -1369,6 +1601,10 @@ case ${1:-} in
 			*) usage ;;
 		esac
 		;;
-	clean) trim_log; clean_ram ;;
+	clean)
+		deep_flag=0; [[ ${2:-} == --deep ]] && deep_flag=1
+		[[ -z ${2:-} || ${2:-} == --deep ]] || usage
+		trim_log; clean_ram "$deep_flag"
+		;;
 	*) usage ;;
 esac

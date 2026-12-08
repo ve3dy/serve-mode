@@ -49,11 +49,18 @@ enum ServeModeScript {
 		}
 	}
 
-	/// `serve-mode clean`; on success the "freed N GiB" part of its output.
-	static func clean(done: @escaping @MainActor (Result, String?) -> Void) {
-		run(["clean"]) { result in
-			let freed = result.stdout.range(of: #"freed [0-9.]+ GiB"#, options: .regularExpression).map { String(result.stdout[$0]) }
-			done(result, result.status == 0 ? (freed ?? "done") : nil)
+	/// `serve-mode clean [--deep]`; parses honest active RAM freed and file cache purged separately.
+	static func clean(deep: Bool = false, done: @escaping @MainActor (Result, CleanResult?) -> Void) {
+		let args = deep ? ["clean", "--deep"] : ["clean"]
+		run(args) { result in
+			guard result.status == 0 else {
+				done(result, nil)
+				return
+			}
+			let ram = extractNumber(pattern: #"ram_freed ([0-9.]+) GiB"#, in: result.stdout) ?? 0
+			let cache = extractNumber(pattern: #"cache_purged ([0-9.]+) GiB"#, in: result.stdout) ?? 0
+			let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+			done(result, CleanResult(ramFreedGiB: ram, cachePurgedGiB: cache, timeString: time))
 		}
 	}
 
@@ -65,13 +72,28 @@ enum ServeModeScript {
 		}
 	}
 
+	/// Saves selected model IDs for a runner (`serve-mode set-models <engine> <m1,m2>`).
+	static func setModels(engine: EngineID, models: [String], done: @escaping @MainActor (Result) -> Void) {
+		run(["set-models", engine.rawValue, models.joined(separator: ",")], done: done)
+	}
+
+	private static func extractNumber(pattern: String, in text: String) -> Double? {
+		guard let rx = try? NSRegularExpression(pattern: pattern),
+		      let match = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+		      match.numberOfRanges > 1,
+		      let range = Range(match.range(at: 1), in: text) else {
+			return nil
+		}
+		return Double(text[range])
+	}
+
 	/// Blocking run; call off the main thread.
 	static func runSync(_ args: [String]) -> Result {
 		let process = Process()
 		process.executableURL = URL(fileURLWithPath: path)
 		process.arguments = args
 		var env = ProcessInfo.processInfo.environment
-		// launchd's PATH is minimal; the script calls jq, curl, lsappinfo, sudo, purge.
+		// launchd's PATH is minimal; the script calls jq, curl, lsappinfo, sudo, purge, memory_pressure.
 		env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:\(home)/.local/bin"
 		process.environment = env
 		let out = Pipe(), err = Pipe()

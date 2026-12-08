@@ -25,9 +25,63 @@ enum MetalLimit {
 		if let mb = wiredLimitMB, mb > 0 { return Double(mb) / 1024.0 }
 		return recommendedWorkingSetGiB
 	}
+	static func snappedGiB(_ value: Double) -> Double {
+		let rounded = (value / 4.0).rounded() * 4.0
+		return min(Double(maxGiB), max(Double(minGiB), rounded))
+	}
 	static var presetsGiB: [Int] {
 		[totalGiB - 64, totalGiB - 32, totalGiB - 12].filter { $0 >= minGiB && $0 <= maxGiB }
 	}
+}
+
+enum EngineID: String, CaseIterable, Identifiable, Hashable {
+	case darkbloom, omlx, sushi, tensorfold, mlx
+
+	var id: String { rawValue }
+
+	var displayName: String {
+		switch self {
+		case .darkbloom: return "Darkbloom"
+		case .omlx: return "oMLX"
+		case .sushi: return "Sushi"
+		case .tensorfold: return "TensorFold"
+		case .mlx: return "MLX-Serve"
+		}
+	}
+
+	/// Darkbloom hosts multiple models concurrently; the others load one active model at a time.
+	var supportsMultiModel: Bool {
+		self == .darkbloom
+	}
+
+	/// Fallback peak RAM estimate when no on-disk model size is discovered.
+	var fallbackBudgetGiB: Double {
+		switch self {
+		case .darkbloom: return 45
+		case .omlx: return 80
+		case .sushi: return 200
+		case .tensorfold: return 210
+		case .mlx: return 200
+		}
+	}
+
+	/// KV + hot-cache overhead added on top of selected model weights.
+	func overheadGiB(coServing: Bool) -> Double {
+		switch self {
+		case .darkbloom: return 14
+		case .omlx: return coServing ? 20 : 34
+		case .sushi: return 18
+		case .tensorfold: return 20
+		case .mlx: return 18
+		}
+	}
+}
+
+struct ModelInfo: Decodable, Equatable, Identifiable {
+	let id: String
+	let name: String
+	let path: String
+	let size_gib: Double
 }
 
 struct HeavyJob: Decodable, Equatable {
@@ -43,34 +97,26 @@ struct HeavyJob: Decodable, Equatable {
 	}
 }
 
-enum ServeModeKind: String {
-	case dual, darkbloom, mlx, tensorfold, sushi, omlx, off
+struct CleanResult: Equatable {
+	let ramFreedGiB: Double
+	let cachePurgedGiB: Double
+	let timeString: String
 
-	var displayName: String {
-		switch self {
-		case .dual: return "Darkbloom + oMLX"
-		case .darkbloom: return "Darkbloom"
-		case .mlx: return "MLX"
-		case .tensorfold: return "TensorFold"
-		case .sushi: return "Sushi"
-		case .omlx: return "oMLX"
-		case .off: return "Off"
+	var shortSummary: String {
+		let hasRam = ramFreedGiB >= 0.1
+		let hasCache = cachePurgedGiB >= 0.1
+		if hasRam && hasCache {
+			return "\(formatGiB(ramFreedGiB)) RAM · \(formatGiB(cachePurgedGiB)) cache"
 		}
+		if hasRam { return "\(formatGiB(ramFreedGiB)) RAM" }
+		if hasCache { return "\(formatGiB(cachePurgedGiB)) cache" }
+		return "Already clean"
 	}
 
-	var shortName: String {
-		switch self {
-		case .dual: return "Dual"
-		default: return displayName
-		}
-	}
-
-	/// Fits comfortably alongside desktop apps on a 256 GB Mac Studio without quitting them.
-	var fitsWithDesktopApps: Bool {
-		switch self {
-		case .dual, .darkbloom, .omlx: return true
-		case .mlx, .tensorfold, .sushi, .off: return false
-		}
+	var menuFlash: String {
+		if ramFreedGiB >= 0.1 { return "\(formatGiB(ramFreedGiB)) RAM freed" }
+		if cachePurgedGiB >= 0.1 { return "\(formatGiB(cachePurgedGiB)) cache purged" }
+		return "Clean"
 	}
 }
 
@@ -94,6 +140,8 @@ struct Status: Decodable, Equatable {
 	let active_models: [String]?
 	let backend_models: [String: [String]]?
 	let engine_mem_gib: [String: Double]?
+	let available_models: [String: [ModelInfo]]?
+	let selected_models: [String: [String]]?
 	let mem_used_gib: Double
 	let mem_free_gib: Double
 	let mem_wired_gib: Double?
@@ -105,22 +153,80 @@ struct Status: Decodable, Equatable {
 	let heavy_gib: Double
 	let heavy_jobs: [HeavyJob]
 
-	var kind: ServeModeKind { ServeModeKind(rawValue: mode) ?? .off }
-	var anyServerRunning: Bool {
-		darkbloom_running || mlx_answering || tensorfold_running || tensorfold_serving
-			|| sushi_running || sushi_answering || omlx_running || omlx_answering
-	}
-	var isDualActive: Bool { dual_active ?? (darkbloom_running && omlx_answering) }
+	var anyServerRunning: Bool { !runningEngines.isEmpty }
 	var closedAppsCount: Int { quit_apps_count ?? 0 }
 
-	func models(for engine: String) -> [String] {
-		if let list = backend_models?[engine], !list.isEmpty { return list }
-		if engine == "darkbloom" { return darkbloom_loaded_models }
+	var runningEngines: Set<EngineID> {
+		var set: Set<EngineID> = []
+		if darkbloom_running { set.insert(.darkbloom) }
+		if omlx_answering || omlx_running { set.insert(.omlx) }
+		if sushi_answering || sushi_running { set.insert(.sushi) }
+		if tensorfold_serving || tensorfold_running { set.insert(.tensorfold) }
+		if mlx_answering { set.insert(.mlx) }
+		return set
+	}
+
+	var modeEngines: Set<EngineID> {
+		if mode == "off" || mode.isEmpty { return [] }
+		let normalized = mode == "dual" ? "darkbloom,omlx" : mode
+		let ids = normalized.split(separator: ",").compactMap { EngineID(rawValue: String($0)) }
+		return Set(ids)
+	}
+
+	func isRunning(_ engine: EngineID) -> Bool {
+		switch engine {
+		case .darkbloom: return darkbloom_running
+		case .omlx: return omlx_answering || omlx_running
+		case .sushi: return sushi_answering || sushi_running
+		case .tensorfold: return tensorfold_serving || tensorfold_running
+		case .mlx: return mlx_answering
+		}
+	}
+
+	func isAnswering(_ engine: EngineID) -> Bool {
+		switch engine {
+		case .darkbloom: return darkbloom_running
+		case .omlx: return omlx_answering
+		case .sushi: return sushi_answering
+		case .tensorfold: return tensorfold_serving
+		case .mlx: return mlx_answering
+		}
+	}
+
+	func models(for engine: EngineID) -> [String] {
+		if let list = backend_models?[engine.rawValue], !list.isEmpty { return list }
+		if engine == .darkbloom { return darkbloom_loaded_models }
 		return []
 	}
 
-	func memGiB(for engine: String) -> Double {
-		engine_mem_gib?[engine] ?? 0
+	func availableModels(for engine: EngineID) -> [ModelInfo] {
+		available_models?[engine.rawValue] ?? []
+	}
+
+	func selectedModels(for engine: EngineID) -> [String] {
+		selected_models?[engine.rawValue] ?? []
+	}
+
+	func memGiB(for engine: EngineID) -> Double {
+		engine_mem_gib?[engine.rawValue] ?? 0
+	}
+
+	/// Estimates combined peak GPU/RAM footprint (weights + KV/cache overhead) for a chosen set of engines & models.
+	func estimatedBudgetGiB(for engines: Set<EngineID>, chosenModels: [EngineID: [String]]) -> Double {
+		let coServing = engines.count > 1
+		var total = 0.0
+		for eng in engines {
+			let avail = availableModels(for: eng)
+			let sel = chosenModels[eng] ?? selectedModels(for: eng)
+			let matched = avail.filter { sel.contains($0.id) }
+			let weights = matched.reduce(0.0) { $0 + $1.size_gib }
+			if weights > 0 {
+				total += weights + eng.overheadGiB(coServing: coServing)
+			} else {
+				total += eng.fallbackBudgetGiB
+			}
+		}
+		return total
 	}
 }
 

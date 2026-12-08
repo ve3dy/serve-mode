@@ -1,5 +1,6 @@
 // Native "Memory & Processes" task-manager window for inspecting RAM consumers
-// (grouped GUI apps, LLM engines, heavy jobs and user processes) and selectively stopping them.
+// (grouped GUI apps, LLM engines, heavy jobs and user processes), running Deep Clean,
+// and adjusting the Metal Working Set Limit with Apply/Auto controls.
 import AppKit
 import SwiftUI
 
@@ -14,7 +15,7 @@ final class ProcessManagerWindow: NSObject, NSWindowDelegate {
 			let model = ProcessManagerModel(controller: controller)
 			self.model = model
 			let win = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
+				contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
 				styleMask: [.titled, .closable, .miniaturizable, .resizable],
 				backing: .buffered,
 				defer: false
@@ -56,11 +57,28 @@ final class ProcessManagerModel: ObservableObject {
 	@Published private(set) var banner: String?
 	@Published var filterTab: ProcessFilterTab = .all
 	@Published var searchText = ""
+	@Published var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
+	@Published private(set) var metalDraftDirty = false
+	@Published private(set) var applyingMetal = false
+	private var optimisticMetalMB: Int?
 
 	private var timer: Timer?
 
 	init(controller: Controller) {
 		self.controller = controller
+		self.metalDraftGiB = controller.metalDraftGiB
+	}
+
+	var effectiveMetalMB: Int {
+		optimisticMetalMB ?? snapshot?.memory.metal_wired_limit_mb ?? controller.effectiveMetalMB
+	}
+
+	var effectiveMetalGiB: Double {
+		MetalLimit.effectiveGiB(wiredLimitMB: effectiveMetalMB)
+	}
+
+	var metalHasUnsavedChange: Bool {
+		metalDraftDirty && Int(metalDraftGiB.rounded()) != Int(effectiveMetalGiB.rounded())
 	}
 
 	func start() {
@@ -82,7 +100,15 @@ final class ProcessManagerModel: ObservableObject {
 		ServeModeScript.procs { [weak self] snap, err in
 			guard let self else { return }
 			self.loading = false
-			if let snap { self.snapshot = snap }
+			if let snap {
+				self.snapshot = snap
+				if let opt = self.optimisticMetalMB, snap.memory.metal_wired_limit_mb == opt {
+					self.optimisticMetalMB = nil
+				}
+				if !self.metalDraftDirty {
+					self.metalDraftGiB = MetalLimit.snappedGiB(self.effectiveMetalGiB)
+				}
+			}
 			self.errorText = err
 		}
 	}
@@ -118,9 +144,9 @@ final class ProcessManagerModel: ObservableObject {
 		}
 	}
 
-	func cleanRAM() {
-		controller.cleanRAM { [weak self] freed in
-			if let freed { self?.showBanner("Clean RAM: \(freed)") }
+	func cleanRAM(deep: Bool = false) {
+		controller.cleanRAM(deep: deep) { [weak self] cleaned in
+			if let cleaned { self?.showBanner("\(deep ? "Deep Clean" : "Clean RAM"): \(cleaned.shortSummary)") }
 			self?.refresh(force: true)
 		}
 	}
@@ -132,15 +158,29 @@ final class ProcessManagerModel: ObservableObject {
 		}
 	}
 
-	func setMetalLimit(gib: Int?) {
-		controller.setMetalLimit(gib: gib) { [weak self] ok in
+	func updateMetalDraft(_ gib: Double) {
+		metalDraftGiB = MetalLimit.snappedGiB(gib)
+		metalDraftDirty = true
+	}
+
+	func cancelMetalDraft() {
+		metalDraftDirty = false
+		metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
+	}
+
+	func applyMetalLimit(gib: Int?) {
+		let targetMB = gib.map { $0 * 1024 } ?? 0
+		optimisticMetalMB = targetMB
+		metalDraftDirty = false
+		metalDraftGiB = MetalLimit.snappedGiB(MetalLimit.effectiveGiB(wiredLimitMB: targetMB))
+		applyingMetal = true
+		controller.applyMetalLimit(gib: gib) { [weak self] ok in
 			guard let self else { return }
+			self.applyingMetal = false
 			if ok {
-				if let gib {
-					self.showBanner("Metal limit: \(gib) GB")
-				} else {
-					self.showBanner("Metal limit: Auto")
-				}
+				self.showBanner(gib.map { "Metal limit: \($0) GB" } ?? "Metal limit: Auto")
+			} else {
+				self.optimisticMetalMB = nil
 			}
 			self.refresh(force: true)
 		}
@@ -200,7 +240,7 @@ struct ProcessManagerView: View {
 			Divider()
 			footerBar
 		}
-		.frame(minWidth: 600, minHeight: 400)
+		.frame(minWidth: 640, minHeight: 420)
 	}
 
 	private var memoryHeader: some View {
@@ -213,8 +253,7 @@ struct ProcessManagerView: View {
 		let used = mem?.used_gib ?? 0
 		let free = mem?.free_gib ?? 0
 		let pressure = mem?.pressure ?? "normal"
-		let wiredLimitMB = mem?.metal_wired_limit_mb ?? 0
-		let effectiveMetal = MetalLimit.effectiveGiB(wiredLimitMB: wiredLimitMB)
+		let previewMetal = model.metalDraftDirty ? model.metalDraftGiB : model.effectiveMetalGiB
 
 		return VStack(alignment: .leading, spacing: 8) {
 			HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -242,7 +281,7 @@ struct ProcessManagerView: View {
 				let appsW = w * min(max(0, 1 - wired / total), apps / total)
 				let compW = w * min(max(0, 1 - (wired + apps) / total), comp / total)
 				let cacheW = w * min(max(0, 1 - (wired + apps + comp) / total), cached / total)
-				let limitX = max(2, min(w - 2, w * min(1, effectiveMetal / total)))
+				let limitX = max(2, min(w - 2, w * min(1, previewMetal / total)))
 				ZStack(alignment: .leading) {
 					Capsule().fill(.quaternary)
 					HStack(spacing: 0) {
@@ -253,7 +292,7 @@ struct ProcessManagerView: View {
 					}
 					.clipShape(Capsule())
 					Rectangle()
-						.fill(effectiveMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.7))
+						.fill(previewMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.75))
 						.frame(width: 2, height: 12)
 						.offset(x: limitX - 1)
 				}
@@ -268,17 +307,14 @@ struct ProcessManagerView: View {
 				Spacer()
 			}
 
-			ProcessMetalLimitBar(
-				wiredLimitMB: wiredLimitMB,
-				onApply: { gib in model.setMetalLimit(gib: gib) }
-			)
+			ProcessMetalLimitBar(model: model)
 		}
 		.padding(.horizontal, 14)
 		.padding(.vertical, 12)
 	}
 
 	private var toolbarRow: some View {
-		HStack(spacing: 10) {
+		HStack(spacing: 8) {
 			Picker("", selection: $model.filterTab) {
 				ForEach(ProcessFilterTab.allCases) { tab in
 					Text(tab.rawValue).tag(tab)
@@ -307,19 +343,24 @@ struct ProcessManagerView: View {
 			}
 			.padding(.horizontal, 8)
 			.padding(.vertical, 4)
-			.frame(minWidth: 130, maxWidth: .infinity)
+			.frame(minWidth: 110, maxWidth: .infinity)
 			.background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
 
-			Button("Clean RAM") { model.cleanRAM() }
+			Button("Clean RAM") { model.cleanRAM(deep: false) }
 				.controlSize(.small)
 				.fixedSize()
-				.help("Kills idle Apple media/Siri daemons and purges file cache without quitting apps or servers.")
+				.help("Stops idle Apple daemons, trims volatile app caches (when safe), and purges file cache.")
+
+			Button("Deep Clean") { model.cleanRAM(deep: true) }
+				.controlSize(.small)
+				.fixedSize()
+				.help("Forces a 2-second non-allocating memory pressure trim across all apps + Apple daemons + purge (even while LLM servers run).")
 
 			Button("Quit Other Apps") { model.quitNonEssentialApps() }
 				.controlSize(.small)
 				.fixedSize()
 				.disabled(model.reclaimableAppsGiB < 0.05)
-				.help("Quits all non-protected desktop apps (keeps Finder, Orca, Ghostty, BetterDisplay, Serve Mode and running LLM servers).")
+				.help("Quits all non-protected desktop apps while keeping protected terminals and running LLM servers.")
 
 			Button { model.refresh(force: true) } label: {
 				Image(systemName: "arrow.clockwise")
@@ -562,78 +603,58 @@ private struct TagBadge: View {
 }
 
 private struct ProcessMetalLimitBar: View {
-	let wiredLimitMB: Int
-	let onApply: (Int?) -> Void
-
-	@State private var draftGiB: Double = Double(MetalLimit.cautionGiB)
-	@State private var dragging = false
-	@State private var initialized = false
-
-	private var effectiveGiB: Double { MetalLimit.effectiveGiB(wiredLimitMB: wiredLimitMB) }
-	private var isAuto: Bool { wiredLimitMB <= 0 && !dragging }
-	private var shownGiB: Int { Int((dragging ? draftGiB : effectiveGiB).rounded()) }
-	private var osReserveGiB: Int { max(0, MetalLimit.totalGiB - shownGiB) }
-	private var isCaution: Bool { shownGiB > MetalLimit.cautionGiB }
+	@ObservedObject var model: ProcessManagerModel
 
 	var body: some View {
-		HStack(spacing: 10) {
+		let isCustom = model.effectiveMetalMB > 0
+		let isDirty = model.metalHasUnsavedChange
+		let shownGiB = Int(model.metalDraftGiB.rounded())
+		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
+		let isCaution = shownGiB > MetalLimit.cautionGiB
+
+		HStack(spacing: 8) {
 			VStack(alignment: .leading, spacing: 1) {
 				Text("Metal Working Set Limit")
 					.font(.system(size: 11, weight: .medium))
-				Text(isAuto
+				Text(!isCustom && !isDirty
 					? "Auto (\(shownGiB) GB · \(osReserveGiB) GB OS)"
 					: "\(shownGiB) GB · \(osReserveGiB) GB OS reserve")
-					.font(.system(size: 10.5))
-					.foregroundStyle(isCaution ? .orange : .secondary)
+					.font(.system(size: 10.5, weight: (isCaution || isDirty) ? .semibold : .regular))
+					.foregroundStyle(isCaution ? .orange : (isDirty ? Color.accentColor : .secondary))
 					.monospacedDigit()
 			}
 			.frame(width: 175, alignment: .leading)
 
 			Slider(
-				value: $draftGiB,
+				value: Binding(
+					get: { model.metalDraftGiB },
+					set: { model.updateMetalDraft($0) }
+				),
 				in: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
-				step: 4,
-				onEditingChanged: { editing in
-					dragging = editing
-					if !editing {
-						let target = Int(draftGiB.rounded())
-						if target * 1024 != wiredLimitMB {
-							onApply(target)
-						}
-					}
-				}
+				step: 4
 			)
 			.controlSize(.small)
 
 			HStack(spacing: 4) {
 				ForEach(MetalLimit.presetsGiB, id: \.self) { gb in
-					let selected = wiredLimitMB == gb * 1024
-					Button("\(gb)G") { onApply(gb) }
+					let selected = !isDirty && model.effectiveMetalMB == gb * 1024
+					Button("\(gb)G") { model.updateMetalDraft(Double(gb)) }
 						.controlSize(.mini)
 						.buttonStyle(.bordered)
 						.tint(selected ? .accentColor : nil)
 				}
-				Button("Auto") { onApply(nil) }
+				Button("Auto") { model.applyMetalLimit(gib: nil) }
 					.controlSize(.mini)
 					.buttonStyle(.bordered)
-					.tint(wiredLimitMB <= 0 ? .accentColor : nil)
+					.tint(!isCustom && !isDirty ? .accentColor : nil)
+					.disabled(model.applyingMetal)
+				Button("Apply") { model.applyMetalLimit(gib: shownGiB) }
+					.controlSize(.mini)
+					.buttonStyle(.borderedProminent)
+					.disabled(!isDirty || model.applyingMetal)
 			}
 		}
 		.padding(.top, 4)
-		.onAppear {
-			syncFromSystem()
-			initialized = true
-		}
-		.onChange(of: wiredLimitMB) {
-			if !dragging { syncFromSystem() }
-		}
-		.help("Adjusts sysctl iogpu.wired_limit_mb (persisted across reboots by ServeMode). New or restarted Metal/MLX processes pick up the updated working set size immediately.")
-	}
-
-	private func syncFromSystem() {
-		let clamped = min(Double(MetalLimit.maxGiB), max(Double(MetalLimit.minGiB), (effectiveGiB / 4.0).rounded() * 4.0))
-		if !initialized || !dragging {
-			draftGiB = clamped
-		}
+		.help("Drag slider or pick a preset, then click Apply to set sysctl iogpu.wired_limit_mb (persisted across reboots). Click Auto to reset to macOS default.")
 	}
 }
