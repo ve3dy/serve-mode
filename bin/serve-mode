@@ -874,24 +874,18 @@ stop_omlx() {
 
 start_omlx() {
 	local profile=${1:-solo}
+	local use_app=0
+	[[ ${OMLX_HEADLESS:-0} != 1 && -d /Applications/oMLX.app ]] && use_app=1
+
 	if omlx_answering; then
-		log "oMLX already answering at $OMLX_URL"
-		return 0
-	fi
-	local bin=$OMLX_BIN
-	[[ -x $bin ]] || bin=$(command -v omlx-cli 2>/dev/null || true)
-	if [[ -z $bin || ! -x $bin ]]; then
-		if [[ -d /Applications/oMLX.app ]]; then
-			log "opening oMLX app"
-			open -g -j -b "$OMLX_APP"
-			local deadline=$((SECONDS + 60))
-			until omlx_answering || (( SECONDS >= deadline )); do sleep 1; done
-			omlx_answering && log "oMLX answering at $OMLX_URL" || log "oMLX not answering at $OMLX_URL after 60s"
+		if (( ! use_app )) || is_running "$OMLX_APP"; then
+			log "oMLX already answering at $OMLX_URL"
 			return 0
 		fi
-		log "omlx-cli binary not found ($OMLX_BIN)"
-		return 1
+		log "oMLX answering headless without tray app; switching to oMLX.app"
+		stop_omlx
 	fi
+
 	mkdir -p "${OMLX_LOG:h}" "$OMLX_MODEL_DIR" "$HOME/.omlx/cache"
 	local total=$(total_mem_gib)
 	local hot_gb=$(( total / 8 )) mem_guard=balanced
@@ -905,7 +899,40 @@ start_omlx() {
 	(( hot_gb < 2 )) && hot_gb=2
 	[[ -n ${OMLX_HOT_CACHE_GB:-} ]] && hot_gb=$OMLX_HOT_CACHE_GB
 	local hot_cache="${hot_gb}GB"
-	log "starting oMLX server ($bin serve on :$OMLX_PORT, profile=$profile, hot-cache=$hot_cache, guard=$mem_guard); log: $OMLX_LOG"
+
+	if (( use_app )); then
+		local cfg="$HOME/.omlx/settings.json"
+		if [[ -f $cfg ]]; then
+			CFG="$cfg" HOT_CACHE="$hot_cache" MEM_GUARD="$mem_guard" /usr/bin/python3 - <<'PY' 2>/dev/null || true
+import json, os, tempfile
+path = os.environ["CFG"]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+data.setdefault("server", {})["auto_start_on_launch"] = True
+data.setdefault("cache", {})["hot_cache_max_size"] = os.environ["HOT_CACHE"]
+data.setdefault("memory", {})["memory_guard_tier"] = os.environ["MEM_GUARD"]
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.", suffix=".tmp")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, path)
+PY
+		fi
+		log "opening oMLX menu-bar app (profile=$profile, hot-cache=$hot_cache, guard=$mem_guard, port=$OMLX_PORT)"
+		open -g -j -b "$OMLX_APP"
+		local deadline=$((SECONDS + 60))
+		until omlx_answering || (( SECONDS >= deadline )); do sleep 1; done
+		omlx_answering && log "oMLX answering at $OMLX_URL" \
+			|| log "oMLX not answering at $OMLX_URL after 60s (see $OMLX_LOG)"
+		return 0
+	fi
+
+	local bin=$OMLX_BIN
+	[[ -x $bin ]] || bin=$(command -v omlx-cli 2>/dev/null || true)
+	if [[ -z $bin || ! -x $bin ]]; then
+		log "omlx-cli binary not found ($OMLX_BIN)"
+		return 1
+	fi
+	log "starting oMLX headless server ($bin serve on :$OMLX_PORT, profile=$profile, hot-cache=$hot_cache, guard=$mem_guard); log: $OMLX_LOG"
 	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 		"$bin" serve --headless --host 127.0.0.1 --port "$OMLX_PORT" \
 		--model-dir "$OMLX_MODEL_DIR" --no-hf-cache \
@@ -1612,7 +1639,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.1.1"
+	print "0.1.2"
 }
 
 auto_update_enabled() {

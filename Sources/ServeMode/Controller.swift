@@ -493,7 +493,7 @@ final class Controller: ObservableObject {
 	var currentVersion: String {
 		if let v = status?.version, !v.isEmpty { return v }
 		if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
-		return "0.1.1"
+		return "0.1.2"
 	}
 
 	func notifyIfJustUpdated() {
