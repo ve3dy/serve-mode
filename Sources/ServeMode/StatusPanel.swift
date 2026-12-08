@@ -89,14 +89,22 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	}
 
 	private func perform(_ action: PanelAction) {
-		popover.performClose(nil)
 		switch action {
-		case .applySelection: controller.applySelection()
-		case .stopServers: controller.stopServers()
-		case .cleanRAM: controller.cleanRAM(deep: false)
-		case .openProcessManager: controller.openProcessManager()
-		case .openLog: controller.openLog()
-		case .quit: NSApp.terminate(nil)
+		case .applySelection:
+			controller.applySelection()
+		case .stopServers:
+			controller.stopServers()
+		case .cleanRAM:
+			controller.cleanRAM(deep: false)
+		case .openProcessManager:
+			popover.performClose(nil)
+			controller.openProcessManager()
+		case .openLog:
+			popover.performClose(nil)
+			controller.openLog()
+		case .quit:
+			popover.performClose(nil)
+			NSApp.terminate(nil)
 		}
 	}
 }
@@ -142,6 +150,8 @@ struct PanelView: View {
 						engine: engine,
 						status: status,
 						selected: controller.selectedEngines.contains(engine),
+						isStarting: controller.startingEngines.contains(engine),
+						isStopping: controller.stoppingEngines.contains(engine),
 						selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
 						expanded: expandedEngine == engine,
 						enabled: idle && status != nil,
@@ -261,6 +271,8 @@ private struct RunnerRow: View {
 	let engine: EngineID
 	let status: Status?
 	let selected: Bool
+	let isStarting: Bool
+	let isStopping: Bool
 	let selectedModels: [String]
 	let expanded: Bool
 	let enabled: Bool
@@ -273,6 +285,7 @@ private struct RunnerRow: View {
 	private var running: Bool { status?.isRunning(engine) == true }
 	private var answering: Bool { status?.isAnswering(engine) == true }
 	private var avail: [ModelInfo] { status?.availableModels(for: engine) ?? [] }
+	private var busyRow: Bool { isStarting || isStopping }
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 0) {
@@ -288,14 +301,19 @@ private struct RunnerRow: View {
 								.foregroundStyle(.primary)
 
 							HStack(spacing: 5) {
-								if running {
+								if busyRow {
+									ProgressView()
+										.controlSize(.mini)
+										.scaleEffect(0.75)
+										.frame(width: 10, height: 10)
+								} else if running {
 									Circle()
 										.fill(answering ? UI.ok : UI.warn)
 										.frame(width: 5.5, height: 5.5)
 								}
 								Text(subtitleText)
 									.font(.system(size: 11))
-									.foregroundStyle(running ? Color.primary.opacity(0.78) : Color.secondary)
+									.foregroundStyle((running || busyRow) ? Color.primary.opacity(0.78) : Color.secondary)
 									.lineLimit(1)
 									.monospacedDigit()
 							}
@@ -323,23 +341,29 @@ private struct RunnerRow: View {
 					.help("Choose model\(engine.supportsMultiModel ? "s" : "") for \(engine.displayName)")
 				}
 
-				Button(action: onToggleEngine) {
-					Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-						.font(.system(size: 16, weight: selected ? .regular : .light))
-						.foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
+				if busyRow {
+					ProgressView()
+						.controlSize(.small)
 						.frame(width: 20, height: 20)
+				} else {
+					Button(action: onToggleEngine) {
+						Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+							.font(.system(size: 16, weight: selected ? .regular : .light))
+							.foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
+							.frame(width: 20, height: 20)
+					}
+					.buttonStyle(.plain)
+					.disabled(!enabled)
+					.help(selected ? "Unselect \(engine.displayName)" : "Select \(engine.displayName) (multi-select supported)")
 				}
-				.buttonStyle(.plain)
-				.disabled(!enabled)
-				.help(selected ? "Unselect \(engine.displayName)" : "Select \(engine.displayName) (multi-select supported)")
 			}
 			.padding(.horizontal, 6)
 			.padding(.vertical, 5)
 			.background(
 				RoundedRectangle(cornerRadius: UI.rowRadius, style: .continuous)
-					.fill(Color.primary.opacity(selected ? 0.08 : (hovered && enabled ? 0.05 : 0)))
+					.fill(Color.primary.opacity((selected || busyRow) ? 0.08 : (hovered && enabled ? 0.05 : 0)))
 			)
-			.opacity(enabled ? 1 : 0.45)
+			.opacity((enabled || busyRow) ? 1 : 0.55)
 			.onHover { hovered = $0 }
 
 			if expanded && !avail.isEmpty {
@@ -369,6 +393,8 @@ private struct RunnerRow: View {
 	}
 
 	private var subtitleText: String {
+		if isStarting { return "Starting…" }
+		if isStopping { return "Stopping…" }
 		guard let s = status else { return "–" }
 		let mem = s.memGiB(for: engine)
 		let memStr = mem >= 1 ? " · \(formatGiB(mem))" : ""

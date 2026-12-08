@@ -8,7 +8,12 @@ final class Controller: ObservableObject {
 	@Published private(set) var statusError: String?
 	@Published private(set) var busy: String?
 	@Published private(set) var lastClean: CleanResult?
+	/// Engines currently transitioning so rows & header show live spinners until ready/stopped.
+	@Published private(set) var startingEngines: Set<EngineID> = []
+	@Published private(set) var stoppingEngines: Set<EngineID> = []
 	private var refreshing = false
+	private var transitionTimer: Timer?
+	private var transitionDeadline: Date?
 
 	// Multi-select engine & model draft state (never clobbered by 10 s background polls while dirty).
 	@Published private(set) var selectedEngines: Set<EngineID> = []
@@ -48,8 +53,12 @@ final class Controller: ObservableObject {
 		return metalDraftDirty && draftInt != currentInt
 	}
 
+	var isTransitioning: Bool {
+		!startingEngines.isEmpty || !stoppingEngines.isEmpty
+	}
+
 	var hasPendingRunnerChanges: Bool {
-		guard let status else { return false }
+		guard let status, !isTransitioning else { return false }
 		return selectedEngines != status.runningEngines || modelsDirty
 	}
 
@@ -80,11 +89,12 @@ final class Controller: ObservableObject {
 		if !metalDraftDirty {
 			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
 		}
-		if !selectionDirty {
+		if !selectionDirty && !isTransitioning {
 			selectedEngines = status.runningEngines
 			let est = status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
 			keepAppsOnApply = est < 185
 		}
+		updateTransitionState(from: status)
 		if !modelsDirty {
 			var map = selectedModels
 			for eng in EngineID.allCases {
@@ -213,6 +223,7 @@ final class Controller: ObservableObject {
 			stopServers()
 			return
 		}
+		let targetSet = Set(targets)
 		let csv = targets.map(\.rawValue).joined(separator: ",")
 		let label = targets.map(\.displayName).joined(separator: " + ")
 		let keepApps = keepAppsOnApply
@@ -221,7 +232,8 @@ final class Controller: ObservableObject {
 		ServeModeScript.status { fresh, _ in
 			if let fresh { self.status = fresh }
 			self.setBusy(nil)
-			let jobs = (fresh ?? self.status)?.heavy_jobs ?? []
+			let current = fresh ?? self.status
+			let jobs = current?.heavy_jobs ?? []
 			var args = ["serve", csv]
 			if !jobs.isEmpty {
 				guard Alerts.confirmHeavyJobs(jobs, targetLabel: label) else { return }
@@ -232,8 +244,69 @@ final class Controller: ObservableObject {
 			}
 			self.selectionDirty = false
 			self.modelsDirty = false
-			self.runCommand(args, busy: "Applying \(targets.count == 1 ? targets[0].displayName : "\(targets.count) engines")…", failure: "serve-mode \(csv) failed")
+
+			let toStart = targetSet.filter { current?.isAnswering($0) != true }
+			let toStop = (current?.runningEngines ?? []).subtracting(targetSet)
+			self.beginTransition(starting: toStart.isEmpty ? targetSet : toStart, stopping: toStop)
+
+			ServeModeScript.run(args) { result in
+				if result.status != 0 {
+					self.endTransition()
+					Alerts.showFailure("serve-mode \(csv) failed", result)
+				}
+				self.refresh()
+			}
 		}
+	}
+
+	private func beginTransition(starting: Set<EngineID>, stopping: Set<EngineID>, timeoutSecs: TimeInterval = 150) {
+		startingEngines = starting
+		stoppingEngines = stopping
+		if !starting.isEmpty {
+			busy = starting.count == 1 ? "Starting \(starting.first!.displayName)…" : "Starting \(starting.count) engines…"
+		} else if !stopping.isEmpty {
+			busy = "Stopping servers…"
+		}
+		transitionDeadline = Date().addingTimeInterval(timeoutSecs)
+		transitionTimer?.invalidate()
+		let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+			MainActor.assumeIsolated { self?.refresh() }
+		}
+		RunLoop.main.add(t, forMode: .common)
+		transitionTimer = t
+		onChange()
+	}
+
+	private func updateTransitionState(from status: Status) {
+		guard isTransitioning else { return }
+		startingEngines = startingEngines.filter { !status.isAnswering($0) }
+		stoppingEngines = stoppingEngines.filter { status.isRunning($0) }
+		if startingEngines.isEmpty && stoppingEngines.isEmpty {
+			endTransition()
+			return
+		}
+		if let deadline = transitionDeadline, Date() >= deadline {
+			endTransition()
+			return
+		}
+		if !startingEngines.isEmpty {
+			busy = startingEngines.count == 1 ? "Starting \(startingEngines.first!.displayName)…" : "Starting \(startingEngines.count) engines…"
+		} else if !stoppingEngines.isEmpty {
+			busy = "Stopping servers…"
+		}
+	}
+
+	private func endTransition() {
+		startingEngines = []
+		stoppingEngines = []
+		transitionDeadline = nil
+		transitionTimer?.invalidate()
+		transitionTimer = nil
+		busy = nil
+		if let s = status, !selectionDirty {
+			selectedEngines = s.runningEngines
+		}
+		onChange()
 	}
 
 	// MARK: Metal Working Set Limit (explicit Apply + Auto)
@@ -260,7 +333,7 @@ final class Controller: ObservableObject {
 			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
 			changed = true
 		}
-		if selectionDirty {
+		if selectionDirty && !isTransitioning {
 			selectionDirty = false
 			if let s = status { selectedEngines = s.runningEngines }
 			changed = true
@@ -307,7 +380,19 @@ final class Controller: ObservableObject {
 	}
 
 	func stopServers() {
-		runCommand(["stop"], busy: "Stopping servers…", failure: "serve-mode stop failed")
+		let currentlyRunning = status?.runningEngines ?? []
+		if !currentlyRunning.isEmpty {
+			beginTransition(starting: [], stopping: currentlyRunning, timeoutSecs: 45)
+			ServeModeScript.run(["stop"]) { result in
+				if result.status != 0 {
+					self.endTransition()
+					Alerts.showFailure("serve-mode stop failed", result)
+				}
+				self.refresh()
+			}
+		} else {
+			runCommand(["stop"], busy: "Stopping servers…", failure: "serve-mode stop failed")
+		}
 	}
 
 	func stopEngine(_ engine: String, done: (() -> Void)? = nil) {
