@@ -38,6 +38,9 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 			self?.model.changed()
 			self?.updateIcon()
 		}
+		controller.onDraftChange = { [weak self] in
+			self?.model.changed()
+		}
 		controller.onFlash = { [weak self] text in self?.flash(text) }
 
 		signal(SIGUSR1, SIG_IGN)
@@ -468,13 +471,30 @@ private struct ApplySelectionBar: View {
 	}
 }
 
-/// The icon Finder shows for an installed app, looked up by bundle id so it follows app updates.
+/// Cached app icons looked up once by bundle ID so LaunchServices is never queried on slider drags.
+private enum AppIconCache {
+	private static var icons: [String: NSImage] = [:]
+	private static var misses: Set<String> = []
+
+	static func icon(for bundleID: String) -> NSImage? {
+		if let hit = icons[bundleID] { return hit }
+		if misses.contains(bundleID) { return nil }
+		if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+			let img = NSWorkspace.shared.icon(forFile: url.path)
+			icons[bundleID] = img
+			return img
+		}
+		misses.insert(bundleID)
+		return nil
+	}
+}
+
 private struct AppIcon: View {
 	let bundleID: String
 	let fallbackSymbol: String
 	var body: some View {
-		if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-			Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+		if let img = AppIconCache.icon(for: bundleID) {
+			Image(nsImage: img)
 				.resizable()
 				.interpolation(.high)
 				.aspectRatio(contentMode: .fit)
@@ -756,6 +776,59 @@ private struct MemoryGauge: View {
 	}
 }
 
+/// Pure SwiftUI slider track immune to macOS NSPopover NSSlider tracking bugs.
+/// Click anywhere or drag smoothly: thumb, fill, and bound value are always 100% locked together.
+struct SmoothSlider: View {
+	let value: Double
+	let range: ClosedRange<Double>
+	let step: Double
+	var accentColor: Color = .accentColor
+	let onChange: (Double) -> Void
+
+	private let thumbSize: CGFloat = 14
+	private let trackHeight: CGFloat = 4
+
+	var body: some View {
+		GeometryReader { geo in
+			let span = max(range.upperBound - range.lowerBound, 1)
+			let usableWidth = max(geo.size.width - thumbSize, 1)
+			let clamped = min(range.upperBound, max(range.lowerBound, value))
+			let frac = (clamped - range.lowerBound) / span
+			let thumbX = frac * usableWidth
+
+			ZStack(alignment: .leading) {
+				Capsule()
+					.fill(Color.primary.opacity(0.16))
+					.frame(height: trackHeight)
+				Capsule()
+					.fill(accentColor)
+					.frame(width: max(trackHeight, thumbX + thumbSize / 2), height: trackHeight)
+				Circle()
+					.fill(Color.white)
+					.shadow(color: .black.opacity(0.32), radius: 1.5, y: 0.5)
+					.frame(width: thumbSize, height: thumbSize)
+					.offset(x: thumbX)
+			}
+			.frame(height: geo.size.height)
+			.contentShape(Rectangle())
+			.gesture(
+				DragGesture(minimumDistance: 0)
+					.onChanged { drag in
+						let rawFrac = (drag.location.x - thumbSize / 2) / usableWidth
+						let bounded = min(1, max(0, rawFrac))
+						let raw = range.lowerBound + bounded * span
+						let snapped = (raw / step).rounded() * step
+						let finalVal = min(range.upperBound, max(range.lowerBound, snapped))
+						if finalVal != value {
+							onChange(finalVal)
+						}
+					}
+			)
+		}
+		.frame(height: 18)
+	}
+}
+
 /// Zero-lag Metal Working Set Limit slider with explicit Apply and always-available Auto buttons.
 private struct MetalLimitControl: View {
 	let controller: Controller
@@ -781,15 +854,13 @@ private struct MetalLimitControl: View {
 					.monospacedDigit()
 			}
 
-			Slider(
-				value: Binding(
-					get: { controller.metalDraftGiB },
-					set: { controller.updateMetalDraft($0) }
-				),
-				in: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
-				step: 4
+			SmoothSlider(
+				value: controller.metalDraftGiB,
+				range: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
+				step: 4,
+				accentColor: isCaution ? .orange : .accentColor,
+				onChange: { controller.updateMetalDraft($0) }
 			)
-			.controlSize(.mini)
 
 			HStack(spacing: 6) {
 				if controller.applyingMetal {

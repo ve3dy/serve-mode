@@ -625,15 +625,13 @@ private struct ProcessMetalLimitBar: View {
 			}
 			.frame(width: 175, alignment: .leading)
 
-			Slider(
-				value: Binding(
-					get: { model.metalDraftGiB },
-					set: { model.updateMetalDraft($0) }
-				),
-				in: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
-				step: 4
+			SmoothSlider(
+				value: model.metalDraftGiB,
+				range: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
+				step: 4,
+				accentColor: isCaution ? .orange : .accentColor,
+				onChange: { model.updateMetalDraft($0) }
 			)
-			.controlSize(.small)
 
 			HStack(spacing: 4) {
 				ForEach(MetalLimit.presetsGiB, id: \.self) { gb in

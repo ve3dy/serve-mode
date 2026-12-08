@@ -24,6 +24,8 @@ final class Controller {
 	private var optimisticMetalMB: Int?
 
 	var onChange: () -> Void = {}
+	/// Lighter callback for live draft UI edits (slider drag) that don't need menu-bar icon redraws.
+	var onDraftChange: () -> Void = {}
 	var onFlash: (String) -> Void = { _ in }
 
 	var effectiveMetalMB: Int {
@@ -181,15 +183,17 @@ final class Controller {
 	// MARK: Metal Working Set Limit (explicit Apply + Auto)
 
 	func updateMetalDraft(_ gib: Double) {
-		metalDraftGiB = MetalLimit.snappedGiB(gib)
+		let snapped = MetalLimit.snappedGiB(gib)
+		guard snapped != metalDraftGiB || !metalDraftDirty else { return }
+		metalDraftGiB = snapped
 		metalDraftDirty = true
-		onChange()
+		onDraftChange()
 	}
 
 	func cancelMetalDraft() {
 		metalDraftDirty = false
 		metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
-		onChange()
+		onDraftChange()
 	}
 
 	func applyMetalDraft(done: ((Bool) -> Void)? = nil) {
