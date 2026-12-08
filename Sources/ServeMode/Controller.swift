@@ -395,6 +395,18 @@ final class Controller: ObservableObject {
 		}
 	}
 
+	func startRouter() {
+		runCommand(["router", "start"], busy: "Starting router…", failure: "Start router failed")
+	}
+
+	func copyRouterURL() {
+		let port = status?.router_port ?? 11230
+		let url = "http://127.0.0.1:\(port)/v1"
+		NSPasteboard.general.clearContents()
+		NSPasteboard.general.setString(url, forType: .string)
+		onFlash("Copied :\(port)/v1")
+	}
+
 	func stopEngine(_ engine: String, done: (() -> Void)? = nil) {
 		setBusy("Stopping \(engine)…")
 		ServeModeScript.run(["stop-engine", engine]) { result in

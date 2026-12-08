@@ -40,21 +40,71 @@ set -u
 unsetopt BG_NICE
 
 MLX_SERVE_APP=com.dalcu.mlx-core
-MLX_SERVE_URL=http://127.0.0.1:11234/v1/models
 TENSORFOLD_APP=dev.tensorfold.studio
-TENSORFOLD_URL=http://127.0.0.1:11235/v1/models
 TENSORFOLD_SERVE=${TENSORFOLD_SERVE:-"$HOME/Projects/Mac Studio Local LLM/llms/inkling/serve.sh"}
 TENSORFOLD_LOG=$HOME/Library/Logs/tensorfold-inkling.log
 SUSHI_BIN=${SUSHI_BIN:-$HOME/.local/bin/sushi}
 SUSHIBAR_BIN=${SUSHIBAR_BIN:-$HOME/.local/bin/sushibar}
-SUSHI_URL=http://127.0.0.1:12345/v1/models
 SUSHI_LOG=$HOME/Library/Logs/sushi.log
-ROUTER_URL=http://127.0.0.1:11230/router/status
+ROUTER_PORT=${SERVE_MODE_ROUTER_PORT:-11230}
+ROUTER_URL="http://127.0.0.1:${ROUTER_PORT}/router/status"
+ROUTER_BIN=${SERVE_MODE_ROUTER_BIN:-"${0:A:h}/serve-mode-router"}
+ROUTER_LOG=$HOME/Library/Logs/serve-mode-router.log
 OMLX_APP=app.omlx
 OMLX_BIN=${OMLX_BIN:-/Applications/oMLX.app/Contents/MacOS/omlx-cli}
-OMLX_URL=http://127.0.0.1:11236/v1/models
 OMLX_LOG=$HOME/Library/Logs/omlx.log
 DARKBLOOM_APP=io.darkbloom.provider
+DARKBLOOM=${DARKBLOOM_BIN:-$HOME/.darkbloom/bin/darkbloom}
+DARKBLOOM_CONFIG=$HOME/.config/darkbloom/provider.toml
+
+# Auto-detect each engine's configured local port (with environment overrides).
+detect_omlx_port() {
+	[[ -n ${OMLX_PORT:-} ]] && { print -r -- "$OMLX_PORT"; return; }
+	local p
+	p=$(jq -r '.server.port // empty' "$HOME/.omlx/settings.json" 2>/dev/null || true)
+	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 8000
+}
+detect_omlx_model_dir() {
+	[[ -n ${OMLX_MODEL_DIR:-} ]] && { print -r -- "$OMLX_MODEL_DIR"; return; }
+	local d
+	d=$(jq -r '.model.model_dir // empty' "$HOME/.omlx/settings.json" 2>/dev/null || true)
+	[[ -n $d ]] && print -r -- "$d" || print -r -- "$HOME/.omlx/models"
+}
+detect_mlx_port() {
+	[[ -n ${MLX_SERVE_PORT:-} ]] && { print -r -- "$MLX_SERVE_PORT"; return; }
+	local p
+	p=$(/usr/bin/python3 -c 'import subprocess,plistlib,json
+try:
+ d=plistlib.loads(subprocess.check_output(["defaults","export","com.dalcu.mlx-core","-"],stderr=subprocess.DEVNULL))
+ o=json.loads(d.get("serverOptions",b"{}"))
+ print(int(o.get("port",11234)))
+except Exception:
+ print(11234)' 2>/dev/null || print 11234)
+	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 11234
+}
+detect_darkbloom_port() {
+	[[ -n ${DARKBLOOM_PORT:-} ]] && { print -r -- "$DARKBLOOM_PORT"; return; }
+	local p
+	p=$(awk '/^\[local\]/{f=1;next} /^\[/{f=0} f && /^[[:space:]]*port[[:space:]]*=/{gsub(/[^0-9]/,"");print;exit}' "$DARKBLOOM_CONFIG" 2>/dev/null || true)
+	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 8001
+}
+detect_sushi_port() {
+	[[ -n ${SUSHI_PORT:-} ]] && { print -r -- "$SUSHI_PORT"; return; }
+	local p
+	p=$(jq -r '.server.port // empty' "$HOME/.sushi/model-settings.json" 2>/dev/null || true)
+	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 12345
+}
+
+MLX_SERVE_PORT=$(detect_mlx_port)
+MLX_SERVE_URL="http://127.0.0.1:${MLX_SERVE_PORT}/v1/models"
+TENSORFOLD_PORT=${TENSORFOLD_PORT:-11235}
+TENSORFOLD_URL="http://127.0.0.1:${TENSORFOLD_PORT}/v1/models"
+SUSHI_PORT=$(detect_sushi_port)
+SUSHI_URL="http://127.0.0.1:${SUSHI_PORT}/v1/models"
+OMLX_PORT=$(detect_omlx_port)
+OMLX_URL="http://127.0.0.1:${OMLX_PORT}/v1/models"
+OMLX_MODEL_DIR=$(detect_omlx_model_dir)
+DARKBLOOM_PORT=$(detect_darkbloom_port)
 # Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
 # display firmware before); Cua Driver lets agents drive the Mac; Orca and Ghostty keep their terminals
 # and agent sessions running (force-quitting a terminal kills every job in it, and one is often the
@@ -75,13 +125,12 @@ QUIT_LIST=$STATE_DIR/quit-apps
 MODE_FILE=$STATE_DIR/mode
 SELECTED_MODELS_FILE=$STATE_DIR/selected-models.json
 METAL_LIMIT_FILE=$STATE_DIR/metal-limit-mb
+ROUTER_ENABLED_FILE=$STATE_DIR/router-enabled
 BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
 LOG=$HOME/Library/Logs/serve-mode.log
-DARKBLOOM=$HOME/.darkbloom/bin/darkbloom
-DARKBLOOM_CONFIG=$HOME/.config/darkbloom/provider.toml
 ASKPASS=$HOME/.local/bin/sudo-askpass
 QUIT_WAIT_SECS=30
-HEAVY_GIB=4
+HEAVY_GIB=${HEAVY_GIB:-4}
 STOPPED_JOBS=$STATE_DIR/stopped-jobs
 
 LOG_MAX_BYTES=$((1024 * 1024))
@@ -260,8 +309,29 @@ kill_daemons() {
 	return 0
 }
 
+# Run an admin command cleanly on any Mac:
+#   1. passwordless sudo (`sudo -n`), else
+#   2. `~/.local/bin/sudo-askpass` (`sudo -A`), else
+#   3. native macOS Touch ID / administrator dialog via osascript.
+run_admin() {
+	if sudo -n true 2>/dev/null; then
+		sudo -n "$@" 2>>"$LOG"
+		return $?
+	fi
+	if [[ -x $ASKPASS ]]; then
+		SUDO_ASKPASS=$ASKPASS sudo -A "$@" 2>>"$LOG"
+		return $?
+	fi
+	local cmd_escaped="" arg
+	for arg in "$@"; do
+		cmd_escaped+=" ${(q)arg}"
+	done
+	cmd_escaped=${cmd_escaped# }
+	osascript -e "do shell script \"${cmd_escaped//\"/\\\"}\" with administrator privileges" >/dev/null 2>>"$LOG"
+}
+
 purge_cache() {
-	SUDO_ASKPASS=$ASKPASS sudo -A purge 2>>"$LOG" && log "purged file cache" || { log "purge failed (sudo askpass)"; return 1; }
+	run_admin purge && log "purged file cache" || { log "purge failed (admin auth)"; return 1; }
 }
 
 metal_limit_mb() {
@@ -303,7 +373,7 @@ set_metal_limit() {
 		print -u2 "usage: serve-mode metal-limit [GB | auto]"
 		return 2
 	fi
-	if SUDO_ASKPASS=$ASKPASS sudo -A sysctl "iogpu.wired_limit_mb=${mb}" >/dev/null 2>>"$LOG"; then
+	if run_admin sysctl "iogpu.wired_limit_mb=${mb}" >/dev/null; then
 		if (( mb == 0 )); then
 			rm -f "$METAL_LIMIT_FILE"
 			log "metal wired limit set to auto (iogpu.wired_limit_mb=0)"
@@ -315,8 +385,8 @@ set_metal_limit() {
 		fi
 		return 0
 	else
-		log "metal-limit failed (sudo askpass)"
-		print -u2 "metal-limit: failed to set iogpu.wired_limit_mb=${mb} (sudo askpass); see $LOG"
+		log "metal-limit failed (admin auth)"
+		print -u2 "metal-limit: failed to set iogpu.wired_limit_mb=${mb}; see $LOG"
 		return 1
 	fi
 }
@@ -328,9 +398,14 @@ restore_metal_limit() {
 	local total=$(total_mem_gib)
 	local max_mb=$(( (total - 4) * 1024 ))
 	(( saved_mb <= max_mb )) || return 0
-	SUDO_ASKPASS=$ASKPASS sudo -A sysctl "iogpu.wired_limit_mb=${saved_mb}" >/dev/null 2>>"$LOG" \
-		&& log "restored metal wired limit: $(( saved_mb / 1024 )) GiB (iogpu.wired_limit_mb=${saved_mb})" \
-		|| log "failed to restore metal wired limit (${saved_mb} MiB)"
+	if sudo -n true 2>/dev/null; then
+		sudo -n sysctl "iogpu.wired_limit_mb=${saved_mb}" >/dev/null 2>>"$LOG" \
+			&& log "restored metal wired limit: $(( saved_mb / 1024 )) GiB"
+	elif [[ -x $ASKPASS ]]; then
+		SUDO_ASKPASS=$ASKPASS sudo -A sysctl "iogpu.wired_limit_mb=${saved_mb}" >/dev/null 2>>"$LOG" \
+			&& log "restored metal wired limit: $(( saved_mb / 1024 )) GiB" \
+			|| log "failed to restore metal wired limit (${saved_mb} MiB)"
+	fi
 }
 
 free_memory() {
@@ -429,7 +504,7 @@ kill_one_pid() {
 # Simulate a brief non-allocating memory pressure warning so macOS apps (browsers, Electron,
 # AppKit NSCache, WebKit, Metal purgeable buffers) drop volatile caches without touching swap.
 trim_app_caches() {
-	SUDO_ASKPASS=$ASKPASS sudo -A memory_pressure -S -l warn -s 2 >/dev/null 2>>"$LOG" \
+	run_admin memory_pressure -S -l warn -s 2 >/dev/null \
 		&& log "trimmed volatile app caches (memory_pressure -S -l warn)" \
 		|| log "memory_pressure trim skipped/failed"
 }
@@ -466,7 +541,7 @@ clean_ram() {
 # Discover local models per engine + current selections as JSON:
 # {available: {engine: [{id, name, path, size_gib}]}, selected: {engine: [id,...]}}
 models_catalog_json() {
-	DARKBLOOM_CFG="$DARKBLOOM_CONFIG" SELECTED_FILE="$SELECTED_MODELS_FILE" /usr/bin/python3 - <<'PY'
+	DARKBLOOM_CFG="$DARKBLOOM_CONFIG" SELECTED_FILE="$SELECTED_MODELS_FILE" OMLX_MDIR="$OMLX_MODEL_DIR" /usr/bin/python3 - <<'PY'
 import json, os, re
 
 home = os.path.expanduser("~")
@@ -582,7 +657,7 @@ def discover_sushi(base_dir):
 db_models, db_enabled = discover_darkbloom()
 available = {
     "darkbloom": db_models,
-    "omlx": discover_flat(os.path.join(home, ".omlx/models")),
+    "omlx": discover_flat(os.environ.get("OMLX_MDIR") or os.path.join(home, ".omlx/models")),
     "sushi": discover_sushi(os.path.join(home, ".sushi/models")),
     "tensorfold": discover_flat(os.path.join(home, "models")),
     "mlx": discover_flat(os.path.join(home, ".mlx-serve/models")),
@@ -745,7 +820,7 @@ stop_darkbloom() {
 	quit_single_app $DARKBLOOM_APP
 	local pids=(${(f)"$(pgrep -u $UID -f '/\.darkbloom/(bin/darkbloom|Darkbloom\.app)' 2>/dev/null)"})
 	kill_pids_graceful "lingering darkbloom daemon" $pids
-	kill_port_listeners "darkbloom" 8001
+	kill_port_listeners "darkbloom" "$DARKBLOOM_PORT"
 	kill_port_listeners "darkbloom backend" 8100
 }
 
@@ -753,14 +828,14 @@ stop_mlx() {
 	quit_single_app $MLX_SERVE_APP
 	local pids=(${(f)"$(pgrep -u $UID -f '(MLX-Serve\.app|MLXCore|(^|/)mlx-serve([[:space:]]|$))' 2>/dev/null)"})
 	kill_pids_graceful "lingering MLX-Serve runner" $pids
-	kill_port_listeners "MLX-Serve" 11234
+	kill_port_listeners "MLX-Serve" "$MLX_SERVE_PORT"
 }
 
 stop_tensorfold() {
 	quit_single_app $TENSORFOLD_APP
 	local pids=(${(f)"$(pgrep -u $UID -f '(TensorFold\.app|(^|/)tensorfold-native([[:space:]]|$))' 2>/dev/null)"})
 	kill_pids_graceful "lingering TensorFold runner" $pids
-	kill_port_listeners "TensorFold" 11235
+	kill_port_listeners "TensorFold" "$TENSORFOLD_PORT"
 }
 
 sushi_answering() { curl -fsS -m 2 -o /dev/null "$SUSHI_URL" 2>/dev/null; }
@@ -775,7 +850,7 @@ stop_sushi() {
 	kill_pids_graceful "sushi server" $pids
 	local bpids=(${(f)"$(pgrep -u $UID -x sushibar 2>/dev/null)"})
 	kill_pids_graceful "sushibar tray" $bpids
-	kill_port_listeners "sushi" 12345
+	kill_port_listeners "sushi" "$SUSHI_PORT"
 }
 
 omlx_answering() { curl -fsS -m 2 -o /dev/null "$OMLX_URL" 2>/dev/null; }
@@ -789,7 +864,7 @@ stop_omlx() {
 	quit_single_app $OMLX_APP
 	local pids=(${(f)"$(pgrep -u $UID -f '(^|/)omlx-server([[:space:]]|$)|omlx\.cli serve|/Applications/oMLX\.app/Contents/MacOS/oMLX' 2>/dev/null)"})
 	kill_pids_graceful "omlx server" $pids
-	kill_port_listeners "oMLX" 11236
+	kill_port_listeners "oMLX" "$OMLX_PORT"
 }
 
 start_omlx() {
@@ -798,22 +873,37 @@ start_omlx() {
 		log "oMLX already answering at $OMLX_URL"
 		return 0
 	fi
-	if [[ ! -x $OMLX_BIN ]]; then
+	local bin=$OMLX_BIN
+	[[ -x $bin ]] || bin=$(command -v omlx-cli 2>/dev/null || true)
+	if [[ -z $bin || ! -x $bin ]]; then
+		if [[ -d /Applications/oMLX.app ]]; then
+			log "opening oMLX app"
+			open -g -j -b "$OMLX_APP"
+			local deadline=$((SECONDS + 60))
+			until omlx_answering || (( SECONDS >= deadline )); do sleep 1; done
+			omlx_answering && log "oMLX answering at $OMLX_URL" || log "oMLX not answering at $OMLX_URL after 60s"
+			return 0
+		fi
 		log "omlx-cli binary not found ($OMLX_BIN)"
 		return 1
 	fi
-	mkdir -p "${OMLX_LOG:h}" "$HOME/.omlx/models" "$HOME/.omlx/cache"
-	local hot_cache=32GB mem_guard=balanced
+	mkdir -p "${OMLX_LOG:h}" "$OMLX_MODEL_DIR" "$HOME/.omlx/cache"
+	local total=$(total_mem_gib)
+	local hot_gb=$(( total / 8 )) mem_guard=balanced
 	if [[ $profile == dual ]]; then
-		# Co-serve profile alongside Darkbloom: 16 GiB RAM hot cache + 40 GiB SSD write-through
-		# + safe memory guard (~20% headroom) so Darkbloom + macOS never face memory pressure.
-		hot_cache=16GB
+		hot_gb=$(( total / 16 ))
+		(( hot_gb > 16 )) && hot_gb=16
 		mem_guard=safe
+	else
+		(( hot_gb > 32 )) && hot_gb=32
 	fi
-	log "starting oMLX server ($OMLX_BIN serve, profile=$profile, hot-cache=$hot_cache, guard=$mem_guard); log: $OMLX_LOG"
+	(( hot_gb < 2 )) && hot_gb=2
+	[[ -n ${OMLX_HOT_CACHE_GB:-} ]] && hot_gb=$OMLX_HOT_CACHE_GB
+	local hot_cache="${hot_gb}GB"
+	log "starting oMLX server ($bin serve on :$OMLX_PORT, profile=$profile, hot-cache=$hot_cache, guard=$mem_guard); log: $OMLX_LOG"
 	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-		"$OMLX_BIN" serve --headless --host 127.0.0.1 --port 11236 \
-		--model-dir "$HOME/.omlx/models" --no-hf-cache \
+		"$bin" serve --headless --host 127.0.0.1 --port "$OMLX_PORT" \
+		--model-dir "$OMLX_MODEL_DIR" --no-hf-cache \
 		--hot-cache-max-size "$hot_cache" --hot-cache-write-through \
 		--paged-ssd-cache-dir "$HOME/.omlx/cache" --paged-ssd-cache-max-size 40GB \
 		--memory-guard "$mem_guard" </dev/null >>"$OMLX_LOG" 2>&1 &!
@@ -835,11 +925,17 @@ start_sushi() {
 			return 1
 		fi
 		mkdir -p "${SUSHI_LOG:h}"
-		local extra_args=()
+		local total=$(total_mem_gib)
+		local max_res=$(( total * 84 / 100 ))
+		(( max_res < 12 )) && max_res=12
+		local pmem=$(( total / 16 ))
+		(( pmem < 2 )) && pmem=2
+		(( pmem > 16 )) && pmem=16
+		local extra_args=(--port "$SUSHI_PORT")
 		[[ -n $model_path && -d $model_path ]] && extra_args+=(--model "$model_path")
-		log "starting Sushi server ($bin serve ${extra_args[*]}); log: $SUSHI_LOG"
+		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB); log: $SUSHI_LOG"
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$bin" serve "${extra_args[@]}" --prefix-cache-mem 16GB --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem 216GB --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
+			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
 		local deadline=$((SECONDS + 30))
 		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
 		sushi_answering && log "Sushi answering at $SUSHI_URL" \
@@ -1435,10 +1531,84 @@ engine_mem_json() {
 		}'
 }
 
+# Detect which engines are actually installed on this Mac (returns JSON array of engine IDs).
+installed_engines_json() {
+	local installed=()
+	if [[ -x $DARKBLOOM ]] || command -v darkbloom >/dev/null 2>&1 || [[ -d "$HOME/.darkbloom/Darkbloom.app" ]] || [[ -d /Applications/Darkbloom.app ]]; then
+		installed+=(darkbloom)
+	fi
+	if [[ -x $OMLX_BIN ]] || command -v omlx-cli >/dev/null 2>&1 || [[ -d /Applications/oMLX.app ]] || [[ -d "$HOME/Applications/oMLX.app" ]]; then
+		installed+=(omlx)
+	fi
+	if [[ -x $SUSHI_BIN ]] || command -v sushi >/dev/null 2>&1; then
+		installed+=(sushi)
+	fi
+	if [[ -x $TENSORFOLD_SERVE ]] || [[ -d /Applications/TensorFold.app ]] || [[ -d "$HOME/Applications/TensorFold.app" ]] || [[ -x "$HOME/.local/tensorfold/current/bin/tensorfold-native" ]]; then
+		installed+=(tensorfold)
+	fi
+	if [[ -d /Applications/MLX-Serve.app ]] || [[ -d "$HOME/Applications/MLX-Serve.app" ]] || command -v mlx-serve >/dev/null 2>&1; then
+		installed+=(mlx)
+	fi
+	if (( ${#installed} == 0 )); then
+		print '[]'
+	else
+		printf '%s\n' "${installed[@]}" | jq -R . | jq -cs .
+	fi
+}
+
+engine_ports_json() {
+	printf '{"darkbloom":%d,"omlx":%d,"sushi":%d,"tensorfold":%d,"mlx":%d}\n' \
+		"$DARKBLOOM_PORT" "$OMLX_PORT" "$SUSHI_PORT" "$TENSORFOLD_PORT" "$MLX_SERVE_PORT"
+}
+
+router_answering() { curl -fsS -m 1 "$ROUTER_URL" >/dev/null 2>&1; }
+
+start_router() {
+	mkdir -p "$STATE_DIR" "${ROUTER_LOG:h}"
+	print -r -- "1" > "$ROUTER_ENABLED_FILE"
+	if router_answering; then
+		log "router already answering at http://127.0.0.1:${ROUTER_PORT}"
+		print "Router already running on http://127.0.0.1:${ROUTER_PORT}/v1"
+		return 0
+	fi
+	if [[ ! -x $ROUTER_BIN ]]; then
+		print -u2 "serve-mode router: bundled router not found at $ROUTER_BIN"
+		return 1
+	fi
+	log "starting built-in router ($ROUTER_BIN on 127.0.0.1:${ROUTER_PORT}); log: $ROUTER_LOG"
+	SERVE_MODE_BIN="${0:A}" SERVE_MODE_ROUTER_PORT="$ROUTER_PORT" \
+		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+		"$ROUTER_BIN" </dev/null >>"$ROUTER_LOG" 2>&1 &!
+	local deadline=$((SECONDS + 10))
+	until router_answering || (( SECONDS >= deadline )); do sleep 0.5; done
+	if router_answering; then
+		log "router answering at http://127.0.0.1:${ROUTER_PORT}/v1"
+		print "Router running on http://127.0.0.1:${ROUTER_PORT}/v1"
+	else
+		log "router failed to start on :${ROUTER_PORT} (see $ROUTER_LOG)"
+		print -u2 "Router did not answer on :${ROUTER_PORT}; see $ROUTER_LOG"
+		return 1
+	fi
+}
+
+stop_router() {
+	rm -f "$ROUTER_ENABLED_FILE"
+	local pids=(${(f)"$(pgrep -u $UID -f 'serve-mode-router' 2>/dev/null)"})
+	if (( ${#pids} > 0 )); then
+		kill_pids_graceful "serve-mode-router" $pids
+		print "Stopped built-in router"
+	elif router_answering; then
+		print "An external router is running on :${ROUTER_PORT} (not managed by serve-mode)"
+	else
+		print "Router is already stopped"
+	fi
+}
+
 # show_status as one JSON object; heavy_jobs as [{pid, gib, command}].
 status_json() {
 	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false omlx_run=false omlx_ans=false dual_active=false
 	local mb=($(mem_breakdown)) pressure=$(mem_pressure_level) eng_mem=$(engine_mem_json) metal_mb=$(metal_limit_mb) empty_obj='{}'
+	local installed_eng=$(installed_engines_json) eng_ports=$(engine_ports_json)
 	local catalog_json=$(models_catalog_json)
 	local avail_models=$(jq -c '.available // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
 	local sel_models=$(jq -c '.selected // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
@@ -1473,8 +1643,10 @@ status_json() {
 		--argjson omlx_run $omlx_run --argjson omlx_ans $omlx_ans \
 		--argjson dual_active $dual_active --argjson quit_cnt "${quit_cnt:-0}" \
 		--argjson r_run $r_run --argjson r_swap $r_swap --argjson r_to "${r_to:-null}" \
-		--argjson r_flight "${r_flight:-0}" --argjson active_models "${active_models:-[]}" \
+		--argjson r_flight "${r_flight:-0}" --argjson r_port "$ROUTER_PORT" \
+		--argjson active_models "${active_models:-[]}" \
 		--argjson backend_models "${backend_models:-$empty_obj}" --argjson eng_mem "${eng_mem:-$empty_obj}" \
+		--argjson installed_eng "${installed_eng:-[]}" --argjson eng_ports "${eng_ports:-$empty_obj}" \
 		--argjson avail_models "${avail_models:-$empty_obj}" --argjson sel_models "${sel_models:-$empty_obj}" \
 		--argjson used "${mb[1]:-0}" --argjson free "${mb[2]:-0}" \
 		--argjson wired "${mb[3]:-0}" --argjson apps "${mb[4]:-0}" \
@@ -1486,7 +1658,8 @@ status_json() {
 		 sushi_running: $sushi_run, sushi_answering: $sushi_ans,
 		 omlx_running: $omlx_run, omlx_answering: $omlx_ans,
 		 dual_active: $dual_active, quit_apps_count: $quit_cnt,
-		 router_running: $r_run, router_auto_swap: $r_swap, router_swapping_to: $r_to,
+		 installed_engines: $installed_eng, engine_ports: $eng_ports,
+		 router_running: $r_run, router_port: $r_port, router_auto_swap: $r_swap, router_swapping_to: $r_to,
 		 router_in_flight: $r_flight, active_models: $active_models,
 		 backend_models: $backend_models, engine_mem_gib: $eng_mem,
 		 available_models: $avail_models, selected_models: $sel_models,
@@ -1498,7 +1671,7 @@ status_json() {
 			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
 }
 
-usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | status [--json] | clean [--deep]"; exit 2; }
+usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
 	serve|darkbloom|mlx|tensorfold|sushi|omlx|dual|*,*)
@@ -1546,6 +1719,21 @@ case ${1:-} in
 		[[ -n ${2:-} ]] || usage
 		trim_log; set_engine_models "$2" "${3:-}"
 		;;
+	router)
+		case ${2:-status} in
+			start) trim_log; start_router ;;
+			stop) trim_log; stop_router ;;
+			status)
+				if router_answering; then
+					curl -fsS -m 2 "$ROUTER_URL" | jq .
+				else
+					print "Router stopped (start with: serve-mode router start)"
+					exit 1
+				fi
+				;;
+			*) usage ;;
+		esac
+		;;
 	restore)
 		[[ -z ${2:-} || $2 == --force ]] || usage
 		mkdir -p "${LOG:h}" "$STATE_DIR"
@@ -1555,6 +1743,7 @@ case ${1:-} in
 		fi
 		[[ -n $boot_id ]] && print -r -- "$boot_id" > "$BOOT_RESTORED_FILE"
 		restore_metal_limit
+		[[ -s $ROUTER_ENABLED_FILE ]] && { start_router >/dev/null 2>&1 || true; }
 		[[ -s $MODE_FILE ]] || exit 0
 		saved_mode=$(<$MODE_FILE)
 		parse_engines "$saved_mode" >/dev/null || exit 0

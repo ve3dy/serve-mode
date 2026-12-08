@@ -23,6 +23,9 @@ $(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Makefile
 	codesign --force --sign - $(BUILD_APP)
 
 install: build
+	mkdir -p $(HOME)/.local/bin
+	ln -sf "$(CURDIR)/bin/serve-mode" $(HOME)/.local/bin/serve-mode
+	ln -sf "$(CURDIR)/bin/serve-mode-router" $(HOME)/.local/bin/serve-mode-router
 	launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	pkill -x $(APP_NAME) || true
 	mkdir -p $(HOME)/Applications
@@ -40,6 +43,7 @@ uninstall:
 
 test:
 	zsh -n bin/serve-mode
+	python3 -m py_compile bin/serve-mode-router
 	tests/heavy-jobs.zsh
 
 clean:

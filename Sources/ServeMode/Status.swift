@@ -133,7 +133,10 @@ struct Status: Decodable, Equatable {
 	let omlx_answering: Bool
 	let dual_active: Bool?
 	let quit_apps_count: Int?
+	let installed_engines: [String]?
+	let engine_ports: [String: Int]?
 	let router_running: Bool?
+	let router_port: Int?
 	let router_auto_swap: Bool?
 	let router_swapping_to: String?
 	let router_in_flight: Int?
@@ -155,6 +158,18 @@ struct Status: Decodable, Equatable {
 
 	var anyServerRunning: Bool { !runningEngines.isEmpty }
 	var closedAppsCount: Int { quit_apps_count ?? 0 }
+
+	/// Engines installed on this Mac (plus any engine currently running).
+	var visibleEngines: [EngineID] {
+		guard let installed = installed_engines else { return EngineID.allCases }
+		let installedSet = Set(installed.compactMap(EngineID.init(rawValue:)))
+		let visible = installedSet.union(runningEngines)
+		return EngineID.allCases.filter { visible.contains($0) }
+	}
+
+	func port(for engine: EngineID) -> Int? {
+		engine_ports?[engine.rawValue]
+	}
 
 	var runningEngines: Set<EngineID> {
 		var set: Set<EngineID> = []

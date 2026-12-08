@@ -24,30 +24,31 @@
 
 ## Features
 
-- **Multi-select co-serve:** Run one engine or co-serve multiple together (e.g. Darkbloom + oMLX) with live RAM estimates, over-budget blocking, and per-engine startup spinners.
+- **Auto-detection:** Automatically detects installed engines (oMLX, MLX-Serve, Darkbloom, Sushi, TensorFold), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
+- **Built-in OpenAI router:** Zero-dependency local router on `http://127.0.0.1:11230/v1` with dynamic co-serve and auto-swap. Start it in one click from the menu bar or via `serve-mode router start`.
+- **Multi-select co-serve:** Run one engine or co-serve multiple together with live RAM estimates, red over-budget blocking, and per-engine startup spinners.
 - **Model picker:** Choose which local model(s) each runner loads directly from the popover.
 - **Metal memory limit:** Live slider for `sysctl iogpu.wired_limit_mb` with **Apply** / **Auto** presets and reboot persistence.
-- **Memory & Processes:** Grouped view of GUI apps, LLM servers, and heavy jobs (`≥ 4 GB`) with one-click Quit/Stop and **Deep Clean**.
-- **Clean RAM:** Stops idle Apple background daemons, trims volatile app caches (`memory_pressure -S`), and purges file cache, reporting active RAM freed and cache purged separately.
+- **Memory & Processes:** Grouped view of GUI apps, LLM servers, and heavy jobs (`≥ 4 GB`) with one-click Quit/Stop, **Clean RAM**, and **Deep Clean**.
 
 ## Install
 
-Requires Apple silicon, macOS 15+, Xcode Command Line Tools (`swiftc`), `jq`, and `python3`.
+Requires Apple silicon, macOS 15+, Xcode Command Line Tools (`swiftc`, `python3`), and `jq`.
 
 ```sh
 git clone https://github.com/ve3dy/serve-mode.git ~/Projects/serve-mode
 cd ~/Projects/serve-mode
-ln -sf "$PWD/bin/serve-mode" ~/.local/bin/serve-mode
 make install
 ```
 
-> `purge`, `memory_pressure -S`, and `metal-limit` run via `sudo -A` using `~/.local/bin/sudo-askpass`.
+Admin actions (`purge`, `memory_pressure -S`, `metal-limit`) use passwordless `sudo`, `~/.local/bin/sudo-askpass`, or macOS's native administrator prompt automatically.
 
 ## CLI
 
 ```sh
 serve-mode serve darkbloom,omlx --keep-apps   # co-serve engines (omit --keep-apps to quit other apps)
 serve-mode omlx | darkbloom | sushi | tensorfold | mlx
+serve-mode router start | stop | status       # unified OpenAI router on :11230/v1
 serve-mode models                             # list local models & selections
 serve-mode set-models <engine> <m1,m2>        # set models for a runner
 serve-mode metal-limit [GB | auto]            # show or set Metal wired limit

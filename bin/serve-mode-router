@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""Zero-dependency OpenAI-compatible router with dynamic co-serve & auto-swap for Serve Mode.
+
+Uses only the Python 3 standard library (ships with Xcode CLT on macOS) so any Mac can
+point clients (Cursor, OpenCode, Cline, OpenWebUI, etc.) at http://127.0.0.1:11230/v1.
+
+Engine ports, available local models, and system RAM are discovered dynamically via `serve-mode`.
+"""
+
+import http.client
+import http.server
+import json
+import os
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+LISTEN_HOST = os.environ.get("SERVE_MODE_ROUTER_HOST", "127.0.0.1")
+LISTEN_PORT = int(os.environ.get("SERVE_MODE_ROUTER_PORT", "11230"))
+AUTO_SWAP_ENABLED = os.environ.get("SERVE_MODE_ROUTER_AUTO_SWAP", "1") != "0"
+PROBE_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_PROBE_TIMEOUT", "1.5"))
+SWAP_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_TIMEOUT", "150"))
+CACHE_TTL = 2.0
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+SERVE_MODE_BIN = os.environ.get("SERVE_MODE_BIN", os.path.join(SCRIPT_DIR, "serve-mode"))
+HOME = os.path.expanduser("~")
+DARKBLOOM_TOKEN_PATH = os.path.join(HOME, ".darkbloom", "local_token")
+STATE_DIR = os.path.join(HOME, ".local", "state", "serve-mode")
+MODE_FILE = os.path.join(STATE_DIR, "mode")
+
+ENGINE_ORDER = ["darkbloom", "omlx", "sushi", "tensorfold", "mlx"]
+DEFAULT_PORTS = {
+    "darkbloom": 8001,
+    "omlx": 8000,
+    "sushi": 12345,
+    "tensorfold": 11235,
+    "mlx": 11234,
+}
+ENGINE_OVERHEAD_GIB = {
+    "darkbloom": 14.0,
+    "omlx": 20.0,
+    "sushi": 18.0,
+    "tensorfold": 20.0,
+    "mlx": 18.0,
+}
+
+
+def get_total_ram_gib() -> float:
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+        return max(16.0, int(out) / (1024 ** 3))
+    except Exception:
+        return 64.0
+
+
+TOTAL_RAM_GIB = get_total_ram_gib()
+BASE_OS_RESERVE_GIB = max(6.0, min(16.0, TOTAL_RAM_GIB * 0.12))
+SAFE_MEMORY_CEILING_GIB = TOTAL_RAM_GIB - max(8.0, min(20.0, TOTAL_RAM_GIB * 0.08))
+
+
+def read_darkbloom_token():
+    try:
+        with open(DARKBLOOM_TOKEN_PATH, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+            return tok or None
+    except OSError:
+        return None
+
+
+def get_auth_header(engine: str):
+    if engine == "darkbloom":
+        tok = read_darkbloom_token()
+        return f"Bearer {tok}" if tok else None
+    return None
+
+
+def run_serve_mode(args, timeout=15.0):
+    env = dict(os.environ)
+    env["PATH"] = f"{os.path.join(HOME, '.local/bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    return subprocess.run(
+        [SERVE_MODE_BIN] + args,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def fetch_serve_mode_meta():
+    """Reads live ports, installed engines, available models, and heavy jobs from serve-mode."""
+    try:
+        res = run_serve_mode(["status", "--json"], timeout=10.0)
+        if res.returncode == 0 and res.stdout.strip():
+            return json.loads(res.stdout)
+    except Exception:
+        pass
+    return {}
+
+
+def probe_backend(engine: str, port: int):
+    headers = {"Accept": "application/json"}
+    auth = get_auth_header(engine)
+    if auth:
+        headers["Authorization"] = auth
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_TIMEOUT)
+        conn.request("GET", "/v1/models", headers=headers)
+        resp = conn.getresponse()
+        body = resp.read()
+        if 200 <= resp.status < 300:
+            try:
+                parsed = json.loads(body.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+                    models = parsed["data"]
+                elif isinstance(parsed, list):
+                    models = parsed
+                else:
+                    models = []
+            except Exception:
+                models = []
+            return {"engine": engine, "port": port, "up": True, "models": models}
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return {"engine": engine, "port": port, "up": False, "models": []}
+
+
+def model_id_of(item):
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return item.get("id")
+    return None
+
+
+class RouterState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.swap_lock = threading.Lock()
+        self.in_flight = 0
+        self.drain_cond = threading.Condition(self.lock)
+        self.swapping_to = None
+        self.cache_at = 0.0
+        self.cached_topo = None
+        self.meta_at = 0.0
+        self.cached_meta = {}
+
+    def begin_flight(self):
+        with self.lock:
+            self.in_flight += 1
+
+    def end_flight(self):
+        with self.lock:
+            self.in_flight = max(0, self.in_flight - 1)
+            if self.in_flight == 0:
+                self.drain_cond.notify_all()
+
+    def wait_drain(self, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        with self.lock:
+            while self.in_flight > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self.drain_cond.wait(timeout=rem)
+
+    def get_meta(self, force=False):
+        now = time.monotonic()
+        if not force and self.cached_meta and (now - self.meta_at) < 10.0:
+            return self.cached_meta
+        meta = fetch_serve_mode_meta()
+        if meta:
+            self.cached_meta = meta
+            self.meta_at = time.monotonic()
+        return self.cached_meta
+
+    def get_ports(self, meta=None):
+        meta = meta if meta is not None else self.get_meta()
+        ports = dict(DEFAULT_PORTS)
+        ep = meta.get("engine_ports")
+        if isinstance(ep, dict):
+            for k, v in ep.items():
+                try:
+                    ports[k] = int(v)
+                except Exception:
+                    pass
+        return ports
+
+    def get_catalog(self, meta=None):
+        meta = meta if meta is not None else self.get_meta()
+        avail = meta.get("available_models") or {}
+        catalog = {}
+        sizes = {}
+        for eng in ENGINE_ORDER:
+            for m in avail.get(eng, []) or []:
+                mid = m.get("id")
+                if mid:
+                    catalog[mid] = eng
+                    sizes[(eng, mid)] = float(m.get("size_gib") or 0.0)
+        return catalog, sizes
+
+    def estimate_engine_gib(self, engine: str, meta=None) -> float:
+        meta = meta if meta is not None else self.get_meta()
+        avail = {m.get("id"): float(m.get("size_gib") or 0.0) for m in (meta.get("available_models", {}).get(engine) or [])}
+        sel = meta.get("selected_models", {}).get(engine) or []
+        weights = sum(avail.get(mid, 0.0) for mid in sel)
+        if weights > 0:
+            return weights + ENGINE_OVERHEAD_GIB.get(engine, 18.0)
+        return min(TOTAL_RAM_GIB * 0.45, 65.0)
+
+    def get_topology(self, force=False):
+        now = time.monotonic()
+        if not force and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
+            return self.cached_topo
+        meta = self.get_meta(force=force)
+        ports = self.get_ports(meta)
+        installed = meta.get("installed_engines")
+        engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
+        if not engines:
+            engines = list(ENGINE_ORDER)
+
+        results = [None] * len(engines)
+        threads = []
+
+        def _worker(idx, eng):
+            results[idx] = probe_backend(eng, ports[eng])
+
+        for i, eng in enumerate(engines):
+            t = threading.Thread(target=_worker, args=(i, eng), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+
+        model_to_backend = {}
+        merged_models = []
+        seen = set()
+        up_backends = []
+        for r in results:
+            if not r or not r["up"]:
+                continue
+            up_backends.append(r)
+            for m in r["models"]:
+                mid = model_id_of(m)
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                model_to_backend[mid] = r
+                merged_models.append(
+                    m if isinstance(m, dict) else {"id": mid, "object": "model", "owned_by": r["engine"]}
+                )
+
+        topo = {
+            "results": [r for r in results if r],
+            "up_backends": up_backends,
+            "model_to_backend": model_to_backend,
+            "merged_models": merged_models,
+            "meta": meta,
+        }
+        self.cached_topo = topo
+        self.cache_at = time.monotonic()
+        return topo
+
+    def resolve_catalog(self, requested: str, catalog: dict):
+        if not requested:
+            return None
+        if requested in catalog:
+            return requested, catalog[requested]
+        low = requested.lower()
+        for mid, eng in catalog.items():
+            if mid.lower() == low or mid.split("/")[-1].lower() == low:
+                return mid, eng
+        return None
+
+    def swap_to_engines(self, target_engines: list, requested_model=None):
+        with self.swap_lock:
+            self.wait_drain(timeout=30.0)
+            topo = self.get_topology(force=True)
+            if requested_model and requested_model in topo["model_to_backend"]:
+                return topo
+
+            meta = topo["meta"]
+            running = [b["engine"] for b in topo["up_backends"]]
+            desired = list(dict.fromkeys(target_engines))
+            heavy_jobs = meta.get("heavy_jobs") or []
+            heavy_gib = sum(float(j.get("gib") or 0.0) for j in heavy_jobs)
+
+            # Dynamic memory-budget co-serve: keep running engines alive when combined fits safely
+            if len(desired) == 1 and running and desired[0] not in running:
+                combined = list(dict.fromkeys(running + desired))
+                combined_gib = sum(self.estimate_engine_gib(e, meta) for e in combined) + heavy_gib + BASE_OS_RESERVE_GIB
+                if combined_gib <= SAFE_MEMORY_CEILING_GIB:
+                    desired = combined
+
+            total_est = sum(self.estimate_engine_gib(e, meta) for e in desired) + heavy_gib + BASE_OS_RESERVE_GIB
+            if (heavy_jobs or len(desired) > 1) and total_est > SAFE_MEMORY_CEILING_GIB:
+                raise RuntimeError(
+                    f"Refused to start {','.join(desired)}: projected {total_est:.1f} GiB > "
+                    f"{SAFE_MEMORY_CEILING_GIB:.1f} GiB ceiling on {TOTAL_RAM_GIB:.0f} GiB Mac."
+                )
+
+            mode_csv = ",".join(desired)
+            self.swapping_to = mode_csv
+            try:
+                os.makedirs(STATE_DIR, exist_ok=True)
+                with open(MODE_FILE, "w", encoding="utf-8") as f:
+                    f.write(mode_csv + "\n")
+                res = run_serve_mode(["_restore", mode_csv], timeout=SWAP_TIMEOUT)
+                if res.returncode != 0:
+                    raise RuntimeError(res.stderr.strip() or f"serve-mode _restore {mode_csv} failed")
+
+                deadline = time.monotonic() + SWAP_TIMEOUT
+                while time.monotonic() < deadline:
+                    topo = self.get_topology(force=True)
+                    if requested_model:
+                        if requested_model in topo["model_to_backend"]:
+                            return topo
+                    else:
+                        up_set = {b["engine"] for b in topo["up_backends"]}
+                        if all(e in up_set for e in desired):
+                            return topo
+                    time.sleep(1.0)
+                raise RuntimeError(f"Timed out waiting for {requested_model or mode_csv}")
+            finally:
+                self.swapping_to = None
+
+
+STATE = RouterState()
+
+
+class RouterHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"[serve-mode-router] {self.address_string()} {fmt % args}\n")
+        sys.stderr.flush()
+
+    def send_json(self, code: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_body(self) -> bytes:
+        cl = self.headers.get("Content-Length")
+        if cl:
+            try:
+                return self.rfile.read(int(cl))
+            except Exception:
+                return b""
+        return b""
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/health", "/router/status"):
+            topo = STATE.get_topology(force=True)
+            return self.send_json(200, {
+                "status": "ok" if topo["up_backends"] else "idle",
+                "listen": f"{LISTEN_HOST}:{LISTEN_PORT}",
+                "auto_swap": AUTO_SWAP_ENABLED,
+                "swapping_to": STATE.swapping_to,
+                "in_flight": STATE.in_flight,
+                "active_backends": [
+                    {
+                        "name": "mlx-serve" if b["engine"] == "mlx" else b["engine"],
+                        "url": f"http://127.0.0.1:{b['port']}",
+                        "models": [model_id_of(m) for m in b["models"] if model_id_of(m)],
+                    }
+                    for b in topo["up_backends"]
+                ],
+                "backends": [
+                    {
+                        "name": "mlx-serve" if b["engine"] == "mlx" else b["engine"],
+                        "url": f"http://127.0.0.1:{b['port']}",
+                        "up": b["up"],
+                        "models": [model_id_of(m) for m in b["models"] if model_id_of(m)],
+                    }
+                    for b in topo["results"]
+                ],
+            })
+
+        if path in ("/v1/models", "/models"):
+            topo = STATE.get_topology(force=True)
+            catalog, _ = STATE.get_catalog(topo["meta"])
+            seen = {model_id_of(m) for m in topo["merged_models"]}
+            all_models = list(topo["merged_models"])
+            if AUTO_SWAP_ENABLED:
+                for mid, eng in catalog.items():
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    all_models.append({
+                        "id": mid,
+                        "object": "model",
+                        "owned_by": eng,
+                        "status": "standby_auto_swap",
+                    })
+            return self.send_json(200, {"object": "list", "data": all_models})
+
+        self.proxy_any(b"")
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        raw = self.read_body()
+        if path == "/router/swap":
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except Exception:
+                return self.send_json(400, {"error": {"message": "Invalid JSON", "type": "invalid_request"}})
+            meta = STATE.get_meta(force=True)
+            catalog, _ = STATE.get_catalog(meta)
+            target_model = body.get("model")
+            engines = []
+            if isinstance(body.get("engines"), list):
+                engines = [str(e).strip() for e in body["engines"] if str(e).strip() in ENGINE_ORDER]
+            elif isinstance(body.get("engine"), str):
+                raw_e = "darkbloom,omlx" if body["engine"].strip() == "dual" else body["engine"]
+                engines = [e.strip() for e in raw_e.split(",") if e.strip() in ENGINE_ORDER]
+            elif isinstance(target_model, str):
+                match = STATE.resolve_catalog(target_model.strip(), catalog)
+                if not match:
+                    return self.send_json(404, {"error": {"message": f"Unknown model '{target_model}'", "type": "model_not_found"}})
+                target_model, eng = match
+                engines = [eng]
+            if not engines:
+                return self.send_json(400, {"error": {"message": "Specify model, engine, or engines", "type": "invalid_request"}})
+            try:
+                topo = STATE.swap_to_engines(engines, requested_model=target_model)
+                return self.send_json(200, {
+                    "status": "ok",
+                    "engines": engines,
+                    "active_backends": [
+                        {"name": b["engine"], "models": [model_id_of(m) for m in b["models"] if model_id_of(m)]}
+                        for b in topo["up_backends"]
+                    ],
+                })
+            except Exception as exc:
+                return self.send_json(503, {"error": {"message": str(exc), "type": "auto_swap_failed"}})
+
+        self.proxy_any(raw)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Router-No-Swap")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def proxy_any(self, raw_body: bytes):
+        parsed = None
+        req_model = None
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if raw_body and "application/json" in ctype:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
+                    req_model = parsed["model"]
+            except Exception:
+                pass
+
+        no_swap = (
+            (not AUTO_SWAP_ENABLED)
+            or self.headers.get("X-Router-No-Swap") == "1"
+            or req_model in ("auto", "local-default")
+        )
+
+        topo = STATE.get_topology(force=False)
+        backend, forward_body = self._pick_backend(topo, req_model, parsed, raw_body)
+        if not backend:
+            topo = STATE.get_topology(force=True)
+            backend, forward_body = self._pick_backend(topo, req_model, parsed, raw_body)
+
+        if not backend and not no_swap and req_model:
+            catalog, _ = STATE.get_catalog(topo["meta"])
+            match = STATE.resolve_catalog(req_model, catalog)
+            if match:
+                canon_model, target_eng = match
+                if canon_model != req_model and isinstance(parsed, dict):
+                    parsed = dict(parsed)
+                    parsed["model"] = canon_model
+                    raw_body = json.dumps(parsed).encode("utf-8")
+                    req_model = canon_model
+                try:
+                    topo = STATE.swap_to_engines([target_eng], requested_model=canon_model)
+                    backend, forward_body = self._pick_backend(topo, req_model, parsed, raw_body)
+                except Exception as exc:
+                    return self.send_json(503, {"error": {"message": f"Auto-swap failed: {exc}", "type": "auto_swap_failed"}})
+
+        if not backend:
+            return self.send_json(503, {
+                "error": {
+                    "message": f"No active local LLM backend for model '{req_model or 'default'}'. Start an engine in Serve Mode.",
+                    "type": "model_not_active",
+                }
+            })
+
+        self._stream_proxy(backend, forward_body)
+
+    def _pick_backend(self, topo, req_model, parsed, raw_body):
+        if not req_model:
+            return (topo["up_backends"][0] if topo["up_backends"] else None), raw_body
+        if req_model in ("auto", "local-default"):
+            if topo["merged_models"] and isinstance(parsed, dict):
+                first_id = model_id_of(topo["merged_models"][0])
+                if first_id:
+                    updated = dict(parsed)
+                    updated["model"] = first_id
+                    return topo["model_to_backend"].get(first_id), json.dumps(updated).encode("utf-8")
+            return (topo["up_backends"][0] if topo["up_backends"] else None), raw_body
+        direct = topo["model_to_backend"].get(req_model)
+        if direct:
+            return direct, raw_body
+        if len(topo["up_backends"]) == 1 and not topo["merged_models"]:
+            return topo["up_backends"][0], raw_body
+        return None, raw_body
+
+    def _stream_proxy(self, backend: dict, body: bytes):
+        STATE.begin_flight()
+        conn = None
+        try:
+            headers = {}
+            for k, v in self.headers.items():
+                lk = k.lower()
+                if lk in ("host", "connection", "transfer-encoding", "content-length", "x-router-no-swap", "authorization"):
+                    continue
+                headers[k] = v
+            auth = get_auth_header(backend["engine"])
+            if auth:
+                headers["Authorization"] = auth
+            if body:
+                headers["Content-Length"] = str(len(body))
+
+            conn = http.client.HTTPConnection("127.0.0.1", backend["port"], timeout=None)
+            conn.request(self.command, self.path, body=body if body else None, headers=headers)
+            resp = conn.getresponse()
+
+            self.send_response(resp.status, resp.reason)
+            is_chunked = False
+            for k, v in resp.getheaders():
+                lk = k.lower()
+                if lk in ("connection", "keep-alive", "transfer-encoding"):
+                    if lk == "transfer-encoding" and "chunked" in v.lower():
+                        is_chunked = True
+                    continue
+                self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except BrokenPipeError:
+            pass
+        except Exception as exc:
+            try:
+                self.send_json(502, {"error": {"message": f"Upstream {backend['engine']} error: {exc}", "type": "upstream_error"}})
+            except Exception:
+                pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            STATE.end_flight()
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), RouterHandler)
+    sys.stderr.write(
+        f"[serve-mode-router] listening on http://{LISTEN_HOST}:{LISTEN_PORT} "
+        f"(auto_swap={AUTO_SWAP_ENABLED}, ram={TOTAL_RAM_GIB:.0f} GiB, ceiling={SAFE_MEMORY_CEILING_GIB:.0f} GiB)\n"
+    )
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -143,27 +143,42 @@ struct PanelView: View {
 				.help(error)
 			}
 
-			// Zone 1: Multi-select runners + inline model drawers
-			VStack(spacing: 2) {
-				ForEach(EngineID.allCases) { engine in
-					RunnerRow(
-						engine: engine,
-						status: status,
-						selected: controller.selectedEngines.contains(engine),
-						isStarting: controller.startingEngines.contains(engine),
-						isStopping: controller.stoppingEngines.contains(engine),
-						selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
-						expanded: expandedEngine == engine,
-						enabled: idle && status != nil,
-						onToggleEngine: { controller.toggleEngine(engine) },
-						onToggleExpand: {
-							expandedEngine = (expandedEngine == engine) ? nil : engine
-						},
-						onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
-					)
+			// Zone 1: Multi-select runners (auto-filtered to installed engines) + inline model drawers
+			let engines = status?.visibleEngines ?? EngineID.allCases
+			if engines.isEmpty {
+				VStack(alignment: .leading, spacing: 3) {
+					Text("No local LLM engines found")
+						.font(.system(size: 12, weight: .medium))
+						.foregroundStyle(.secondary)
+					Text("Install oMLX, MLX-Serve, Darkbloom, Sushi, or TensorFold to get started.")
+						.font(.system(size: 11))
+						.foregroundStyle(.tertiary)
+						.fixedSize(horizontal: false, vertical: true)
 				}
+				.padding(.horizontal, UI.insetX)
+				.padding(.vertical, 8)
+			} else {
+				VStack(spacing: 2) {
+					ForEach(engines) { engine in
+						RunnerRow(
+							engine: engine,
+							status: status,
+							selected: controller.selectedEngines.contains(engine),
+							isStarting: controller.startingEngines.contains(engine),
+							isStopping: controller.stoppingEngines.contains(engine),
+							selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
+							expanded: expandedEngine == engine,
+							enabled: idle && status != nil,
+							onToggleEngine: { controller.toggleEngine(engine) },
+							onToggleExpand: {
+								expandedEngine = (expandedEngine == engine) ? nil : engine
+							},
+							onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
+						)
+					}
+				}
+				.padding(.horizontal, 6)
 			}
-			.padding(.horizontal, 6)
 
 			if controller.hasPendingRunnerChanges {
 				ApplySelectionBar(
@@ -180,7 +195,7 @@ struct PanelView: View {
 
 			// Zone 2: Router, Unified Memory, and Metal Working Set Limit
 			if let status {
-				RouterStatusRow(status: status)
+				RouterStatusRow(status: status, controller: controller)
 				MemoryTelemetryBlock(status: status, controller: controller)
 			}
 
@@ -541,6 +556,10 @@ private struct ApplySelectionBar: View {
 
 private struct RouterStatusRow: View {
 	let status: Status
+	@ObservedObject var controller: Controller
+	@State private var hovered = false
+
+	private var port: Int { status.router_port ?? 11230 }
 
 	private var label: String {
 		if let target = status.router_swapping_to, !target.isEmpty {
@@ -561,14 +580,36 @@ private struct RouterStatusRow: View {
 
 	var body: some View {
 		HStack(spacing: 6) {
-			Circle().fill(dotColor).frame(width: 6, height: 6)
-			Text("Router :11230").font(.system(size: 11, weight: .medium))
-			Spacer(minLength: 8)
-			Text(label).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+			if status.router_running == true {
+				Button { controller.copyRouterURL() } label: {
+					HStack(spacing: 6) {
+						Circle().fill(dotColor).frame(width: 6, height: 6)
+						Text("Router :\(port)").font(.system(size: 11, weight: .medium))
+						Spacer(minLength: 8)
+						Text(hovered ? "Copy /v1 URL" : label)
+							.font(.system(size: 11))
+							.foregroundStyle(hovered ? Color.accentColor : Color.secondary)
+							.lineLimit(1)
+					}
+					.contentShape(Rectangle())
+				}
+				.buttonStyle(.plain)
+				.onHover { hovered = $0 }
+				.help("Click to copy http://127.0.0.1:\(port)/v1 (unified OpenAI router with co-serve & auto-swap)")
+			} else {
+				Circle().fill(dotColor).frame(width: 6, height: 6)
+				Text("Router :\(port)").font(.system(size: 11, weight: .medium))
+				Spacer(minLength: 8)
+				Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
+				Button("Start") { controller.startRouter() }
+					.controlSize(.mini)
+					.buttonStyle(.bordered)
+					.disabled(controller.busy != nil)
+					.help("Start built-in OpenAI router on http://127.0.0.1:\(port)/v1")
+			}
 		}
 		.padding(.horizontal, UI.insetX)
 		.padding(.bottom, 8)
-		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (dynamic budget co-serve + auto-swap)")
 	}
 }
 
