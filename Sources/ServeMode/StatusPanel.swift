@@ -8,16 +8,14 @@ import SwiftUI
 @MainActor
 final class StatusPanel: NSObject, NSPopoverDelegate {
 	let controller: Controller
-	private let model: PanelModel
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 	private let popover = NSPopover()
 	private var showSignal: DispatchSourceSignal?
 
 	init(controller: Controller) {
 		self.controller = controller
-		model = PanelModel(controller: controller)
 		super.init()
-		let hosting = NSHostingController(rootView: PanelView(model: model, perform: { [weak self] action in self?.perform(action) }))
+		let hosting = NSHostingController(rootView: PanelView(controller: controller, perform: { [weak self] action in self?.perform(action) }))
 		hosting.sizingOptions = .preferredContentSize
 		popover.contentViewController = hosting
 		popover.behavior = .transient
@@ -35,11 +33,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 			button.imagePosition = .imageLeading
 		}
 		controller.onChange = { [weak self] in
-			self?.model.changed()
 			self?.updateIcon()
-		}
-		controller.onDraftChange = { [weak self] in
-			self?.model.changed()
 		}
 		controller.onFlash = { [weak self] text in self?.flash(text) }
 
@@ -126,20 +120,10 @@ enum PanelAction {
 	case applySelection, stopServers, reopenApps, cleanRAM, openProcessManager, openLog, quit
 }
 
-@MainActor
-final class PanelModel: ObservableObject {
-	let controller: Controller
-	@Published private(set) var revision = 0
-	init(controller: Controller) { self.controller = controller }
-	func changed() { revision &+= 1 }
-}
-
 struct PanelView: View {
-	@ObservedObject var model: PanelModel
+	@ObservedObject var controller: Controller
 	let perform: (PanelAction) -> Void
 	@State private var expandedEngine: EngineID?
-
-	private var controller: Controller { model.controller }
 
 	var body: some View {
 		let status = controller.status
@@ -402,7 +386,7 @@ private struct RunnerRow: View {
 
 /// Appears when selected engines or models differ from live state: shows estimated RAM + Keep Apps + Apply.
 private struct ApplySelectionBar: View {
-	let controller: Controller
+	@ObservedObject var controller: Controller
 	let enabled: Bool
 	let onApply: () -> Void
 	let onReset: () -> Void
@@ -678,7 +662,7 @@ private struct RouterStatusRow: View {
 
 private struct MemoryGauge: View {
 	let status: Status
-	let controller: Controller
+	@ObservedObject var controller: Controller
 	private let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
 
 	private var pressureColor: Color {
@@ -776,62 +760,123 @@ private struct MemoryGauge: View {
 	}
 }
 
-/// Pure SwiftUI slider track immune to macOS NSPopover NSSlider tracking bugs.
-/// Click anywhere or drag smoothly: thumb, fill, and bound value are always 100% locked together.
-struct SmoothSlider: View {
+/// Native AppKit slider view (`acceptsFirstMouse = true`, direct `mouseDown`/`mouseDragged`)
+/// wrapped for SwiftUI so dragging inside an `.accessory` NSPopover is 120Hz silky-smooth on the first click.
+struct SmoothSlider: NSViewRepresentable {
 	let value: Double
 	let range: ClosedRange<Double>
 	let step: Double
 	var accentColor: Color = .accentColor
 	let onChange: (Double) -> Void
 
+	func makeNSView(context: Context) -> SmoothSliderNSView {
+		let view = SmoothSliderNSView()
+		view.minValue = range.lowerBound
+		view.maxValue = range.upperBound
+		view.step = step
+		view.currentValue = value
+		view.fillColor = NSColor(accentColor)
+		view.onChange = onChange
+		return view
+	}
+
+	func updateNSView(_ nsView: SmoothSliderNSView, context: Context) {
+		nsView.minValue = range.lowerBound
+		nsView.maxValue = range.upperBound
+		nsView.step = step
+		nsView.fillColor = NSColor(accentColor)
+		nsView.onChange = onChange
+		if !nsView.isDragging && nsView.currentValue != value {
+			nsView.currentValue = value
+			nsView.needsDisplay = true
+		}
+	}
+}
+
+final class SmoothSliderNSView: NSView {
+	var minValue: Double = 64
+	var maxValue: Double = 248
+	var step: Double = 4
+	var currentValue: Double = 240
+	var fillColor: NSColor = .controlAccentColor
+	var onChange: ((Double) -> Void)?
+	private(set) var isDragging = false
+
 	private let thumbSize: CGFloat = 14
 	private let trackHeight: CGFloat = 4
 
-	var body: some View {
-		GeometryReader { geo in
-			let span = max(range.upperBound - range.lowerBound, 1)
-			let usableWidth = max(geo.size.width - thumbSize, 1)
-			let clamped = min(range.upperBound, max(range.lowerBound, value))
-			let frac = (clamped - range.lowerBound) / span
-			let thumbX = frac * usableWidth
+	override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 18) }
+	override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-			ZStack(alignment: .leading) {
-				Capsule()
-					.fill(Color.primary.opacity(0.16))
-					.frame(height: trackHeight)
-				Capsule()
-					.fill(accentColor)
-					.frame(width: max(trackHeight, thumbX + thumbSize / 2), height: trackHeight)
-				Circle()
-					.fill(Color.white)
-					.shadow(color: .black.opacity(0.32), radius: 1.5, y: 0.5)
-					.frame(width: thumbSize, height: thumbSize)
-					.offset(x: thumbX)
-			}
-			.frame(height: geo.size.height)
-			.contentShape(Rectangle())
-			.gesture(
-				DragGesture(minimumDistance: 0)
-					.onChanged { drag in
-						let rawFrac = (drag.location.x - thumbSize / 2) / usableWidth
-						let bounded = min(1, max(0, rawFrac))
-						let raw = range.lowerBound + bounded * span
-						let snapped = (raw / step).rounded() * step
-						let finalVal = min(range.upperBound, max(range.lowerBound, snapped))
-						if finalVal != value {
-							onChange(finalVal)
-						}
-					}
-			)
+	override func draw(_ dirtyRect: NSRect) {
+		let b = bounds
+		let usable = max(b.width - thumbSize, 1)
+		let span = max(maxValue - minValue, 1)
+		let clamped = min(maxValue, max(minValue, currentValue))
+		let frac = CGFloat((clamped - minValue) / span)
+		let thumbX = frac * usable
+		let midY = b.midY
+
+		// Background track
+		let trackRect = NSRect(x: thumbSize / 2, y: midY - trackHeight / 2, width: usable, height: trackHeight)
+		let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2)
+		NSColor.labelColor.withAlphaComponent(0.18).setFill()
+		trackPath.fill()
+
+		// Active filled track
+		let fillW = max(trackHeight, thumbX)
+		let fillRect = NSRect(x: thumbSize / 2, y: midY - trackHeight / 2, width: min(usable, fillW), height: trackHeight)
+		let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2)
+		fillColor.setFill()
+		fillPath.fill()
+
+		// Circular white thumb with soft drop shadow
+		NSGraphicsContext.saveGraphicsState()
+		let shadow = NSShadow()
+		shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+		shadow.shadowBlurRadius = 2.5
+		shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+		shadow.set()
+		let thumbRect = NSRect(x: thumbX, y: midY - thumbSize / 2, width: thumbSize, height: thumbSize)
+		let thumbPath = NSBezierPath(ovalIn: thumbRect)
+		NSColor.white.setFill()
+		thumbPath.fill()
+		NSGraphicsContext.restoreGraphicsState()
+	}
+
+	override func mouseDown(with event: NSEvent) {
+		isDragging = true
+		updateFromEvent(event)
+	}
+
+	override func mouseDragged(with event: NSEvent) {
+		updateFromEvent(event)
+	}
+
+	override func mouseUp(with event: NSEvent) {
+		updateFromEvent(event)
+		isDragging = false
+	}
+
+	private func updateFromEvent(_ event: NSEvent) {
+		let pt = convert(event.locationInWindow, from: nil)
+		let usable = max(bounds.width - thumbSize, 1)
+		let span = max(maxValue - minValue, 1)
+		let frac = min(1.0, max(0.0, Double((pt.x - thumbSize / 2) / usable)))
+		let raw = minValue + frac * span
+		let snapped = (raw / step).rounded() * step
+		let clamped = min(maxValue, max(minValue, snapped))
+		if clamped != currentValue {
+			currentValue = clamped
+			needsDisplay = true
+			onChange?(clamped)
 		}
-		.frame(height: 18)
 	}
 }
 
 /// Zero-lag Metal Working Set Limit slider with explicit Apply and always-available Auto buttons.
 private struct MetalLimitControl: View {
-	let controller: Controller
+	@ObservedObject var controller: Controller
 
 	var body: some View {
 		let isCustomActive = controller.effectiveMetalMB > 0

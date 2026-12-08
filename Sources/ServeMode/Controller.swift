@@ -1,27 +1,28 @@
 // App state and actions, shared by the popover and the Memory & Processes window.
 import AppKit
+import Combine
 
 @MainActor
-final class Controller {
-	private(set) var status: Status?
-	private(set) var statusError: String?
-	private(set) var busy: String?
-	private(set) var lastClean: CleanResult?
+final class Controller: ObservableObject {
+	@Published private(set) var status: Status?
+	@Published private(set) var statusError: String?
+	@Published private(set) var busy: String?
+	@Published private(set) var lastClean: CleanResult?
 	private var refreshing = false
 
 	// Multi-select engine & model draft state (never clobbered by 10 s background polls while dirty).
-	private(set) var selectedEngines: Set<EngineID> = []
-	private(set) var selectionDirty = false
-	private(set) var selectedModels: [EngineID: [String]] = [:]
-	private(set) var modelsDirty = false
-	var keepAppsOnApply = true
+	@Published private(set) var selectedEngines: Set<EngineID> = []
+	@Published private(set) var selectionDirty = false
+	@Published private(set) var selectedModels: [EngineID: [String]] = [:]
+	@Published private(set) var modelsDirty = false
+	@Published var keepAppsOnApply = true
 
 	// Metal limit draft state (explicit Apply / Auto; zero snap-back on poll).
-	private(set) var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
-	private(set) var metalDraftDirty = false
-	private(set) var applyingMetal = false
+	@Published private(set) var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
+	@Published private(set) var metalDraftDirty = false
+	@Published private(set) var applyingMetal = false
 	/// Optimistic override while `sysctl` settles so the slider and bar never flicker back.
-	private var optimisticMetalMB: Int?
+	@Published private var optimisticMetalMB: Int?
 
 	var onChange: () -> Void = {}
 	/// Lighter callback for live draft UI edits (slider drag) that don't need menu-bar icon redraws.
