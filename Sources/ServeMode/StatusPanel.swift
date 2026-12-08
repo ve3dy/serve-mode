@@ -466,6 +466,7 @@ private struct ApplySelectionBar: View {
 		let est = controller.estimatedSelectedGiB
 		let limit = controller.effectiveMetalGiB
 		let overBudget = count > 0 && est > limit
+		let tightBudget = count > 0 && !overBudget && est > limit * 0.88
 		let actionTitle: String = {
 			if count == 0 { return "Stop All" }
 			if count == 1, let only = controller.selectedEngines.first { return "Start \(only.displayName)" }
@@ -475,12 +476,14 @@ private struct ApplySelectionBar: View {
 		VStack(alignment: .leading, spacing: 7) {
 			HStack(spacing: 6) {
 				if count > 0 {
-					Image(systemName: overBudget ? "exclamationmark.triangle.fill" : "memorychip")
-						.font(.system(size: 10))
-						.foregroundStyle(overBudget ? UI.warn : .secondary)
-					Text("Est. ~\(Int(est.rounded())) of \(Int(limit.rounded())) GB Metal")
-						.font(.system(size: 11, weight: overBudget ? .semibold : .regular))
-						.foregroundStyle(overBudget ? UI.warn : .secondary)
+					Image(systemName: overBudget ? "exclamationmark.octagon.fill" : (tightBudget ? "exclamationmark.triangle.fill" : "memorychip"))
+						.font(.system(size: 10.5))
+						.foregroundStyle(overBudget ? UI.danger : (tightBudget ? UI.warn : .secondary))
+					Text(overBudget
+						? "Exceeds limit · ~\(Int(est.rounded())) / \(Int(limit.rounded())) GB"
+						: "Est. ~\(Int(est.rounded())) of \(Int(limit.rounded())) GB Metal")
+						.font(.system(size: 11, weight: (overBudget || tightBudget) ? .semibold : .regular))
+						.foregroundStyle(overBudget ? UI.danger : (tightBudget ? UI.warn : .secondary))
 						.monospacedDigit()
 				} else {
 					Text("Stops all running engines")
@@ -499,23 +502,37 @@ private struct ApplySelectionBar: View {
 					.toggleStyle(.checkbox)
 					.controlSize(.small)
 					.font(.system(size: 11))
+					.disabled(overBudget)
 					.help("Keep desktop apps open (purges file cache only) instead of quitting them.")
 				}
 				Spacer(minLength: 4)
 				Button("Cancel", action: onReset)
 					.controlSize(.small)
 					.buttonStyle(.bordered)
-				Button(actionTitle, action: onApply)
-					.controlSize(.small)
-					.buttonStyle(.borderedProminent)
-					.disabled(!enabled)
+				if overBudget || !enabled {
+					Button(actionTitle) {}
+						.controlSize(.small)
+						.buttonStyle(.bordered)
+						.disabled(true)
+						.help(overBudget
+							? "Estimated ~\(Int(est.rounded())) GB exceeds the \(Int(limit.rounded())) GB Metal limit. Unselect an engine or pick smaller models."
+							: "")
+				} else {
+					Button(actionTitle, action: onApply)
+						.controlSize(.small)
+						.buttonStyle(.borderedProminent)
+				}
 			}
 		}
 		.padding(.horizontal, 10)
 		.padding(.vertical, 8)
 		.background(
 			RoundedRectangle(cornerRadius: UI.cardRadius, style: .continuous)
-				.fill(overBudget ? UI.warn.opacity(0.10) : Color.accentColor.opacity(0.09))
+				.fill(overBudget ? UI.danger.opacity(0.13) : (tightBudget ? UI.warn.opacity(0.10) : Color.accentColor.opacity(0.09)))
+				.overlay(
+					RoundedRectangle(cornerRadius: UI.cardRadius, style: .continuous)
+						.stroke(overBudget ? UI.danger.opacity(0.45) : Color.clear, lineWidth: 1)
+				)
 		)
 	}
 }
