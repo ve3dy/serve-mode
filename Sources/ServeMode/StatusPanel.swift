@@ -93,7 +93,6 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		switch action {
 		case .applySelection: controller.applySelection()
 		case .stopServers: controller.stopServers()
-		case .reopenApps: controller.turnOff()
 		case .cleanRAM: controller.cleanRAM(deep: false)
 		case .openProcessManager: controller.openProcessManager()
 		case .openLog: controller.openLog()
@@ -105,7 +104,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case applySelection, stopServers, reopenApps, cleanRAM, openProcessManager, openLog, quit
+	case applySelection, stopServers, cleanRAM, openProcessManager, openLog, quit
 }
 
 struct PanelView: View {
@@ -185,7 +184,7 @@ struct PanelView: View {
 				ActionRow(
 					title: "Memory & Processes…",
 					symbol: "macwindow.on.rectangle",
-					detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\(plural($0.heavy_jobs.count, "heavy"))" } ?? nil,
+					detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\($0.heavy_jobs.count) heavy" } ?? nil,
 					detailTint: (status?.heavy_jobs.isEmpty == false) ? UI.warn : nil,
 					enabled: true
 				) { perform(.openProcessManager) }
@@ -202,15 +201,6 @@ struct PanelView: View {
 				if status?.anyServerRunning == true {
 					ActionRow(title: "Stop Servers", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
 						.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM.")
-				}
-
-				if (status?.closedAppsCount ?? 0) > 0 {
-					let n = status?.closedAppsCount ?? 0
-					ActionRow(title: "Reopen Apps (\(n))", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
-						.help("Reopens the \(plural(n, "app")) Serve Mode closed. Running servers keep serving.")
-				} else if let s = status, s.mode != "off" && !s.anyServerRunning {
-					ActionRow(title: "Clear Saved Mode", symbol: "xmark.circle", enabled: idle) { perform(.reopenApps) }
-						.help("Clears the saved boot-restore mode.")
 				}
 
 				ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
@@ -702,11 +692,19 @@ private struct MetalLimitControl: View {
 					.buttonStyle(.bordered)
 					.disabled((!isCustomActive && !isDirty) || controller.applyingMetal)
 					.help("Reset iogpu.wired_limit_mb to 0 (macOS automatic default)")
-				Button("Apply") { controller.applyMetalDraft() }
-					.controlSize(.mini)
-					.buttonStyle(.borderedProminent)
-					.disabled(!isDirty || controller.applyingMetal)
-					.help("Apply \(shownGiB) GB Metal working set limit via sysctl iogpu.wired_limit_mb")
+				if isDirty {
+					Button("Apply") { controller.applyMetalDraft() }
+						.controlSize(.mini)
+						.buttonStyle(.borderedProminent)
+						.disabled(controller.applyingMetal)
+						.help("Apply \(shownGiB) GB Metal working set limit via sysctl iogpu.wired_limit_mb")
+				} else {
+					Button("Apply") {}
+						.controlSize(.mini)
+						.buttonStyle(.bordered)
+						.disabled(true)
+						.help("Drag the slider to choose a custom Metal limit, then click Apply")
+				}
 			}
 		}
 	}

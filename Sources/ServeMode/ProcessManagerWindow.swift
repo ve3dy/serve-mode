@@ -431,7 +431,7 @@ struct ProcessManagerView: View {
 				.foregroundStyle(.secondary)
 				.monospacedDigit()
 			Spacer()
-			Text("Quit apps restore via Reopen Apps")
+			Text("Protected terminals & LLM servers stay safe")
 				.font(.system(size: 11))
 				.foregroundStyle(.tertiary)
 		}
@@ -663,10 +663,17 @@ private struct ProcessMetalLimitBar: View {
 					.buttonStyle(.bordered)
 					.tint(!isCustom && !isDirty ? .accentColor : nil)
 					.disabled((!isCustom && !isDirty) || model.applyingMetal)
-				Button("Apply") { model.applyMetalLimit(gib: shownGiB) }
-					.controlSize(.mini)
-					.buttonStyle(.borderedProminent)
-					.disabled(!isDirty || model.applyingMetal)
+				if isDirty {
+					Button("Apply") { model.applyMetalLimit(gib: shownGiB) }
+						.controlSize(.mini)
+						.buttonStyle(.borderedProminent)
+						.disabled(model.applyingMetal)
+				} else {
+					Button("Apply") {}
+						.controlSize(.mini)
+						.buttonStyle(.bordered)
+						.disabled(true)
+				}
 			}
 		}
 		.padding(.top, 3)
