@@ -1,4 +1,4 @@
-// Generates Resources/AppIcon.iconset (all 10 macOS icon sizes) matching Serve Mode's server+signal mark.
+// Generates Resources/AppIcon.iconset (all 10 macOS icon sizes): clean flat two-tone server+signal mark.
 import AppKit
 import CoreGraphics
 import Foundation
@@ -17,119 +17,76 @@ func renderIcon(size: Int) -> NSBitmapImageRep {
 	c.setAllowsAntialiasing(true)
 	c.setShouldAntialias(true)
 
+	// Pure flat two-tone palette: deep matte ink tile + crisp alabaster mark.
+	let toneBg = CGColor(red: 0.067, green: 0.071, blue: 0.082, alpha: 1.0)
+	let toneFg = CGColor(red: 0.957, green: 0.957, blue: 0.965, alpha: 1.0)
+	let rimColor = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.14)
+
 	// macOS HIG icon body: 824/1024 inset, continuous squircle (corner radius ~22.5% of body).
 	let margin = s * (100.0 / 1024.0)
 	let body = CGRect(x: margin, y: margin, width: s - 2 * margin, height: s - 2 * margin)
 	let radius = body.width * 0.225
 	let squircle = CGPath(roundedRect: body, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-	// Soft drop shadow beneath squircle.
+	// Flat solid squircle with standard subtle macOS tile drop shadow.
 	c.saveGState()
-	c.setShadow(offset: CGSize(width: 0, height: -s * 0.018), blur: s * 0.032, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.42))
+	c.setShadow(offset: CGSize(width: 0, height: -s * 0.012), blur: s * 0.022, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.28))
 	c.addPath(squircle)
-	c.setFillColor(CGColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 1))
+	c.setFillColor(toneBg)
 	c.fillPath()
 	c.restoreGState()
 
-	// Clip inside squircle for metallic gradient + ambient top glow.
+	// Clip inside squircle for crisp edge hairline and two-tone mark.
 	c.saveGState()
 	c.addPath(squircle)
 	c.clip()
 
-	let cs = CGColorSpaceCreateDeviceRGB()
-	let bgColors = [
-		CGColor(red: 0.16, green: 0.19, blue: 0.24, alpha: 1),
-		CGColor(red: 0.09, green: 0.11, blue: 0.15, alpha: 1),
-		CGColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 1),
-	] as CFArray
-	let bgGrad = CGGradient(colorsSpace: cs, colors: bgColors, locations: [0.0, 0.55, 1.0])!
-	c.drawLinearGradient(bgGrad, start: CGPoint(x: s / 2, y: body.maxY), end: CGPoint(x: s / 2, y: body.minY), options: [])
-
-	// Subtle cool blue-teal radial radiance behind the signal arcs.
-	let glowColors = [
-		CGColor(red: 0.22, green: 0.68, blue: 0.96, alpha: 0.26),
-		CGColor(red: 0.22, green: 0.68, blue: 0.96, alpha: 0.0),
-	] as CFArray
-	let glowGrad = CGGradient(colorsSpace: cs, colors: glowColors, locations: [0.0, 1.0])!
-	let glowCenter = CGPoint(x: s * 0.5, y: s * 0.62)
-	c.drawRadialGradient(glowGrad, startCenter: glowCenter, startRadius: 0, endCenter: glowCenter, endRadius: body.width * 0.56, options: [])
-
-	// Inner subtle rim border.
+	// Subtle 1px hairline border so the matte tile stays well-defined on dark backgrounds.
 	c.addPath(squircle)
-	c.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
+	c.setStrokeColor(rimColor)
 	c.setLineWidth(max(1.0, s * 0.004))
 	c.strokePath()
 
-	// --- Mark geometry (Core Graphics y-up; centered inside body) ---
-	let unitW = body.width * 0.62
-	let unitH = body.height * 0.23
+	// --- Mark geometry (Core Graphics y-up; optically centered inside body) ---
+	let unitW = body.width * 0.60
+	let unitH = body.height * 0.22
 	let unitX = body.midX - unitW / 2
-	let unitY = body.minY + body.height * 0.21
+	let unitY = body.minY + body.height * 0.215
 	let unitRect = CGRect(x: unitX, y: unitY, width: unitW, height: unitH)
 	let unitR = unitH * 0.30
 	let unitPath = CGPath(roundedRect: unitRect, cornerWidth: unitR, cornerHeight: unitR, transform: nil)
 
-	// Server unit body (anodized silver-white card with soft depth).
-	c.saveGState()
-	c.setShadow(offset: CGSize(width: 0, height: -s * 0.012), blur: s * 0.025, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.45))
+	// Flat server chassis (Tone 2).
 	c.addPath(unitPath)
-	c.setFillColor(CGColor(red: 0.92, green: 0.94, blue: 0.97, alpha: 1))
+	c.setFillColor(toneFg)
 	c.fillPath()
-	c.restoreGState()
 
-	c.saveGState()
-	c.addPath(unitPath)
-	c.clip()
-	let unitColors = [
-		CGColor(red: 0.98, green: 0.99, blue: 1.00, alpha: 1),
-		CGColor(red: 0.84, green: 0.87, blue: 0.92, alpha: 1),
-	] as CFArray
-	let unitGrad = CGGradient(colorsSpace: cs, colors: unitColors, locations: [0.0, 1.0])!
-	c.drawLinearGradient(unitGrad, start: CGPoint(x: unitRect.midX, y: unitRect.maxY), end: CGPoint(x: unitRect.midX, y: unitRect.minY), options: [])
-	c.restoreGState()
+	// Status dot knocked out in Tone 1 (left side of chassis).
+	let dotR = unitH * 0.18
+	let dotCenter = CGPoint(x: unitRect.minX + unitH * 0.50, y: unitRect.midY)
+	c.setFillColor(toneBg)
+	c.fillEllipse(in: CGRect(x: dotCenter.x - dotR, y: dotCenter.y - dotR, width: dotR * 2, height: dotR * 2))
 
-	// Emerald active status LED with soft halo on the left of the server chassis.
-	let ledR = unitH * 0.165
-	let ledCenter = CGPoint(x: unitRect.minX + unitH * 0.50, y: unitRect.midY)
-	let ledHaloColors = [
-		CGColor(red: 0.18, green: 0.88, blue: 0.48, alpha: 0.55),
-		CGColor(red: 0.18, green: 0.88, blue: 0.48, alpha: 0.0),
-	] as CFArray
-	let ledHalo = CGGradient(colorsSpace: cs, colors: ledHaloColors, locations: [0.0, 1.0])!
-	c.drawRadialGradient(ledHalo, startCenter: ledCenter, startRadius: ledR * 0.4, endCenter: ledCenter, endRadius: ledR * 2.5, options: [])
-	c.setFillColor(CGColor(red: 0.10, green: 0.78, blue: 0.39, alpha: 1))
-	c.fillEllipse(in: CGRect(x: ledCenter.x - ledR, y: ledCenter.y - ledR, width: ledR * 2, height: ledR * 2))
-	// Tiny specular highlight on LED.
-	let hlR = ledR * 0.35
-	c.setFillColor(CGColor(red: 0.82, green: 1.0, blue: 0.88, alpha: 0.9))
-	c.fillEllipse(in: CGRect(x: ledCenter.x - hlR * 1.1, y: ledCenter.y + hlR * 0.2, width: hlR * 1.4, height: hlR * 1.4))
-
-	// Subtle dark slot pill on the right side of the server chassis (Mac Studio front-slot motif).
-	let slotW = unitW * 0.34
-	let slotH = unitH * 0.16
-	let slotRect = CGRect(x: unitRect.maxX - unitH * 0.36 - slotW, y: unitRect.midY - slotH / 2, width: slotW, height: slotH)
+	// Front-slot pill knocked out in Tone 1 (right side of chassis).
+	let slotW = unitW * 0.28
+	let slotH = unitH * 0.18
+	let slotRect = CGRect(x: unitRect.maxX - unitH * 0.34 - slotW, y: unitRect.midY - slotH / 2, width: slotW, height: slotH)
 	c.addPath(CGPath(roundedRect: slotRect, cornerWidth: slotH / 2, cornerHeight: slotH / 2, transform: nil))
-	c.setFillColor(CGColor(red: 0.18, green: 0.21, blue: 0.27, alpha: 0.32))
+	c.setFillColor(toneBg)
 	c.fillPath()
 
-	// Broadcast signal arcs rising above the server unit (matching Mark.swift).
-	let arcOrigin = CGPoint(x: body.midX, y: unitRect.maxY + body.height * 0.02)
-	let strokeW = body.width * 0.056
+	// Flat broadcast signal arcs rising above the server unit (Tone 2, matching Mark.swift).
+	let arcOrigin = CGPoint(x: body.midX, y: unitRect.maxY + body.height * 0.015)
+	let strokeW = body.width * 0.062
 	c.setLineCap(.round)
 	c.setLineWidth(strokeW)
+	c.setStrokeColor(toneFg)
 
-	// Inner arc (crisp bright white)
-	c.saveGState()
-	c.setShadow(offset: .zero, blur: s * 0.018, color: CGColor(red: 0.30, green: 0.78, blue: 1.0, alpha: 0.55))
-	c.setStrokeColor(CGColor(red: 0.97, green: 0.99, blue: 1.0, alpha: 0.98))
-	c.addArc(center: arcOrigin, radius: body.width * 0.155, startAngle: .pi * 0.24, endAngle: .pi * 0.76, clockwise: false)
+	c.addArc(center: arcOrigin, radius: body.width * 0.16, startAngle: .pi * 0.24, endAngle: .pi * 0.76, clockwise: false)
 	c.strokePath()
 
-	// Outer arc (luminous sky-cyan tint)
-	c.setStrokeColor(CGColor(red: 0.42, green: 0.82, blue: 1.0, alpha: 0.95))
-	c.addArc(center: arcOrigin, radius: body.width * 0.295, startAngle: .pi * 0.26, endAngle: .pi * 0.74, clockwise: false)
+	c.addArc(center: arcOrigin, radius: body.width * 0.305, startAngle: .pi * 0.26, endAngle: .pi * 0.74, clockwise: false)
 	c.strokePath()
-	c.restoreGState()
 
 	c.restoreGState()
 	NSGraphicsContext.restoreGraphicsState()

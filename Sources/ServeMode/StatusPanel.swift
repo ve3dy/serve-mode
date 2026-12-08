@@ -52,7 +52,8 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		button.image = markIcon(serving: serving)
 		if let s = controller.status {
 			let label = running.isEmpty ? "Idle" : EngineID.allCases.filter { running.contains($0) }.map(\.displayName).joined(separator: " + ")
-			button.toolTip = "Serve Mode: \(label) · \(formatGiB(s.mem_used_gib)) used (\(formatGiB(s.mem_free_gib)) free)"
+			let updSuffix = (controller.updateInfo?.update_available == true) ? " · Update v\(controller.updateInfo!.latest) available" : ""
+			button.toolTip = "Serve Mode: \(label) · \(formatGiB(s.mem_used_gib)) used (\(formatGiB(s.mem_free_gib)) free)\(updSuffix)"
 		}
 		button.image?.accessibilityDescription = serving ? "Serve Mode: serving" : "Serve Mode: idle"
 	}
@@ -102,6 +103,9 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		case .openLog:
 			popover.performClose(nil)
 			controller.openLog()
+		case .openAbout:
+			popover.performClose(nil)
+			controller.openAbout()
 		case .quit:
 			popover.performClose(nil)
 			NSApp.terminate(nil)
@@ -112,7 +116,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case applySelection, stopServers, cleanRAM, openProcessManager, openLog, quit
+	case applySelection, stopServers, cleanRAM, openProcessManager, openLog, openAbout, quit
 }
 
 struct PanelView: View {
@@ -126,6 +130,33 @@ struct PanelView: View {
 
 		VStack(alignment: .leading, spacing: 0) {
 			header(status: status)
+
+			if let upd = controller.updateInfo, upd.update_available {
+				HStack(spacing: 8) {
+					Image(systemName: "arrow.down.circle.fill")
+						.font(.system(size: 12))
+						.foregroundStyle(Color.accentColor)
+					Text("Update v\(upd.latest) available")
+						.font(.system(size: 11, weight: .medium))
+						.lineLimit(1)
+					Spacer(minLength: 4)
+					if controller.installingUpdate {
+						ProgressView().controlSize(.mini)
+					} else {
+						Button("Install") { controller.installUpdate(silent: false) }
+							.controlSize(.mini)
+							.buttonStyle(.borderedProminent)
+					}
+				}
+				.padding(.horizontal, 10)
+				.padding(.vertical, 6)
+				.background(
+					RoundedRectangle(cornerRadius: UI.rowRadius, style: .continuous)
+						.fill(Color.accentColor.opacity(0.11))
+				)
+				.padding(.horizontal, 8)
+				.padding(.bottom, 7)
+			}
 
 			if let error = controller.statusError {
 				HStack(alignment: .top, spacing: 6) {
@@ -201,13 +232,14 @@ struct PanelView: View {
 
 			PanelDivider()
 
-			// Zone 3: Memory & utility actions
+			// Zone 3: Primary memory & server actions
 			VStack(spacing: 1) {
 				ActionRow(
-					title: "Memory & Processes…",
+					title: "Memory & Processes",
 					symbol: "macwindow.on.rectangle",
 					detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\($0.heavy_jobs.count) heavy" } ?? nil,
 					detailTint: (status?.heavy_jobs.isEmpty == false) ? UI.warn : nil,
+					showsDisclosure: true,
 					enabled: true
 				) { perform(.openProcessManager) }
 					.help("Inspect grouped apps, jobs, and servers; stop selectively or run Deep Clean.")
@@ -224,17 +256,22 @@ struct PanelView: View {
 					ActionRow(title: "Stop Servers", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
 						.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM.")
 				}
-
-				ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
 			}
 			.padding(.horizontal, 6)
 
 			PanelDivider()
 
-			ActionRow(title: "Quit Serve Mode", symbol: "power", subtle: true, enabled: true) { perform(.quit) }
-				.padding(.horizontal, 6)
+			// Compact utility footer: About/version, Log, and Quit
+			PopoverFooterBar(
+				version: controller.currentVersion,
+				updateAvailableVersion: controller.updateInfo?.update_available == true ? controller.updateInfo?.latest : nil,
+				onAbout: { perform(.openAbout) },
+				onLog: { perform(.openLog) },
+				onQuit: { perform(.quit) }
+			)
 		}
-		.padding(.vertical, 8)
+		.padding(.top, 8)
+		.padding(.bottom, 6)
 		.frame(width: UI.panelWidth)
 		.fixedSize(horizontal: false, vertical: true)
 		.onDisappear { expandedEngine = nil }
@@ -584,7 +621,7 @@ private struct RouterStatusRow: View {
 				Button { controller.copyRouterURL() } label: {
 					HStack(spacing: 6) {
 						Circle().fill(dotColor).frame(width: 6, height: 6)
-						Text("Router :\(port)").font(.system(size: 11, weight: .medium))
+						Text("Router :\(String(port))").font(.system(size: 11, weight: .medium))
 						Spacer(minLength: 8)
 						Text(hovered ? "Copy /v1 URL" : label)
 							.font(.system(size: 11))
@@ -595,17 +632,17 @@ private struct RouterStatusRow: View {
 				}
 				.buttonStyle(.plain)
 				.onHover { hovered = $0 }
-				.help("Click to copy http://127.0.0.1:\(port)/v1 (unified OpenAI router with co-serve & auto-swap)")
+				.help("Click to copy http://127.0.0.1:\(String(port))/v1 (unified OpenAI router with co-serve & auto-swap)")
 			} else {
 				Circle().fill(dotColor).frame(width: 6, height: 6)
-				Text("Router :\(port)").font(.system(size: 11, weight: .medium))
+				Text("Router :\(String(port))").font(.system(size: 11, weight: .medium))
 				Spacer(minLength: 8)
 				Text(label).font(.system(size: 11)).foregroundStyle(.secondary)
 				Button("Start") { controller.startRouter() }
 					.controlSize(.mini)
 					.buttonStyle(.bordered)
 					.disabled(controller.busy != nil)
-					.help("Start built-in OpenAI router on http://127.0.0.1:\(port)/v1")
+					.help("Start built-in OpenAI router on http://127.0.0.1:\(String(port))/v1")
 			}
 		}
 		.padding(.horizontal, UI.insetX)
@@ -799,6 +836,7 @@ private struct ActionRow: View {
 	var glyph: AnyView? = nil
 	var detail: String? = nil
 	var detailTint: Color? = nil
+	var showsDisclosure: Bool = false
 	var subtle: Bool = false
 	let enabled: Bool
 	let action: () -> Void
@@ -830,6 +868,12 @@ private struct ActionRow: View {
 						.monospacedDigit()
 						.lineLimit(1)
 				}
+
+				if showsDisclosure {
+					Image(systemName: "chevron.right")
+						.font(.system(size: 10, weight: .semibold))
+						.foregroundStyle(.secondary.opacity(hovered ? 0.9 : 0.55))
+				}
 			}
 			.padding(.horizontal, 8)
 			.padding(.vertical, 5.5)
@@ -845,6 +889,67 @@ private struct ActionRow: View {
 		.onHover { hovered = $0 }
 		.accessibilityElement(children: .combine)
 		.accessibilityAddTraits(.isButton)
+	}
+}
+
+private struct PopoverFooterBar: View {
+	let version: String
+	let updateAvailableVersion: String?
+	let onAbout: () -> Void
+	let onLog: () -> Void
+	let onQuit: () -> Void
+
+	var body: some View {
+		HStack(spacing: 4) {
+			FooterPillButton(
+				symbol: updateAvailableVersion != nil ? "arrow.down.circle.fill" : "info.circle",
+				label: updateAvailableVersion.map { "v\($0) Update" } ?? "v\(version)",
+				tint: updateAvailableVersion != nil ? Color.accentColor : nil,
+				action: onAbout
+			)
+			.help("About Serve Mode & software updates")
+
+			Spacer(minLength: 8)
+
+			FooterPillButton(symbol: "doc.text", label: "Log", action: onLog)
+				.help("Open Serve Mode log")
+
+			FooterPillButton(symbol: "power", label: "Quit", action: onQuit)
+				.help("Quit Serve Mode menu-bar app (running LLM servers keep serving)")
+		}
+		.padding(.horizontal, 8)
+	}
+}
+
+private struct FooterPillButton: View {
+	let symbol: String
+	let label: String
+	var tint: Color? = nil
+	let action: () -> Void
+	@State private var hovered = false
+
+	var body: some View {
+		Button(action: action) {
+			HStack(spacing: 4.5) {
+				Image(systemName: symbol)
+					.font(.system(size: 11, weight: .medium))
+				Text(label)
+					.font(.system(size: 11, weight: tint != nil ? .medium : .regular))
+					.monospacedDigit()
+			}
+			.foregroundStyle(tint ?? (hovered ? Color.primary : Color.secondary))
+			.padding(.horizontal, 7)
+			.padding(.vertical, 4)
+			.contentShape(Rectangle())
+			.background(
+				RoundedRectangle(cornerRadius: 6, style: .continuous)
+					.fill(tint != nil
+						? tint!.opacity(hovered ? 0.18 : 0.12)
+						: Color.primary.opacity(hovered ? 0.08 : 0))
+			)
+		}
+		.buttonStyle(.plain)
+		.onHover { hovered = $0 }
 	}
 }
 

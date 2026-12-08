@@ -3,8 +3,19 @@ import Foundation
 
 enum ServeModeScript {
 	static let home = FileManager.default.homeDirectoryForCurrentUser.path
-	/// The symlink into this project's bin/serve-mode; absolute, so no PATH lookup.
-	static let path = home + "/.local/bin/serve-mode"
+	/// Prefer ~/.local/bin/serve-mode when executable (dev & CLI installs),
+	/// falling back to the self-contained script bundled inside ServeMode.app/Contents/Resources/bin/.
+	static var path: String {
+		let userPath = home + "/.local/bin/serve-mode"
+		if FileManager.default.isExecutableFile(atPath: userPath) {
+			return userPath
+		}
+		if let bundled = Bundle.main.resourceURL?.appendingPathComponent("bin/serve-mode").path,
+		   FileManager.default.isExecutableFile(atPath: bundled) {
+			return bundled
+		}
+		return userPath
+	}
 	static let logPath = home + "/Library/Logs/serve-mode.log"
 
 	struct Result {
@@ -75,6 +86,18 @@ enum ServeModeScript {
 	/// Saves selected model IDs for a runner (`serve-mode set-models <engine> <m1,m2>`).
 	static func setModels(engine: EngineID, models: [String], done: @escaping @MainActor (Result) -> Void) {
 		run(["set-models", engine.rawValue, models.joined(separator: ",")], done: done)
+	}
+
+	/// `serve-mode check-update --json [--force]`; decodes GitHub release check metadata.
+	static func checkUpdate(force: Bool = false, done: @escaping @MainActor (UpdateInfo?, String?) -> Void) {
+		let args = force ? ["check-update", "--json", "--force"] : ["check-update", "--json"]
+		run(args) { result in
+			if result.status == 0, let info = try? JSONDecoder().decode(UpdateInfo.self, from: Data(result.stdout.utf8)) {
+				done(info, info.error)
+			} else {
+				done(nil, result.failureText)
+			}
+		}
 	}
 
 	private static func extractNumber(pattern: String, in text: String) -> Double? {

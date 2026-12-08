@@ -8,10 +8,16 @@ final class Controller: ObservableObject {
 	@Published private(set) var statusError: String?
 	@Published private(set) var busy: String?
 	@Published private(set) var lastClean: CleanResult?
+	@Published private(set) var updateInfo: UpdateInfo?
+	@Published private(set) var checkingUpdate = false
+	@Published private(set) var installingUpdate = false
+	@Published private(set) var updateError: String?
+	@Published var autoUpdateEnabled = true
 	/// Engines currently transitioning so rows & header show live spinners until ready/stopped.
 	@Published private(set) var startingEngines: Set<EngineID> = []
 	@Published private(set) var stoppingEngines: Set<EngineID> = []
 	private var refreshing = false
+	private var lastNotifiedUpdateVersion: String?
 	private var transitionTimer: Timer?
 	private var transitionDeadline: Date?
 
@@ -85,6 +91,9 @@ final class Controller: ObservableObject {
 	private func syncFromStatus(_ status: Status, fetchedAt: Date) {
 		if let opt = optimisticMetalMB, status.metal_wired_limit_mb == opt {
 			optimisticMetalMB = nil
+		}
+		if let au = status.auto_update {
+			autoUpdateEnabled = au
 		}
 		if !metalDraftDirty {
 			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
@@ -475,6 +484,76 @@ final class Controller: ObservableObject {
 
 	func openLog() {
 		LogWindow.shared.show()
+	}
+
+	func openAbout() {
+		AboutWindow.shared.show(controller: self)
+	}
+
+	var currentVersion: String {
+		if let v = status?.version, !v.isEmpty { return v }
+		if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
+		return "1.0.0"
+	}
+
+	func notifyIfJustUpdated() {
+		let key = "ServeModeLastSeenVersion"
+		let cur = currentVersion
+		let previous = UserDefaults.standard.string(forKey: key)
+		UserDefaults.standard.set(cur, forKey: key)
+		if let prev = previous, !prev.isEmpty, prev != cur {
+			Notifier.shared.notifyUpdated(from: prev, to: cur)
+			onFlash("Updated v\(cur)")
+		}
+	}
+
+	func checkForUpdates(force: Bool = false, allowAutoInstall: Bool = false) {
+		guard !checkingUpdate && !installingUpdate else { return }
+		checkingUpdate = true
+		updateError = nil
+		ServeModeScript.checkUpdate(force: force) { info, err in
+			self.checkingUpdate = false
+			if let info {
+				self.updateInfo = info
+			}
+			self.updateError = err
+			self.onChange()
+			guard let info, info.update_available else { return }
+			if allowAutoInstall,
+			   self.autoUpdateEnabled,
+			   self.busy == nil,
+			   !self.isTransitioning {
+				self.installUpdate(silent: true)
+			} else if self.lastNotifiedUpdateVersion != info.latest {
+				self.lastNotifiedUpdateVersion = info.latest
+				Notifier.shared.notifyUpdateAvailable(version: info.latest)
+				self.onFlash("v\(info.latest) ready")
+			}
+		}
+	}
+
+	func setAutoUpdate(_ enabled: Bool) {
+		autoUpdateEnabled = enabled
+		ServeModeScript.run(["auto-update", enabled ? "on" : "off"]) { _ in
+			self.refresh()
+		}
+	}
+
+	func installUpdate(silent: Bool = false) {
+		guard !installingUpdate else { return }
+		installingUpdate = true
+		updateError = nil
+		ServeModeScript.run(["update"]) { result in
+			self.installingUpdate = false
+			if result.status != 0 {
+				self.updateError = result.failureText
+				if !silent {
+					Alerts.showFailure("Update failed", result)
+				}
+			} else {
+				self.onFlash("Updating…")
+			}
+		}
 	}
 
 	private func runCommand(_ args: [String], busy label: String, failure: String) {

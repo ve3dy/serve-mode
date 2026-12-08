@@ -126,7 +126,10 @@ MODE_FILE=$STATE_DIR/mode
 SELECTED_MODELS_FILE=$STATE_DIR/selected-models.json
 METAL_LIMIT_FILE=$STATE_DIR/metal-limit-mb
 ROUTER_ENABLED_FILE=$STATE_DIR/router-enabled
+UPDATE_CACHE_FILE=$STATE_DIR/update-check.json
+AUTO_UPDATE_FILE=$STATE_DIR/auto-update
 BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
+SERVE_MODE_REPO=${SERVE_MODE_REPO:-ve3dy/serve-mode}
 LOG=$HOME/Library/Logs/serve-mode.log
 ASKPASS=$HOME/.local/bin/sudo-askpass
 QUIT_WAIT_SECS=30
@@ -1604,11 +1607,253 @@ stop_router() {
 	fi
 }
 
+serve_mode_version() {
+	local vfile="${0:A:h}/../VERSION"
+	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
+	print "1.0.0"
+}
+
+auto_update_enabled() {
+	if [[ -f $AUTO_UPDATE_FILE ]]; then
+		local val=$(tr -d '[:space:]' < "$AUTO_UPDATE_FILE")
+		[[ $val == off || $val == 0 || $val == false ]] && { print false; return 0; }
+	fi
+	print true
+}
+
+set_auto_update() {
+	mkdir -p "$STATE_DIR"
+	case ${1:-status} in
+		on|1|true) print -r -- "on" > "$AUTO_UPDATE_FILE"; print "Auto-update: on" ;;
+		off|0|false) print -r -- "off" > "$AUTO_UPDATE_FILE"; print "Auto-update: off" ;;
+		status) [[ $(auto_update_enabled) == true ]] && print "Auto-update: on" || print "Auto-update: off" ;;
+		*) print -u2 "usage: serve-mode auto-update [on | off | status]"; return 2 ;;
+	esac
+}
+
+# Check GitHub Releases for a newer version (6-hour cache unless --force).
+check_update_json() {
+	local force=${1:-0}
+	mkdir -p "$STATE_DIR"
+	local cur_ver=$(serve_mode_version)
+	CUR_VER="$cur_ver" REPO="$SERVE_MODE_REPO" CACHE_FILE="$UPDATE_CACHE_FILE" FORCE="$force" /usr/bin/python3 - <<'PY'
+import json, os, re, time, urllib.error, urllib.request
+
+cur = os.environ["CUR_VER"].strip().lstrip("v")
+repo = os.environ["REPO"]
+cache_file = os.environ["CACHE_FILE"]
+force = os.environ.get("FORCE") == "1"
+ttl = 6 * 3600
+
+def ver_tuple(v):
+    nums = [int(x) for x in re.findall(r"\d+", v.lstrip("v"))[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+now = int(time.time())
+if not force and os.path.isfile(cache_file):
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            cached = json.load(f)
+        if isinstance(cached, dict) and (now - int(cached.get("checked_at", 0))) < ttl and not cached.get("error"):
+            cached["current"] = cur
+            latest = str(cached.get("latest", cur)).lstrip("v")
+            cached["update_available"] = ver_tuple(latest) > ver_tuple(cur)
+            print(json.dumps(cached))
+            raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+
+url = f"https://api.github.com/repos/{repo}/releases/latest"
+req = urllib.request.Request(url, headers={
+    "Accept": "application/vnd.github+json",
+    "User-Agent": f"serve-mode/{cur}",
+})
+try:
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    tag = str(data.get("tag_name") or "").strip()
+    latest = tag.lstrip("v") or cur
+    asset_url = ""
+    asset_name = ""
+    sums_url = ""
+    for a in (data.get("assets") or []):
+        name = str(a.get("name") or "")
+        dl = str(a.get("browser_download_url") or "")
+        if name.endswith("-arm64.tar.gz") and not asset_url:
+            asset_url = dl
+            asset_name = name
+        elif name == "SHA256SUMS.txt":
+            sums_url = dl
+    body = str(data.get("body") or "").strip()
+    if len(body) > 600:
+        body = body[:597] + "..."
+    out = {
+        "current": cur,
+        "latest": latest,
+        "tag": tag or f"v{latest}",
+        "update_available": ver_tuple(latest) > ver_tuple(cur),
+        "url": str(data.get("html_url") or f"https://github.com/{repo}/releases"),
+        "asset_url": asset_url,
+        "asset_name": asset_name,
+        "sums_url": sums_url,
+        "notes": body,
+        "checked_at": now,
+        "error": None,
+    }
+    try:
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(out, f)
+    except Exception:
+        pass
+    print(json.dumps(out))
+except urllib.error.HTTPError as exc:
+    msg = "No published releases yet" if exc.code == 404 else f"GitHub returned HTTP {exc.code}"
+    print(json.dumps({
+        "current": cur,
+        "latest": cur,
+        "tag": f"v{cur}",
+        "update_available": False,
+        "url": f"https://github.com/{repo}/releases",
+        "asset_url": "",
+        "asset_name": "",
+        "sums_url": "",
+        "notes": "",
+        "checked_at": now,
+        "error": None if exc.code == 404 else msg,
+    }))
+except Exception:
+    print(json.dumps({
+        "current": cur,
+        "latest": cur,
+        "tag": f"v{cur}",
+        "update_available": False,
+        "url": f"https://github.com/{repo}/releases",
+        "asset_url": "",
+        "asset_name": "",
+        "sums_url": "",
+        "notes": "",
+        "checked_at": now,
+        "error": "Could not reach GitHub. Check your internet connection and try again.",
+    }))
+PY
+}
+
+show_check_update() {
+	local force=${1:-0}
+	local info=$(check_update_json "$force")
+	local err=$(jq -r '.error // empty' <<< "$info")
+	local cur=$(jq -r '.current' <<< "$info")
+	local latest=$(jq -r '.latest' <<< "$info")
+	local avail=$(jq -r '.update_available' <<< "$info")
+	local url=$(jq -r '.url' <<< "$info")
+	if [[ -n $err ]]; then
+		print -u2 "serve-mode check-update: $err"
+		return 1
+	fi
+	if [[ $avail == true ]]; then
+		print "Update available: v${cur} -> v${latest}"
+		print "Release: $url"
+		print "Run \`serve-mode update\` to install."
+	else
+		print "serve-mode v${cur} is up to date."
+	fi
+}
+
+perform_update() {
+	local force_install=0
+	[[ ${1:-} == --force ]] && force_install=1
+	mkdir -p "${LOG:h}" "$STATE_DIR"
+	local info=$(check_update_json 1)
+	local err=$(jq -r '.error // empty' <<< "$info")
+	if [[ -n $err ]]; then
+		print -u2 "serve-mode update: could not check GitHub Releases ($err)"
+		return 1
+	fi
+	local cur=$(jq -r '.current' <<< "$info")
+	local latest=$(jq -r '.latest' <<< "$info")
+	local tag=$(jq -r '.tag' <<< "$info")
+	local avail=$(jq -r '.update_available' <<< "$info")
+	local asset_url=$(jq -r '.asset_url // empty' <<< "$info")
+	local asset_name=$(jq -r '.asset_name // empty' <<< "$info")
+	local sums_url=$(jq -r '.sums_url // empty' <<< "$info")
+
+	if [[ $avail != true && $force_install -eq 0 ]]; then
+		print "serve-mode v${cur} is already up to date."
+		return 0
+	fi
+
+	# If installed from a git clone, update via git pull + make install when the worktree is clean.
+	local repo_root="${0:A:h:h}"
+	if [[ -d "$repo_root/.git" ]]; then
+		if [[ -n $(git -C "$repo_root" status --porcelain 2>/dev/null) ]]; then
+			print -u2 "serve-mode update: git checkout at $repo_root has uncommitted changes; commit/stash first or install via install.sh"
+			return 1
+		fi
+		log "serve-mode update (git): pulling $repo_root to $tag"
+		git -C "$repo_root" pull --ff-only >>"$LOG" 2>&1 || { print -u2 "serve-mode update: git pull failed; see $LOG"; return 1; }
+		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+			/usr/bin/make -C "$repo_root" install </dev/null >>"$LOG" 2>&1 &!
+		print "Updated Serve Mode from v${cur} to v${latest} (restarting tray app)..."
+		return 0
+	fi
+
+	[[ -n $asset_url && -n $asset_name ]] || { print -u2 "serve-mode update: no arm64 release archive found for $tag"; return 1; }
+	local tmp=$(mktemp -d)
+	log "serve-mode update: downloading $asset_name ($tag)"
+	if ! curl -fsSL "$asset_url" -o "$tmp/$asset_name" 2>>"$LOG"; then
+		rm -rf "$tmp"
+		print -u2 "serve-mode update: download failed; see $LOG"
+		return 1
+	fi
+	if [[ -n $sums_url ]]; then
+		curl -fsSL "$sums_url" -o "$tmp/SHA256SUMS.txt" 2>>"$LOG" || { rm -rf "$tmp"; print -u2 "serve-mode update: checksum download failed"; return 1; }
+		if ! (cd "$tmp" && shasum -a 256 -c SHA256SUMS.txt >/dev/null 2>>"$LOG"); then
+			rm -rf "$tmp"
+			log "serve-mode update: SHA-256 verification failed for $asset_name"
+			print -u2 "serve-mode update: SHA-256 verification failed!"
+			return 1
+		fi
+	fi
+	if ! tar -xzf "$tmp/$asset_name" -C "$tmp" 2>>"$LOG" || [[ ! -d "$tmp/ServeMode.app" ]]; then
+		rm -rf "$tmp"
+		print -u2 "serve-mode update: failed to extract ServeMode.app"
+		return 1
+	fi
+	xattr -dr com.apple.quarantine "$tmp/ServeMode.app" 2>/dev/null || true
+
+	# Perform the app swap and LaunchAgent restart in a detached session so killing ServeMode
+	# never interrupts the swap (running LLM servers are left untouched).
+	log "serve-mode update: installing ServeMode $tag into $HOME/Applications/ServeMode.app"
+	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+		/bin/zsh -c '
+			tmp=$1; app="$HOME/Applications/ServeMode.app"; bin="$HOME/.local/bin"
+			label="com.veedy.serve-mode-tray"; agent="$HOME/Library/LaunchAgents/$label.plist"; dom="gui/$UID"
+			launchctl bootout "$dom/$label" 2>/dev/null || true
+			pkill -x ServeMode 2>/dev/null || true
+			sleep 0.5
+			mkdir -p "$HOME/Applications" "$bin" "$HOME/Library/LaunchAgents"
+			rm -rf "$app"
+			mv "$tmp/ServeMode.app" "$app"
+			ln -sf "$app/Contents/Resources/bin/serve-mode" "$bin/serve-mode"
+			ln -sf "$app/Contents/Resources/bin/serve-mode-router" "$bin/serve-mode-router"
+			[[ -f "$app/Contents/Resources/$label.plist" ]] && sed "s|@APP@|$app|" "$app/Contents/Resources/$label.plist" > "$agent"
+			launchctl bootstrap "$dom" "$agent" 2>/dev/null || true
+			rm -rf "$tmp"
+		' _ "$tmp" </dev/null >>"$LOG" 2>&1 &!
+	print "Updated Serve Mode from v${cur} to v${latest} (restarting tray app)..."
+	return 0
+}
+
 # show_status as one JSON object; heavy_jobs as [{pid, gib, command}].
 status_json() {
 	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false omlx_run=false omlx_ans=false dual_active=false
 	local mb=($(mem_breakdown)) pressure=$(mem_pressure_level) eng_mem=$(engine_mem_json) metal_mb=$(metal_limit_mb) empty_obj='{}'
 	local installed_eng=$(installed_engines_json) eng_ports=$(engine_ports_json)
+	local sm_ver=$(serve_mode_version) auto_upd=$(auto_update_enabled)
 	local catalog_json=$(models_catalog_json)
 	local avail_models=$(jq -c '.available // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
 	local sel_models=$(jq -c '.selected // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
@@ -1652,8 +1897,9 @@ status_json() {
 		--argjson wired "${mb[3]:-0}" --argjson apps "${mb[4]:-0}" \
 		--argjson comp "${mb[5]:-0}" --argjson cached "${mb[6]:-0}" \
 		--argjson metal_mb "${metal_mb:-0}" \
+		--arg sm_ver "$sm_ver" --argjson auto_upd "$auto_upd" \
 		--arg pressure "$pressure" --argjson heavy $HEAVY_GIB '
-		{mode: $mode, darkbloom_running: $db, darkbloom_loaded_models: $loaded, mlx_answering: $mlx,
+		{version: $sm_ver, auto_update: $auto_upd, mode: $mode, darkbloom_running: $db, darkbloom_loaded_models: $loaded, mlx_answering: $mlx,
 		 tensorfold_running: $tf_run, tensorfold_serving: $tf_srv,
 		 sushi_running: $sushi_run, sushi_answering: $sushi_ans,
 		 omlx_running: $omlx_run, omlx_answering: $omlx_ans,
@@ -1671,7 +1917,7 @@ status_json() {
 			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
 }
 
-usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | status [--json] | clean [--deep]"; exit 2; }
+usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
 	serve|darkbloom|mlx|tensorfold|sushi|omlx|dual|*,*)
@@ -1782,6 +2028,33 @@ case ${1:-} in
 	metal-limit)
 		[[ $# -le 2 ]] || usage
 		trim_log; set_metal_limit "${2:-}"
+		;;
+	version|--version|-v)
+		print "serve-mode v$(serve_mode_version)"
+		;;
+	check-update)
+		shift
+		cu_json=0; cu_force=0
+		for arg in "$@"; do
+			case $arg in
+				--json) cu_json=1 ;;
+				--force) cu_force=1 ;;
+				*) usage ;;
+			esac
+		done
+		if (( cu_json )); then
+			check_update_json "$cu_force"
+		else
+			show_check_update "$cu_force"
+		fi
+		;;
+	update)
+		[[ -z ${2:-} || $2 == --force ]] || usage
+		trim_log; perform_update "${2:-}"
+		;;
+	auto-update)
+		[[ $# -le 2 ]] || usage
+		set_auto_update "${2:-status}"
 		;;
 	status)
 		case ${2:-} in

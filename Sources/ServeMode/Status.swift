@@ -120,7 +120,23 @@ struct CleanResult: Equatable {
 	}
 }
 
+struct UpdateInfo: Decodable, Equatable {
+	let current: String
+	let latest: String
+	let tag: String
+	let update_available: Bool
+	let url: String
+	let asset_url: String
+	let asset_name: String
+	let sums_url: String
+	let notes: String
+	let checked_at: Int
+	let error: String?
+}
+
 struct Status: Decodable, Equatable {
+	let version: String?
+	let auto_update: Bool?
 	let mode: String
 	let darkbloom_running: Bool
 	let darkbloom_loaded_models: [String]

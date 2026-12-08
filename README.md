@@ -33,7 +33,15 @@
 
 ## Install
 
-Requires Apple silicon, macOS 15+, Xcode Command Line Tools (`swiftc`, `python3`), and `jq`.
+Requires Apple silicon (arm64), macOS 15+, and `jq` (installed automatically via Homebrew if missing).
+
+**Quick install (prebuilt release, no Xcode needed):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ve3dy/serve-mode/main/install.sh | bash
+```
+
+**Or build from source:**
 
 ```sh
 git clone https://github.com/ve3dy/serve-mode.git ~/Projects/serve-mode
@@ -56,13 +64,16 @@ serve-mode clean [--deep]                     # free idle daemons, volatile cach
 serve-mode procs                              # list apps, servers & jobs by RAM
 serve-mode stop | stop-engine <engine>        # stop all or one engine
 serve-mode status [--json]                    # live status & memory breakdown
+serve-mode check-update | update              # check or install verified GitHub releases
+serve-mode auto-update [on | off | status]    # toggle automatic background updates
 ```
 
 ## Develop
 
 ```sh
-make test        # syntax check + job-detection test
+make test        # syntax checks + job-detection test
 make install     # build and install ~/Applications/ServeMode.app
+make release     # build dist/ServeMode-v<VERSION>-arm64.tar.gz + SHA256SUMS.txt
 make uninstall   # remove app and login agent
 ```
 
