@@ -147,9 +147,7 @@ struct PanelView: View {
 						enabled: idle && status != nil,
 						onToggleEngine: { controller.toggleEngine(engine) },
 						onToggleExpand: {
-							withAnimation(.easeOut(duration: 0.16)) {
-								expandedEngine = (expandedEngine == engine) ? nil : engine
-							}
+							expandedEngine = (expandedEngine == engine) ? nil : engine
 						},
 						onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
 					)
@@ -166,7 +164,6 @@ struct PanelView: View {
 				)
 				.padding(.horizontal, 8)
 				.padding(.top, 8)
-				.transition(.opacity.combined(with: .move(edge: .top)))
 			}
 
 			PanelDivider()

@@ -16,6 +16,11 @@ final class Controller: ObservableObject {
 	@Published private(set) var selectedModels: [EngineID: [String]] = [:]
 	@Published private(set) var modelsDirty = false
 	@Published var keepAppsOnApply = true
+	/// Per-engine generation + timestamp protecting model clicks from in-flight stale `status` polls.
+	private var modelSaveGeneration: [EngineID: Int] = [:]
+	private var modelSaveInFlight: Set<EngineID> = []
+	private var modelSaveQueued: [EngineID: [String]] = [:]
+	private var lastModelMutationAt: [EngineID: Date] = [:]
 
 	// Metal limit draft state (explicit Apply / Auto; zero snap-back on poll).
 	@Published private(set) var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
@@ -56,18 +61,19 @@ final class Controller: ObservableObject {
 	func refresh() {
 		guard !refreshing else { return }
 		refreshing = true
+		let startedAt = Date()
 		ServeModeScript.status { status, error in
 			self.refreshing = false
 			if let status {
 				self.status = status
-				self.syncFromStatus(status)
+				self.syncFromStatus(status, fetchedAt: startedAt)
 			}
 			self.statusError = error
 			self.onChange()
 		}
 	}
 
-	private func syncFromStatus(_ status: Status) {
+	private func syncFromStatus(_ status: Status, fetchedAt: Date) {
 		if let opt = optimisticMetalMB, status.metal_wired_limit_mb == opt {
 			optimisticMetalMB = nil
 		}
@@ -80,8 +86,12 @@ final class Controller: ObservableObject {
 			keepAppsOnApply = est < 185
 		}
 		if !modelsDirty {
-			var map: [EngineID: [String]] = [:]
+			var map = selectedModels
 			for eng in EngineID.allCases {
+				// Never clobber an engine whose model selection was mutated after this poll began
+				// or still has a write in flight / queued.
+				if modelSaveInFlight.contains(eng) || modelSaveQueued[eng] != nil { continue }
+				if let mutatedAt = lastModelMutationAt[eng], fetchedAt <= mutatedAt { continue }
 				map[eng] = status.selectedModels(for: eng)
 			}
 			selectedModels = map
@@ -106,6 +116,17 @@ final class Controller: ObservableObject {
 			selectedEngines.remove(engine)
 		} else {
 			selectedEngines.insert(engine)
+			// If the user previously unchecked all models on this engine, re-enable its default model(s).
+			if (selectedModels[engine] ?? []).isEmpty, let s = status {
+				let defaults = s.selectedModels(for: engine).isEmpty
+					? (engine.supportsMultiModel ? s.availableModels(for: engine).map(\.id) : s.availableModels(for: engine).prefix(1).map(\.id))
+					: s.selectedModels(for: engine)
+				if !defaults.isEmpty {
+					selectedModels[engine] = defaults
+					lastModelMutationAt[engine] = Date()
+					enqueueModelSave(engine: engine, models: defaults)
+				}
+			}
 		}
 		selectionDirty = (selectedEngines != (status?.runningEngines ?? []))
 		// Default to keeping apps for lighter combos (< 185 GB), quitting apps for giant ~200 GB engines.
@@ -120,8 +141,7 @@ final class Controller: ObservableObject {
 		var current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
 		if engine.supportsMultiModel {
 			if let idx = current.firstIndex(of: modelID) {
-				// Keep at least one model selected for Darkbloom.
-				if current.count > 1 { current.remove(at: idx) }
+				current.remove(at: idx)
 			} else {
 				current.append(modelID)
 			}
@@ -129,13 +149,48 @@ final class Controller: ObservableObject {
 			current = [modelID]
 		}
 		selectedModels[engine] = current
-		// Persist immediately so CLI & next launch remember the choice.
-		ServeModeScript.setModels(engine: engine, models: current) { _ in }
-		// If this engine is currently running (or selected), mark dirty so user can click Apply to reload/switch.
+		lastModelMutationAt[engine] = Date()
+
+		// If all models were unchecked on a multi-model engine, unselect that engine too.
+		if current.isEmpty && selectedEngines.contains(engine) {
+			selectedEngines.remove(engine)
+			selectionDirty = (selectedEngines != (status?.runningEngines ?? []))
+		}
+
+		// Serialize writes per engine so rapid multi-clicks never race on selected-models.json
+		// and background `status` polls can never revert an in-flight checkbox click.
+		if !current.isEmpty {
+			enqueueModelSave(engine: engine, models: current)
+		}
+
 		if status?.isRunning(engine) == true {
 			modelsDirty = true
 		}
-		onChange()
+		onDraftChange()
+	}
+
+	private func enqueueModelSave(engine: EngineID, models: [String]) {
+		let gen = (modelSaveGeneration[engine] ?? 0) + 1
+		modelSaveGeneration[engine] = gen
+		if modelSaveInFlight.contains(engine) {
+			modelSaveQueued[engine] = models
+			return
+		}
+		runModelSave(engine: engine, models: models, generation: gen)
+	}
+
+	private func runModelSave(engine: EngineID, models: [String], generation: Int) {
+		modelSaveInFlight.insert(engine)
+		ServeModeScript.setModels(engine: engine, models: models) { [weak self] _ in
+			guard let self else { return }
+			if let queued = self.modelSaveQueued.removeValue(forKey: engine) {
+				let nextGen = self.modelSaveGeneration[engine] ?? generation
+				self.runModelSave(engine: engine, models: queued, generation: nextGen)
+				return
+			}
+			self.lastModelMutationAt[engine] = Date()
+			self.modelSaveInFlight.remove(engine)
+		}
 	}
 
 	func setKeepApps(_ keep: Bool) {
@@ -146,7 +201,7 @@ final class Controller: ObservableObject {
 	func resetSelection() {
 		selectionDirty = false
 		modelsDirty = false
-		if let s = status { syncFromStatus(s) }
+		if let s = status { syncFromStatus(s, fetchedAt: Date()) }
 		onChange()
 	}
 
