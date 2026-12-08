@@ -29,7 +29,7 @@ jobs compete for RAM, gives you a live Metal working-set limit slider, and inclu
 | **Per-Runner Model Picker** | Expand any runner row (`⌄`) to choose which model(s) it loads — multi-select for Darkbloom (applied live via `darkbloom switch` / `start`) and single-model picker for Sushi (`--model`), TensorFold (`INKLING_MODEL`), oMLX, and MLX-Serve, with resident weight sizes shown. |
 | **Keep Apps or Quit Apps (`--keep-apps`)** | Toggle **Keep apps** directly in the Apply bar (defaults ON for lighter selections, OFF for ~200 GB models) — no surprise quit-app popups. |
 | **Memory & Processes manager** | Native task-manager window grouping GUI apps by bundle (summing all renderer/helper processes), LLM servers, and background jobs. Filter by category or search, quit individual apps (restorable via Reopen Apps), stop/force-kill PIDs, stop a single LLM engine, or run **Deep Clean**. |
-| **Metal Working Set Limit slider** | Lag-free slider for `sysctl iogpu.wired_limit_mb` with explicit **Apply**, **Reset**, and always-visible **Auto** buttons, vertical cap tick on the memory bar, quick presets (`192G`, `224G`, `244G`, `Auto`), OS reserve readout, safe bounds, and reboot persistence via `restore`. |
+| **Metal Working Set Limit slider** | Lag-free native slider for `sysctl iogpu.wired_limit_mb` with explicit **Apply** and always-visible **Auto** buttons (closing the popover or window automatically resets unsaved drags), vertical cap tick on the memory bar, quick presets (`192G`, `224G`, `244G`, `Auto`), OS reserve readout, safe bounds, and reboot persistence via `restore`. |
 | **Guards against memory fights** | Any background job holding 4 GB or more blocks serving. You see the list and choose to stop them; their commands are saved for resuming. |
 | **Stop Servers (Free GPU)** | Stops every engine and purges the file cache without quitting any app, so ComfyUI or another GPU job gets the whole machine. |
 | **Restore after reboot** | At launch, re-applies any saved Metal wired limit and brings back the last selected engine(s) once per boot in the background without quitting your apps. |
@@ -180,7 +180,8 @@ Engine logs go next to the main one: `tensorfold-inkling.log`, `sushi.log`, and 
 bin/serve-mode              the script: every CLI, dual co-serve, process & Metal limit action
 Sources/ServeMode/
   main.swift                app entry: status refresh timer, restore at launch
-  StatusPanel.swift         menu-bar icon, popover, dual toggle, segmented memory & Metal slider
+  Theme.swift               shared Operate-mode tokens, icons, segmented memory bar, SmoothSlider
+  StatusPanel.swift         menu-bar icon, popover, multi-select runners, model drawers, Metal slider
   ProcessManagerWindow.swift  Memory & Processes task-manager window and Metal limit presets
   Controller.swift          state and actions (runs the script off the main thread)
   Status.swift              `status --json` & `procs --json` models, MetalLimit helpers, GB formatting

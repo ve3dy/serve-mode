@@ -197,6 +197,22 @@ final class Controller: ObservableObject {
 		onDraftChange()
 	}
 
+	/// Resets any unsaved slider drags and unapplied engine toggles when the tray popover closes.
+	func discardUnsavedDrafts() {
+		var changed = false
+		if metalDraftDirty {
+			metalDraftDirty = false
+			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
+			changed = true
+		}
+		if selectionDirty {
+			selectionDirty = false
+			if let s = status { selectedEngines = s.runningEngines }
+			changed = true
+		}
+		if changed { onDraftChange() }
+	}
+
 	func applyMetalDraft(done: ((Bool) -> Void)? = nil) {
 		let targetGiB = Int(metalDraftGiB.rounded())
 		applyMetalLimit(gib: targetGiB, done: done)

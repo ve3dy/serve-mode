@@ -1,5 +1,5 @@
-// Menu-bar popover: multi-select LLM runners with inline model selection, segmented memory bar,
-// lag-free Metal Working Set Limit slider with Apply/Auto buttons, and quick RAM/process actions.
+// Menu-bar popover: Operate-mode macOS utility for multi-select LLM co-serving,
+// inline per-runner model picking, unified memory & Metal working-set control, and RAM cleanup.
 import AppKit
 import SwiftUI
 
@@ -85,31 +85,19 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 
 	func popoverDidClose(_ notification: Notification) {
 		statusItem.button?.highlight(false)
+		controller.discardUnsavedDrafts()
 	}
 
 	private func perform(_ action: PanelAction) {
+		popover.performClose(nil)
 		switch action {
-		case .applySelection:
-			popover.performClose(nil)
-			controller.applySelection()
-		case .stopServers:
-			popover.performClose(nil)
-			controller.stopServers()
-		case .reopenApps:
-			popover.performClose(nil)
-			controller.turnOff()
-		case .cleanRAM:
-			popover.performClose(nil)
-			controller.cleanRAM(deep: false)
-		case .openProcessManager:
-			popover.performClose(nil)
-			controller.openProcessManager()
-		case .openLog:
-			popover.performClose(nil)
-			controller.openLog()
-		case .quit:
-			popover.performClose(nil)
-			NSApp.terminate(nil)
+		case .applySelection: controller.applySelection()
+		case .stopServers: controller.stopServers()
+		case .reopenApps: controller.turnOff()
+		case .cleanRAM: controller.cleanRAM(deep: false)
+		case .openProcessManager: controller.openProcessManager()
+		case .openLog: controller.openLog()
+		case .quit: NSApp.terminate(nil)
 		}
 	}
 }
@@ -128,35 +116,47 @@ struct PanelView: View {
 	var body: some View {
 		let status = controller.status
 		let idle = controller.busy == nil
+
 		VStack(alignment: .leading, spacing: 0) {
 			header(status: status)
+
 			if let error = controller.statusError {
-				Label(error.split(separator: "\n").first.map(String.init) ?? error, systemImage: "exclamationmark.triangle")
-					.font(.system(size: 11))
-					.foregroundStyle(.secondary)
-					.lineLimit(2)
-					.padding(.horizontal, 10)
-					.padding(.bottom, 6)
-					.help(error)
+				HStack(alignment: .top, spacing: 6) {
+					Image(systemName: "exclamationmark.triangle.fill")
+						.font(.system(size: 10))
+						.foregroundStyle(UI.warn)
+						.padding(.top, 1)
+					Text(error.split(separator: "\n").first.map(String.init) ?? error)
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+						.lineLimit(2)
+				}
+				.padding(.horizontal, UI.insetX)
+				.padding(.bottom, 8)
+				.help(error)
 			}
 
-			ForEach(EngineID.allCases) { engine in
-				RunnerRow(
-					engine: engine,
-					status: status,
-					selected: controller.selectedEngines.contains(engine),
-					selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
-					expanded: expandedEngine == engine,
-					enabled: idle && status != nil,
-					onToggleEngine: { controller.toggleEngine(engine) },
-					onToggleExpand: {
-						withAnimation(.easeInOut(duration: 0.14)) {
-							expandedEngine = (expandedEngine == engine) ? nil : engine
-						}
-					},
-					onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
-				)
+			// Zone 1: Multi-select runners + inline model drawers
+			VStack(spacing: 2) {
+				ForEach(EngineID.allCases) { engine in
+					RunnerRow(
+						engine: engine,
+						status: status,
+						selected: controller.selectedEngines.contains(engine),
+						selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
+						expanded: expandedEngine == engine,
+						enabled: idle && status != nil,
+						onToggleEngine: { controller.toggleEngine(engine) },
+						onToggleExpand: {
+							withAnimation(.easeOut(duration: 0.16)) {
+								expandedEngine = (expandedEngine == engine) ? nil : engine
+							}
+						},
+						onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
+					)
+				}
 			}
+			.padding(.horizontal, 6)
 
 			if controller.hasPendingRunnerChanges {
 				ApplySelectionBar(
@@ -165,75 +165,111 @@ struct PanelView: View {
 					onApply: { perform(.applySelection) },
 					onReset: { controller.resetSelection() }
 				)
-				.padding(.top, 4)
+				.padding(.horizontal, 8)
+				.padding(.top, 8)
+				.transition(.opacity.combined(with: .move(edge: .top)))
 			}
 
 			PanelDivider()
+
+			// Zone 2: Router, Unified Memory, and Metal Working Set Limit
 			if let status {
 				RouterStatusRow(status: status)
-				MemoryGauge(status: status, controller: controller)
+				MemoryTelemetryBlock(status: status, controller: controller)
 			}
+
 			PanelDivider()
 
-			ActionRow(title: "Memory & Processes…", symbol: "list.bullet.rectangle.portrait",
-			          detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\(plural($0.heavy_jobs.count, "heavy"))" } ?? nil,
-			          enabled: true) { perform(.openProcessManager) }
-				.help("Inspect RAM usage by app, job and server, selectively quit/stop items, or run Deep Clean.")
-			ActionRow(title: "Clean RAM", glyph: AnyView(BroomGlyph()),
-			          detail: controller.lastClean?.shortSummary, enabled: idle) { perform(.cleanRAM) }
-				.help("Stops idle Apple daemons, trims volatile app caches (when safe), and purges file cache. Reports active RAM freed and file cache purged separately.")
-			if status?.anyServerRunning == true {
-				ActionRow(title: "Stop Servers (Free GPU)", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
-					.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM.")
+			// Zone 3: Memory & utility actions
+			VStack(spacing: 1) {
+				ActionRow(
+					title: "Memory & Processes…",
+					symbol: "macwindow.on.rectangle",
+					detail: status.map { $0.heavy_jobs.isEmpty ? nil : "\(plural($0.heavy_jobs.count, "heavy"))" } ?? nil,
+					detailTint: (status?.heavy_jobs.isEmpty == false) ? UI.warn : nil,
+					enabled: true
+				) { perform(.openProcessManager) }
+					.help("Inspect grouped apps, jobs, and servers; stop selectively or run Deep Clean.")
+
+				ActionRow(
+					title: "Clean RAM",
+					glyph: AnyView(BroomGlyph()),
+					detail: controller.lastClean?.shortSummary,
+					enabled: idle
+				) { perform(.cleanRAM) }
+					.help("Stops idle Apple daemons, trims volatile app caches (when safe), and purges file cache. Reports active RAM and cache separately.")
+
+				if status?.anyServerRunning == true {
+					ActionRow(title: "Stop Servers", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
+						.help("Stops all local LLM servers and purges file cache so ComfyUI or other GPU jobs get full RAM.")
+				}
+
+				if (status?.closedAppsCount ?? 0) > 0 {
+					let n = status?.closedAppsCount ?? 0
+					ActionRow(title: "Reopen Apps (\(n))", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
+						.help("Reopens the \(plural(n, "app")) Serve Mode closed. Running servers keep serving.")
+				} else if let s = status, s.mode != "off" && !s.anyServerRunning {
+					ActionRow(title: "Clear Saved Mode", symbol: "xmark.circle", enabled: idle) { perform(.reopenApps) }
+						.help("Clears the saved boot-restore mode.")
+				}
+
+				ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
 			}
-			if (status?.closedAppsCount ?? 0) > 0 {
-				let n = status?.closedAppsCount ?? 0
-				ActionRow(title: "Reopen Apps (\(n))", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
-					.help("Ends serve mode and reopens the \(plural(n, "app")) it closed. Running servers keep serving.")
-			} else if let s = status, s.mode != "off" {
-				ActionRow(title: "Exit Serve Mode", symbol: "arrow.uturn.backward", enabled: idle) { perform(.reopenApps) }
-					.help("Clears the saved serve mode state. Running servers keep serving.")
-			}
-			ActionRow(title: "View Log", symbol: "doc.text", enabled: true) { perform(.openLog) }
+			.padding(.horizontal, 6)
+
 			PanelDivider()
-			ActionRow(title: "Quit Serve Mode", symbol: "power", enabled: true) { perform(.quit) }
+
+			ActionRow(title: "Quit Serve Mode", symbol: "power", subtle: true, enabled: true) { perform(.quit) }
+				.padding(.horizontal, 6)
 		}
-		.padding(6)
-		.frame(width: 318)
+		.padding(.vertical, 8)
+		.frame(width: UI.panelWidth)
 		.fixedSize(horizontal: false, vertical: true)
+		.onDisappear { expandedEngine = nil }
 	}
 
 	private func header(status: Status?) -> some View {
-		HStack(spacing: 8) {
+		let running = status.map { s in EngineID.allCases.filter { s.isRunning($0) } } ?? []
+		return HStack(spacing: 8) {
 			Text("Serve Mode")
 				.font(.system(size: 13, weight: .semibold))
 			Spacer(minLength: 8)
 			if let busy = controller.busy {
-				ProgressView().controlSize(.mini)
-				Text(busy)
+				HStack(spacing: 5) {
+					ProgressView().controlSize(.mini)
+					Text(busy).font(.system(size: 11)).foregroundStyle(.secondary)
+				}
 			} else {
-				Text(headerState(status: status))
+				HStack(spacing: 5) {
+					if !running.isEmpty {
+						Circle().fill(UI.ok).frame(width: 6, height: 6)
+					}
+					Text(headerState(running: running, hasStatus: status != nil))
+						.font(.system(size: 11, weight: running.isEmpty ? .regular : .medium))
+						.foregroundStyle(running.isEmpty ? .secondary : .primary)
+				}
+				.padding(.horizontal, 7)
+				.padding(.vertical, 2)
+				.background(
+					Capsule().fill(running.isEmpty ? Color.clear : UI.ok.opacity(0.14))
+				)
 			}
 		}
-		.font(.system(size: 11))
-		.foregroundStyle(.secondary)
-		.padding(.horizontal, 10)
-		.padding(.top, 6)
+		.padding(.horizontal, UI.insetX)
+		.padding(.top, 2)
 		.padding(.bottom, 8)
 	}
 
-	private func headerState(status: Status?) -> String {
-		guard let s = status else { return "Checking…" }
-		let running = EngineID.allCases.filter { s.isRunning($0) }
-		if running.isEmpty {
-			return s.mode == "off" ? "Idle" : "Saved · stopped"
-		}
-		if running.count == 1 { return "Serving · \(running[0].displayName)" }
-		return "Co-serving · \(running.count) engines"
+	private func headerState(running: [EngineID], hasStatus: Bool) -> String {
+		guard hasStatus else { return "Checking…" }
+		if running.isEmpty { return "Idle" }
+		if running.count == 1 { return running[0].displayName }
+		return "Co-serving · \(running.count)"
 	}
 }
 
-/// A multi-selectable LLM runner row with live status, RAM footprint, and an inline model picker.
+// MARK: Multi-select runner row + inline model drawer
+
 private struct RunnerRow: View {
 	let engine: EngineID
 	let status: Status?
@@ -245,6 +281,7 @@ private struct RunnerRow: View {
 	let onToggleExpand: () -> Void
 	let onToggleModel: (String) -> Void
 	@State private var hovered = false
+	@State private var chevronHovered = false
 
 	private var running: Bool { status?.isRunning(engine) == true }
 	private var answering: Bool { status?.isAnswering(engine) == true }
@@ -254,21 +291,27 @@ private struct RunnerRow: View {
 		VStack(alignment: .leading, spacing: 0) {
 			HStack(spacing: 8) {
 				Button(action: onToggleEngine) {
-					HStack(spacing: 9) {
-						engineIcon(engine).frame(width: 28, height: 28)
-						VStack(alignment: .leading, spacing: 1) {
+					HStack(spacing: 10) {
+						EngineBadgeIcon(engine: engine)
+							.frame(width: 28, height: 28)
+
+						VStack(alignment: .leading, spacing: 1.5) {
+							Text(engine.displayName)
+								.font(.system(size: 13, weight: .medium))
+								.foregroundStyle(.primary)
+
 							HStack(spacing: 5) {
-								Text(engine.displayName).font(.system(size: 13, weight: .medium))
 								if running {
 									Circle()
-										.fill(answering ? Color.green : Color.orange)
-										.frame(width: 6, height: 6)
+										.fill(answering ? UI.ok : UI.warn)
+										.frame(width: 5.5, height: 5.5)
 								}
+								Text(subtitleText)
+									.font(.system(size: 11))
+									.foregroundStyle(running ? Color.primary.opacity(0.78) : Color.secondary)
+									.lineLimit(1)
+									.monospacedDigit()
 							}
-							Text(subtitleText)
-								.font(.system(size: 11))
-								.foregroundStyle(.secondary)
-								.lineLimit(1)
 						}
 						Spacer(minLength: 4)
 					}
@@ -279,77 +322,61 @@ private struct RunnerRow: View {
 
 				if !avail.isEmpty {
 					Button(action: onToggleExpand) {
-						Image(systemName: expanded ? "chevron.up" : "chevron.down")
+						Image(systemName: "chevron.down")
 							.font(.system(size: 10, weight: .semibold))
-							.foregroundStyle(.secondary)
+							.foregroundStyle(expanded ? Color.primary : Color.secondary)
+							.rotationEffect(.degrees(expanded ? 180 : 0))
 							.frame(width: 22, height: 22)
 							.background(
-								RoundedRectangle(cornerRadius: 5)
-									.fill(Color.primary.opacity(expanded ? 0.1 : 0.04))
+								Circle().fill(Color.primary.opacity(expanded || chevronHovered ? 0.10 : 0))
 							)
 					}
 					.buttonStyle(.plain)
+					.onHover { chevronHovered = $0 }
 					.help("Choose model\(engine.supportsMultiModel ? "s" : "") for \(engine.displayName)")
 				}
 
 				Button(action: onToggleEngine) {
-					Image(systemName: selected ? "checkmark.square.fill" : "square")
-						.font(.system(size: 15))
-						.foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.65))
+					Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+						.font(.system(size: 16, weight: selected ? .regular : .light))
+						.foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.45))
+						.frame(width: 20, height: 20)
 				}
 				.buttonStyle(.plain)
 				.disabled(!enabled)
-				.help(selected ? "Uncheck to exclude \(engine.displayName)" : "Check to include \(engine.displayName) (multi-select supported)")
+				.help(selected ? "Unselect \(engine.displayName)" : "Select \(engine.displayName) (multi-select supported)")
 			}
-			.padding(.leading, 5)
-			.padding(.trailing, 8)
-			.padding(.vertical, 4)
+			.padding(.horizontal, 6)
+			.padding(.vertical, 5)
 			.background(
-				RoundedRectangle(cornerRadius: 8, style: .continuous)
-					.fill(Color.primary.opacity(selected ? 0.07 : (hovered && enabled ? 0.05 : 0)))
+				RoundedRectangle(cornerRadius: UI.rowRadius, style: .continuous)
+					.fill(Color.primary.opacity(selected ? 0.08 : (hovered && enabled ? 0.05 : 0)))
 			)
 			.opacity(enabled ? 1 : 0.45)
 			.onHover { hovered = $0 }
 
 			if expanded && !avail.isEmpty {
-				VStack(alignment: .leading, spacing: 2) {
-					ForEach(avail) { item in
-						let isPicked = selectedModels.contains(item.id)
-						Button { onToggleModel(item.id) } label: {
-							HStack(spacing: 6) {
-								Image(systemName: engine.supportsMultiModel
-									? (isPicked ? "checkmark.circle.fill" : "circle")
-									: (isPicked ? "largecircle.fill.circle" : "circle"))
-									.font(.system(size: 11))
-									.foregroundStyle(isPicked ? Color.accentColor : Color.secondary)
-								Text(item.name)
-									.font(.system(size: 11))
-									.foregroundStyle(isPicked ? .primary : .secondary)
-									.lineLimit(1)
-								Spacer(minLength: 4)
-								if item.size_gib > 0 {
-									Text("\(Int(item.size_gib.rounded())) GB")
-										.font(.system(size: 10))
-										.foregroundStyle(.tertiary)
-										.monospacedDigit()
-								}
-							}
-							.padding(.horizontal, 8)
-							.padding(.vertical, 3)
-							.contentShape(Rectangle())
-							.background(
-								RoundedRectangle(cornerRadius: 5)
-									.fill(isPicked ? Color.accentColor.opacity(0.10) : Color.clear)
+				HStack(alignment: .top, spacing: 8) {
+					Rectangle()
+						.fill(Color.primary.opacity(0.14))
+						.frame(width: 1.5)
+						.padding(.vertical, 3)
+
+					VStack(alignment: .leading, spacing: 1) {
+						ForEach(avail) { item in
+							ModelOptionRow(
+								item: item,
+								picked: selectedModels.contains(item.id),
+								multi: engine.supportsMultiModel,
+								action: { onToggleModel(item.id) }
 							)
 						}
-						.buttonStyle(.plain)
-						.help(item.id)
 					}
 				}
-				.padding(.leading, 36)
-				.padding(.trailing, 8)
-				.padding(.top, 2)
-				.padding(.bottom, 4)
+				.padding(.leading, 20)
+				.padding(.trailing, 6)
+				.padding(.top, 3)
+				.padding(.bottom, 5)
 			}
 		}
 	}
@@ -366,25 +393,55 @@ private struct RunnerRow: View {
 		}
 		if running { return "Starting…" }
 		if !selectedModels.isEmpty {
-			if selectedModels.count == 1 { return "Stopped · \(shortModelName(selectedModels[0]))" }
-			return "Stopped · \(plural(selectedModels.count, "model"))"
+			if selectedModels.count == 1 { return shortModelName(selectedModels[0]) }
+			return "\(plural(selectedModels.count, "model")) ready"
 		}
 		return "Stopped"
 	}
+}
 
-	@ViewBuilder
-	private func engineIcon(_ eng: EngineID) -> some View {
-		switch eng {
-		case .darkbloom: DarkbloomIcon()
-		case .omlx: AppIcon(bundleID: "app.omlx", fallbackSymbol: "cpu")
-		case .sushi: SushiIcon()
-		case .tensorfold: AppIcon(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")
-		case .mlx: AppIcon(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")
+private struct ModelOptionRow: View {
+	let item: ModelInfo
+	let picked: Bool
+	let multi: Bool
+	let action: () -> Void
+	@State private var hovered = false
+
+	var body: some View {
+		Button(action: action) {
+			HStack(spacing: 7) {
+				Image(systemName: multi
+					? (picked ? "checkmark.circle.fill" : "circle")
+					: (picked ? "largecircle.fill.circle" : "circle"))
+					.font(.system(size: 11))
+					.foregroundStyle(picked ? Color.accentColor : Color.secondary.opacity(0.6))
+				Text(item.name)
+					.font(.system(size: 11, weight: picked ? .medium : .regular))
+					.foregroundStyle(picked ? .primary : .secondary)
+					.lineLimit(1)
+				Spacer(minLength: 6)
+				if item.size_gib > 0 {
+					Text("\(Int(item.size_gib.rounded())) GB")
+						.font(.system(size: 10))
+						.foregroundStyle(.tertiary)
+						.monospacedDigit()
+				}
+			}
+			.padding(.horizontal, 7)
+			.padding(.vertical, 3.5)
+			.contentShape(Rectangle())
+			.background(
+				RoundedRectangle(cornerRadius: 6, style: .continuous)
+					.fill(picked ? Color.accentColor.opacity(0.11) : (hovered ? Color.primary.opacity(0.05) : Color.clear))
+			)
 		}
+		.buttonStyle(.plain)
+		.onHover { hovered = $0 }
+		.help(item.id)
 	}
 }
 
-/// Appears when selected engines or models differ from live state: shows estimated RAM + Keep Apps + Apply.
+/// Appears cleanly when selected engines or models differ from live state.
 private struct ApplySelectionBar: View {
 	@ObservedObject var controller: Controller
 	let enabled: Bool
@@ -398,23 +455,23 @@ private struct ApplySelectionBar: View {
 		let overBudget = count > 0 && est > limit
 		let actionTitle: String = {
 			if count == 0 { return "Stop All" }
-			if count == 1, let only = controller.selectedEngines.first { return "Apply · \(only.displayName)" }
-			return "Co-serve (\(count))"
+			if count == 1, let only = controller.selectedEngines.first { return "Start \(only.displayName)" }
+			return "Co-serve \(count)"
 		}()
 
-		VStack(alignment: .leading, spacing: 6) {
+		VStack(alignment: .leading, spacing: 7) {
 			HStack(spacing: 6) {
 				if count > 0 {
 					Image(systemName: overBudget ? "exclamationmark.triangle.fill" : "memorychip")
 						.font(.system(size: 10))
-						.foregroundStyle(overBudget ? .orange : .secondary)
-					Text("Est. ~\(Int(est.rounded())) GB / \(Int(limit.rounded())) GB Metal")
-						.font(.system(size: 10.5, weight: overBudget ? .semibold : .regular))
-						.foregroundStyle(overBudget ? .orange : .secondary)
+						.foregroundStyle(overBudget ? UI.warn : .secondary)
+					Text("Est. ~\(Int(est.rounded())) of \(Int(limit.rounded())) GB Metal")
+						.font(.system(size: 11, weight: overBudget ? .semibold : .regular))
+						.foregroundStyle(overBudget ? UI.warn : .secondary)
 						.monospacedDigit()
 				} else {
-					Text("Will stop all running engines")
-						.font(.system(size: 10.5))
+					Text("Stops all running engines")
+						.font(.system(size: 11))
 						.foregroundStyle(.secondary)
 				}
 				Spacer(minLength: 4)
@@ -444,134 +501,269 @@ private struct ApplySelectionBar: View {
 		.padding(.horizontal, 10)
 		.padding(.vertical, 8)
 		.background(
-			RoundedRectangle(cornerRadius: 8, style: .continuous)
-				.fill(Color.accentColor.opacity(overBudget ? 0.08 : 0.10))
-				.overlay(
-					RoundedRectangle(cornerRadius: 8, style: .continuous)
-						.stroke(overBudget ? Color.orange.opacity(0.45) : Color.accentColor.opacity(0.25), lineWidth: 1)
-				)
+			RoundedRectangle(cornerRadius: UI.cardRadius, style: .continuous)
+				.fill(overBudget ? UI.warn.opacity(0.10) : Color.accentColor.opacity(0.09))
 		)
-		.padding(.horizontal, 4)
 	}
 }
 
-/// Cached app icons looked up once by bundle ID so LaunchServices is never queried on slider drags.
-private enum AppIconCache {
-	private static var icons: [String: NSImage] = [:]
-	private static var misses: Set<String> = []
+// MARK: Router + Unified Memory + Metal Working Set Limit
 
-	static func icon(for bundleID: String) -> NSImage? {
-		if let hit = icons[bundleID] { return hit }
-		if misses.contains(bundleID) { return nil }
-		if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-			let img = NSWorkspace.shared.icon(forFile: url.path)
-			icons[bundleID] = img
-			return img
+private struct RouterStatusRow: View {
+	let status: Status
+
+	private var label: String {
+		if let target = status.router_swapping_to, !target.isEmpty {
+			return "Swapping to \(target)…"
 		}
-		misses.insert(bundleID)
-		return nil
+		guard status.router_running == true else { return "Stopped" }
+		let inFlight = status.router_in_flight ?? 0
+		if inFlight > 0 { return "\(plural(inFlight, "request")) active" }
+		if status.runningEngines.count > 1 { return "Co-serving · \(status.runningEngines.count) active" }
+		return status.router_auto_swap == true ? "Auto-swap ready" : "Manual"
+	}
+
+	private var dotColor: Color {
+		if let target = status.router_swapping_to, !target.isEmpty { return UI.warn }
+		guard status.router_running == true else { return .secondary }
+		return (status.router_in_flight ?? 0) > 0 ? Color.accentColor : UI.ok
+	}
+
+	var body: some View {
+		HStack(spacing: 6) {
+			Circle().fill(dotColor).frame(width: 6, height: 6)
+			Text("Router :11230").font(.system(size: 11, weight: .medium))
+			Spacer(minLength: 8)
+			Text(label).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+		}
+		.padding(.horizontal, UI.insetX)
+		.padding(.bottom, 8)
+		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (dynamic budget co-serve + auto-swap)")
 	}
 }
 
-private struct AppIcon: View {
-	let bundleID: String
-	let fallbackSymbol: String
-	var body: some View {
-		if let img = AppIconCache.icon(for: bundleID) {
-			Image(nsImage: img)
-				.resizable()
-				.interpolation(.high)
-				.aspectRatio(contentMode: .fit)
-		} else {
-			Image(systemName: fallbackSymbol).font(.system(size: 15))
+private struct MemoryTelemetryBlock: View {
+	let status: Status
+	@ObservedObject var controller: Controller
+	private let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+
+	private var pressureColor: Color {
+		switch status.mem_pressure {
+		case "critical": return UI.danger
+		case "warn": return UI.warn
+		default: return .secondary
 		}
 	}
-}
 
-private struct SushiIcon: View {
 	var body: some View {
-		GeometryReader { geo in
-			let side = geo.size.width * 0.8
-			ZStack {
-				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
-					.fill(Color(red: 0.11, green: 0.12, blue: 0.15))
-					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
-				Circle()
-					.fill(Color.white)
-					.frame(width: side * 0.60, height: side * 0.60)
-				Circle()
-					.fill(Color(red: 0.96, green: 0.42, blue: 0.34))
-					.frame(width: side * 0.30, height: side * 0.30)
+		let wired = status.mem_wired_gib ?? 0
+		let apps = status.mem_apps_gib ?? max(0, status.mem_used_gib - wired)
+		let comp = status.mem_compressed_gib ?? 0
+		let cached = status.mem_cached_gib ?? 0
+		let previewMetal = controller.metalDraftDirty ? controller.metalDraftGiB : controller.effectiveMetalGiB
+
+		VStack(alignment: .leading, spacing: 6) {
+			HStack(alignment: .firstTextBaseline) {
+				Text("Memory")
+					.font(.system(size: 12, weight: .semibold))
+				if let p = status.mem_pressure, p != "normal" {
+					Text(p.capitalized)
+						.font(.system(size: 10, weight: .semibold))
+						.foregroundStyle(pressureColor)
+						.padding(.horizontal, 5)
+						.padding(.vertical, 1)
+						.background(Capsule().fill(pressureColor.opacity(0.15)))
+				}
+				Spacer()
+				HStack(spacing: 3) {
+					Text(formatGiB(status.mem_used_gib))
+						.font(.system(size: 11.5, weight: .medium))
+						.foregroundStyle(.primary)
+					Text("of \(formatGiB(total))")
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+				}
+				.monospacedDigit()
 			}
-			.frame(width: side, height: side)
-			.position(x: geo.size.width / 2, y: geo.size.height / 2)
-		}
-	}
-}
 
-private struct DarkbloomIcon: View {
-	var body: some View {
-		GeometryReader { geo in
-			let side = geo.size.width * 0.8
-			ZStack {
-				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
-					.fill(Color.white)
-					.shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
-				DarkbloomMark()
-					.fill(Color(red: 0x14 / 255, green: 0x56 / 255, blue: 1))
-					.frame(width: side * 0.5, height: side * 0.5 * 252.91 / 221.31)
+			SegmentedMemoryBar(
+				wired: wired,
+				apps: apps,
+				compressed: comp,
+				cached: cached,
+				total: total,
+				metalLimitGiB: previewMetal,
+				height: 6
+			)
+
+			HStack(spacing: 8) {
+				MiniDotStat(color: UI.memWired, text: "\(formatGiB(wired)) wired")
+				MiniDotStat(color: UI.memApps, text: "\(formatGiB(apps)) apps")
+				if cached >= 1 {
+					MiniDotStat(color: UI.memCache, text: "\(formatGiB(cached)) cache")
+				}
+				Spacer(minLength: 0)
 			}
-			.frame(width: side, height: side)
-			.position(x: geo.size.width / 2, y: geo.size.height / 2)
+			.lineLimit(1)
+			.minimumScaleFactor(0.9)
+
+			MetalLimitControl(controller: controller)
+				.padding(.top, 4)
+
+			if !status.heavy_jobs.isEmpty {
+				VStack(alignment: .leading, spacing: 3) {
+					ForEach(status.heavy_jobs, id: \.pid) { job in
+						HStack(spacing: 6) {
+							Image(systemName: "exclamationmark.triangle.fill")
+								.font(.system(size: 10))
+								.foregroundStyle(UI.warn)
+							Text(job.shortCommand).lineLimit(1)
+							Spacer(minLength: 8)
+							Text(formatGiB(job.gib)).monospacedDigit()
+						}
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+						.help("pid \(String(job.pid)): \(job.command)\nOpen Memory & Processes to stop individually.")
+					}
+				}
+				.padding(.top, 2)
+			}
+		}
+		.padding(.horizontal, UI.insetX)
+		.padding(.bottom, 2)
+	}
+}
+
+private struct MiniDotStat: View {
+	let color: Color
+	let text: String
+	var body: some View {
+		HStack(spacing: 4) {
+			Circle().fill(color).frame(width: 5.5, height: 5.5)
+			Text(text)
+				.font(.system(size: 10))
+				.foregroundStyle(.secondary)
+				.monospacedDigit()
 		}
 	}
 }
 
-private struct DarkbloomMark: Shape {
-	private static let polygons: [[(CGFloat, CGFloat)]] = [
-		[(126.46, 126.46), (94.85, 126.46), (94.85, 189.67), (63.22, 189.67), (63.22, 0), (0, 0),
-		 (0, 252.91), (63.22, 252.91), (63.22, 252.89), (94.85, 252.89), (94.85, 252.91), (126.46, 252.91),
-		 (126.46, 252.89), (189.69, 252.89), (189.69, 189.67), (126.46, 189.67)],
-		[(221.31, 0), (189.7, 0), (189.7, 63.22), (221.31, 63.22)],
-		[(158.08, 0), (126.46, 0), (126.46, 0.01), (96.13, 0.01), (96.13, 31.62), (126.46, 31.62),
-		 (126.46, 126.44), (158.08, 126.44), (158.08, 126.43), (189.69, 126.43), (189.69, 63.2), (158.08, 63.2)],
-	]
+/// Lag-free Metal Working Set Limit slider with just Auto + Apply (closing the tray resets unsaved drags).
+private struct MetalLimitControl: View {
+	@ObservedObject var controller: Controller
 
-	func path(in rect: CGRect) -> Path {
-		let scale = min(rect.width / 221.31, rect.height / 252.91)
-		var path = Path()
-		for points in Self.polygons {
-			path.addLines(points.map { CGPoint(x: rect.minX + $0.0 * scale, y: rect.minY + $0.1 * scale) })
-			path.closeSubpath()
+	var body: some View {
+		let isCustomActive = controller.effectiveMetalMB > 0
+		let isDirty = controller.metalHasUnsavedChange
+		let shownGiB = Int(controller.metalDraftGiB.rounded())
+		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
+		let isCaution = shownGiB > MetalLimit.cautionGiB
+		let milestoneTicks: [Double] = [64, 128, 192, Double(MetalLimit.cautionGiB)]
+			.filter { $0 >= Double(MetalLimit.minGiB) && $0 <= Double(MetalLimit.maxGiB) }
+
+		VStack(alignment: .leading, spacing: 4) {
+			HStack(alignment: .firstTextBaseline, spacing: 6) {
+				Text("Metal Limit")
+					.font(.system(size: 11, weight: .medium))
+					.foregroundStyle(.secondary)
+				Spacer(minLength: 4)
+				Text(!isCustomActive && !isDirty
+					? "\(shownGiB) GB · Auto"
+					: "\(shownGiB) GB · \(osReserveGiB) GB OS")
+					.font(.system(size: 11, weight: (isCaution || isDirty) ? .semibold : .regular))
+					.foregroundStyle(isCaution ? UI.warn : (isDirty ? Color.accentColor : .secondary))
+					.monospacedDigit()
+			}
+
+			SmoothSlider(
+				value: controller.metalDraftGiB,
+				range: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
+				step: 4,
+				accentColor: isCaution ? UI.warn : .accentColor,
+				ticks: milestoneTicks,
+				onChange: { controller.updateMetalDraft($0) }
+			)
+			.frame(height: 20)
+
+			HStack(spacing: 6) {
+				if controller.applyingMetal {
+					ProgressView().controlSize(.mini)
+					Text("Applying…")
+						.font(.system(size: 10))
+						.foregroundStyle(.secondary)
+				} else if isDirty {
+					Text("Unsaved")
+						.font(.system(size: 10, weight: .medium))
+						.foregroundStyle(isCaution ? UI.warn : Color.accentColor)
+				}
+				Spacer(minLength: 4)
+				Button("Auto") { controller.resetMetalLimitToAuto() }
+					.controlSize(.mini)
+					.buttonStyle(.bordered)
+					.disabled((!isCustomActive && !isDirty) || controller.applyingMetal)
+					.help("Reset iogpu.wired_limit_mb to 0 (macOS automatic default)")
+				Button("Apply") { controller.applyMetalDraft() }
+					.controlSize(.mini)
+					.buttonStyle(.borderedProminent)
+					.disabled(!isDirty || controller.applyingMetal)
+					.help("Apply \(shownGiB) GB Metal working set limit via sysctl iogpu.wired_limit_mb")
+			}
 		}
-		return path
 	}
 }
+
+// MARK: Shared row chrome & glyphs
 
 private struct ActionRow: View {
 	let title: String
 	var symbol: String = ""
 	var glyph: AnyView? = nil
 	var detail: String? = nil
+	var detailTint: Color? = nil
+	var subtle: Bool = false
 	let enabled: Bool
 	let action: () -> Void
 	@State private var hovered = false
 
 	var body: some View {
-		HStack(spacing: 10) {
-			Group {
-				if let glyph { glyph.frame(width: 16, height: 16) } else { Image(systemName: symbol).font(.system(size: 13)) }
+		Button(action: action) {
+			HStack(spacing: 9) {
+				Group {
+					if let glyph {
+						glyph.frame(width: 15, height: 15)
+					} else {
+						Image(systemName: symbol).font(.system(size: 12.5))
+					}
+				}
+				.foregroundStyle(subtle && !hovered ? .secondary : .primary)
+				.frame(width: 18)
+
+				Text(title)
+					.font(.system(size: 12.5, weight: .regular))
+					.foregroundStyle(subtle && !hovered ? .secondary : .primary)
+
+				Spacer(minLength: 6)
+
+				if let detail {
+					Text(detail)
+						.font(.system(size: 10.5, weight: detailTint != nil ? .medium : .regular))
+						.foregroundStyle(detailTint ?? .secondary)
+						.monospacedDigit()
+						.lineLimit(1)
+				}
 			}
-			.frame(width: 18)
-			Text(title).font(.system(size: 13))
-			Spacer(minLength: 6)
-			if let detail {
-				Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
-			}
+			.padding(.horizontal, 8)
+			.padding(.vertical, 5.5)
+			.contentShape(Rectangle())
+			.background(
+				RoundedRectangle(cornerRadius: UI.rowRadius, style: .continuous)
+					.fill(Color.primary.opacity(hovered && enabled ? 0.08 : 0))
+			)
 		}
-		.padding(.horizontal, 10)
-		.padding(.vertical, 5)
-		.modifier(RowChrome(hovered: $hovered, enabled: enabled, action: action))
+		.buttonStyle(.plain)
+		.disabled(!enabled)
+		.opacity(enabled ? 1 : 0.45)
+		.onHover { hovered = $0 }
 		.accessibilityElement(children: .combine)
 		.accessibilityAddTraits(.isButton)
 	}
@@ -605,347 +797,13 @@ private struct BroomGlyph: View {
 	}
 }
 
-private struct RowChrome: ViewModifier {
-	@Binding var hovered: Bool
-	let enabled: Bool
-	let action: () -> Void
-
-	func body(content: Content) -> some View {
-		Button(action: action) {
-			content
-				.contentShape(Rectangle())
-				.background(
-					RoundedRectangle(cornerRadius: 8, style: .continuous)
-						.fill(Color.primary.opacity(hovered && enabled ? 0.09 : 0))
-				)
-		}
-		.buttonStyle(.plain)
-		.disabled(!enabled)
-		.opacity(enabled ? 1 : 0.45)
-		.onHover { hovered = $0 }
-	}
-}
-
-private struct RouterStatusRow: View {
-	let status: Status
-
-	private var label: String {
-		if let target = status.router_swapping_to, !target.isEmpty {
-			return "Swapping to \(target)…"
-		}
-		guard status.router_running == true else { return "Stopped" }
-		let inFlight = status.router_in_flight ?? 0
-		if inFlight > 0 { return "\(plural(inFlight, "request")) active" }
-		if status.runningEngines.count > 1 { return "Co-serving · \(status.runningEngines.count) active" }
-		return status.router_auto_swap == true ? "Auto-swap ready" : "Manual"
-	}
-
-	private var dotColor: Color {
-		if let target = status.router_swapping_to, !target.isEmpty { return .orange }
-		guard status.router_running == true else { return .secondary }
-		return (status.router_in_flight ?? 0) > 0 ? .blue : .green
-	}
-
-	var body: some View {
-		HStack(spacing: 6) {
-			Circle().fill(dotColor).frame(width: 6, height: 6)
-			Text("Router :11230").font(.system(size: 11, weight: .medium))
-			Spacer(minLength: 8)
-			Text(label).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-		}
-		.padding(.horizontal, 10)
-		.padding(.top, 2)
-		.padding(.bottom, 4)
-		.help("Unified OpenAI router at http://127.0.0.1:11230/v1 (dynamic budget co-serve + auto-swap)")
-	}
-}
-
-private struct MemoryGauge: View {
-	let status: Status
-	@ObservedObject var controller: Controller
-	private let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
-
-	private var pressureColor: Color {
-		switch status.mem_pressure {
-		case "critical": return .red
-		case "warn": return .orange
-		default: return .secondary
-		}
-	}
-
-	var body: some View {
-		let wired = status.mem_wired_gib ?? 0
-		let apps = status.mem_apps_gib ?? max(0, status.mem_used_gib - wired)
-		let comp = status.mem_compressed_gib ?? 0
-		let cached = status.mem_cached_gib ?? 0
-		let denom = max(total, 1)
-		let previewMetal = controller.metalDraftDirty ? controller.metalDraftGiB : controller.effectiveMetalGiB
-
-		VStack(alignment: .leading, spacing: 5) {
-			HStack(alignment: .firstTextBaseline) {
-				Text("Memory").font(.system(size: 13, weight: .medium))
-				if let p = status.mem_pressure, p != "normal" {
-					Text(p.capitalized)
-						.font(.system(size: 10, weight: .semibold))
-						.foregroundStyle(pressureColor)
-						.padding(.horizontal, 5)
-						.padding(.vertical, 1)
-						.background(Capsule().fill(pressureColor.opacity(0.15)))
-				}
-				Spacer()
-				Text("\(formatGiB(status.mem_used_gib)) of \(formatGiB(total))")
-					.font(.system(size: 11))
-					.foregroundStyle(.secondary)
-					.monospacedDigit()
-			}
-			GeometryReader { geo in
-				let w = geo.size.width
-				let wiredW = w * min(1, wired / denom)
-				let appsW = w * min(max(0, 1 - wired / denom), apps / denom)
-				let compW = w * min(max(0, 1 - (wired + apps) / denom), comp / denom)
-				let cacheW = w * min(max(0, 1 - (wired + apps + comp) / denom), cached / denom)
-				let limitX = max(2, min(w - 2, w * min(1, previewMetal / denom)))
-				ZStack(alignment: .leading) {
-					Capsule().fill(.quaternary)
-					HStack(spacing: 0) {
-						Rectangle().fill(Color.accentColor.opacity(0.85)).frame(width: wiredW)
-						Rectangle().fill(Color.orange.opacity(0.8)).frame(width: appsW)
-						Rectangle().fill(Color.purple.opacity(0.8)).frame(width: compW)
-						Rectangle().fill(Color.secondary.opacity(0.28)).frame(width: cacheW)
-					}
-					.clipShape(Capsule())
-					Rectangle()
-						.fill(previewMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.75))
-						.frame(width: 1.5, height: 9)
-						.offset(x: limitX - 0.75)
-				}
-			}
-			.frame(height: 9)
-			.accessibilityHidden(true)
-
-			HStack(spacing: 5) {
-				Text("Wired \(formatGiB(wired))")
-				Text("·")
-				Text("Apps \(formatGiB(apps))")
-				if cached >= 1 {
-					Text("·")
-					Text("Cache \(formatGiB(cached))")
-				}
-				Spacer(minLength: 0)
-			}
-			.font(.system(size: 10))
-			.foregroundStyle(.secondary)
-			.monospacedDigit()
-			.lineLimit(1)
-			.minimumScaleFactor(0.9)
-
-			MetalLimitControl(controller: controller)
-
-			ForEach(status.heavy_jobs, id: \.pid) { job in
-				HStack(spacing: 6) {
-					Image(systemName: "exclamationmark.triangle.fill")
-						.font(.system(size: 10))
-						.foregroundStyle(.orange)
-					Text(job.shortCommand).lineLimit(1)
-					Spacer(minLength: 8)
-					Text(formatGiB(job.gib)).monospacedDigit()
-				}
-				.font(.system(size: 11))
-				.foregroundStyle(.secondary)
-				.help("pid \(String(job.pid)): \(job.command)\nOpen Memory & Processes to stop individually.")
-			}
-		}
-		.padding(.horizontal, 10)
-		.padding(.vertical, 6)
-	}
-}
-
-/// Native AppKit slider view (`acceptsFirstMouse = true`, direct `mouseDown`/`mouseDragged`)
-/// wrapped for SwiftUI so dragging inside an `.accessory` NSPopover is 120Hz silky-smooth on the first click.
-struct SmoothSlider: NSViewRepresentable {
-	let value: Double
-	let range: ClosedRange<Double>
-	let step: Double
-	var accentColor: Color = .accentColor
-	let onChange: (Double) -> Void
-
-	func makeNSView(context: Context) -> SmoothSliderNSView {
-		let view = SmoothSliderNSView()
-		view.minValue = range.lowerBound
-		view.maxValue = range.upperBound
-		view.step = step
-		view.currentValue = value
-		view.fillColor = NSColor(accentColor)
-		view.onChange = onChange
-		return view
-	}
-
-	func updateNSView(_ nsView: SmoothSliderNSView, context: Context) {
-		nsView.minValue = range.lowerBound
-		nsView.maxValue = range.upperBound
-		nsView.step = step
-		nsView.fillColor = NSColor(accentColor)
-		nsView.onChange = onChange
-		if !nsView.isDragging && nsView.currentValue != value {
-			nsView.currentValue = value
-			nsView.needsDisplay = true
-		}
-	}
-}
-
-final class SmoothSliderNSView: NSView {
-	var minValue: Double = 64
-	var maxValue: Double = 248
-	var step: Double = 4
-	var currentValue: Double = 240
-	var fillColor: NSColor = .controlAccentColor
-	var onChange: ((Double) -> Void)?
-	private(set) var isDragging = false
-
-	private let thumbSize: CGFloat = 14
-	private let trackHeight: CGFloat = 4
-
-	override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 18) }
-	override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-	override func draw(_ dirtyRect: NSRect) {
-		let b = bounds
-		let usable = max(b.width - thumbSize, 1)
-		let span = max(maxValue - minValue, 1)
-		let clamped = min(maxValue, max(minValue, currentValue))
-		let frac = CGFloat((clamped - minValue) / span)
-		let thumbX = frac * usable
-		let midY = b.midY
-
-		// Background track
-		let trackRect = NSRect(x: thumbSize / 2, y: midY - trackHeight / 2, width: usable, height: trackHeight)
-		let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2)
-		NSColor.labelColor.withAlphaComponent(0.18).setFill()
-		trackPath.fill()
-
-		// Active filled track
-		let fillW = max(trackHeight, thumbX)
-		let fillRect = NSRect(x: thumbSize / 2, y: midY - trackHeight / 2, width: min(usable, fillW), height: trackHeight)
-		let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: trackHeight / 2, yRadius: trackHeight / 2)
-		fillColor.setFill()
-		fillPath.fill()
-
-		// Circular white thumb with soft drop shadow
-		NSGraphicsContext.saveGraphicsState()
-		let shadow = NSShadow()
-		shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-		shadow.shadowBlurRadius = 2.5
-		shadow.shadowOffset = NSSize(width: 0, height: -0.5)
-		shadow.set()
-		let thumbRect = NSRect(x: thumbX, y: midY - thumbSize / 2, width: thumbSize, height: thumbSize)
-		let thumbPath = NSBezierPath(ovalIn: thumbRect)
-		NSColor.white.setFill()
-		thumbPath.fill()
-		NSGraphicsContext.restoreGraphicsState()
-	}
-
-	override func mouseDown(with event: NSEvent) {
-		isDragging = true
-		updateFromEvent(event)
-	}
-
-	override func mouseDragged(with event: NSEvent) {
-		updateFromEvent(event)
-	}
-
-	override func mouseUp(with event: NSEvent) {
-		updateFromEvent(event)
-		isDragging = false
-	}
-
-	private func updateFromEvent(_ event: NSEvent) {
-		let pt = convert(event.locationInWindow, from: nil)
-		let usable = max(bounds.width - thumbSize, 1)
-		let span = max(maxValue - minValue, 1)
-		let frac = min(1.0, max(0.0, Double((pt.x - thumbSize / 2) / usable)))
-		let raw = minValue + frac * span
-		let snapped = (raw / step).rounded() * step
-		let clamped = min(maxValue, max(minValue, snapped))
-		if clamped != currentValue {
-			currentValue = clamped
-			needsDisplay = true
-			onChange?(clamped)
-		}
-	}
-}
-
-/// Zero-lag Metal Working Set Limit slider with explicit Apply and always-available Auto buttons.
-private struct MetalLimitControl: View {
-	@ObservedObject var controller: Controller
-
-	var body: some View {
-		let isCustomActive = controller.effectiveMetalMB > 0
-		let isDirty = controller.metalHasUnsavedChange
-		let shownGiB = Int(controller.metalDraftGiB.rounded())
-		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
-		let isCaution = shownGiB > MetalLimit.cautionGiB
-
-		VStack(alignment: .leading, spacing: 4) {
-			HStack(spacing: 6) {
-				Text("Metal Limit")
-					.font(.system(size: 11, weight: .medium))
-					.foregroundStyle(.secondary)
-				Spacer(minLength: 4)
-				Text(!isCustomActive && !isDirty
-					? "\(shownGiB) GB · Auto"
-					: "\(shownGiB) GB (\(osReserveGiB) GB OS)")
-					.font(.system(size: 10.5, weight: (isCaution || isDirty) ? .semibold : .regular))
-					.foregroundStyle(isCaution ? .orange : (isDirty ? Color.accentColor : .secondary))
-					.monospacedDigit()
-			}
-
-			SmoothSlider(
-				value: controller.metalDraftGiB,
-				range: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
-				step: 4,
-				accentColor: isCaution ? .orange : .accentColor,
-				onChange: { controller.updateMetalDraft($0) }
-			)
-
-			HStack(spacing: 6) {
-				if controller.applyingMetal {
-					ProgressView().controlSize(.mini)
-					Text("Applying…").font(.system(size: 10)).foregroundStyle(.secondary)
-				} else if isDirty {
-					Text("Unsaved")
-						.font(.system(size: 10))
-						.foregroundStyle(Color.accentColor)
-				}
-				Spacer(minLength: 4)
-				if isDirty {
-					Button("Reset") { controller.cancelMetalDraft() }
-						.controlSize(.mini)
-						.buttonStyle(.bordered)
-						.help("Cancel unsaved slider change")
-				}
-				Button("Auto") { controller.resetMetalLimitToAuto() }
-					.controlSize(.mini)
-					.buttonStyle(.bordered)
-					.disabled(!isCustomActive && !isDirty || controller.applyingMetal)
-					.help("Reset iogpu.wired_limit_mb to 0 (macOS automatic default)")
-				Button("Apply") { controller.applyMetalDraft() }
-					.controlSize(.mini)
-					.buttonStyle(.borderedProminent)
-					.disabled(!isDirty || controller.applyingMetal)
-					.help("Apply \(shownGiB) GB Metal working set limit via sysctl iogpu.wired_limit_mb")
-			}
-		}
-		.padding(.top, 3)
-	}
-}
-
 private struct PanelDivider: View {
 	var body: some View {
 		Rectangle()
 			.fill(.separator)
 			.frame(height: 1)
-			.padding(.horizontal, 10)
-			.padding(.vertical, 5)
+			.padding(.horizontal, UI.insetX)
+			.padding(.vertical, 7)
 	}
 }
 

@@ -1,6 +1,5 @@
-// Native "Memory & Processes" task-manager window for inspecting RAM consumers
-// (grouped GUI apps, LLM engines, heavy jobs and user processes), running Deep Clean,
-// and adjusting the Metal Working Set Limit with Apply/Auto controls.
+// Native "Memory & Processes" task-manager window sharing ServeMode's Operate-mode tokens:
+// grouped GUI apps, LLM engines with real icons, Deep Clean, and Metal Working Set Limit controls.
 import AppKit
 import SwiftUI
 
@@ -35,6 +34,7 @@ final class ProcessManagerWindow: NSObject, NSWindowDelegate {
 
 	func windowWillClose(_ notification: Notification) {
 		model?.stop()
+		model?.cancelMetalDraft()
 	}
 }
 
@@ -228,19 +228,21 @@ struct ProcessManagerView: View {
 			Divider()
 			if let err = model.errorText {
 				HStack(spacing: 6) {
-					Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+					Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(UI.warn)
 					Text(err).font(.system(size: 11)).lineLimit(2)
 					Spacer()
 				}
-				.padding(.horizontal, 14)
+				.padding(.horizontal, 16)
 				.padding(.vertical, 6)
-				.background(Color.orange.opacity(0.08))
+				.background(UI.warn.opacity(0.08))
 			}
+			tableColumnHeader
+			Divider()
 			processList
 			Divider()
 			footerBar
 		}
-		.frame(minWidth: 640, minHeight: 420)
+		.frame(minWidth: 660, minHeight: 440)
 	}
 
 	private var memoryHeader: some View {
@@ -255,7 +257,7 @@ struct ProcessManagerView: View {
 		let pressure = mem?.pressure ?? "normal"
 		let previewMetal = model.metalDraftDirty ? model.metalDraftGiB : model.effectiveMetalGiB
 
-		return VStack(alignment: .leading, spacing: 8) {
+		return VStack(alignment: .leading, spacing: 9) {
 			HStack(alignment: .firstTextBaseline, spacing: 10) {
 				Text("Unified Memory")
 					.font(.system(size: 14, weight: .semibold))
@@ -263,54 +265,45 @@ struct ProcessManagerView: View {
 				if let banner = model.banner {
 					Text(banner)
 						.font(.system(size: 11, weight: .medium))
-						.foregroundStyle(.green)
+						.foregroundStyle(UI.ok)
 						.padding(.horizontal, 7)
 						.padding(.vertical, 2)
-						.background(Capsule().fill(Color.green.opacity(0.12)))
+						.background(Capsule().fill(UI.ok.opacity(0.14)))
 				}
 				Spacer()
-				Text("\(formatGiB(used)) used · \(formatGiB(free)) free of \(formatGiB(total))")
-					.font(.system(size: 12))
-					.foregroundStyle(.secondary)
-					.monospacedDigit()
+				HStack(spacing: 4) {
+					Text(formatGiB(used))
+						.font(.system(size: 12.5, weight: .semibold))
+						.foregroundStyle(.primary)
+					Text("used · \(formatGiB(free)) free of \(formatGiB(total))")
+						.font(.system(size: 11.5))
+						.foregroundStyle(.secondary)
+				}
+				.monospacedDigit()
 			}
 
-			GeometryReader { geo in
-				let w = geo.size.width
-				let wiredW = w * min(1, wired / total)
-				let appsW = w * min(max(0, 1 - wired / total), apps / total)
-				let compW = w * min(max(0, 1 - (wired + apps) / total), comp / total)
-				let cacheW = w * min(max(0, 1 - (wired + apps + comp) / total), cached / total)
-				let limitX = max(2, min(w - 2, w * min(1, previewMetal / total)))
-				ZStack(alignment: .leading) {
-					Capsule().fill(.quaternary)
-					HStack(spacing: 0) {
-						Rectangle().fill(Color.accentColor.opacity(0.85)).frame(width: wiredW)
-						Rectangle().fill(Color.orange.opacity(0.85)).frame(width: appsW)
-						Rectangle().fill(Color.purple.opacity(0.85)).frame(width: compW)
-						Rectangle().fill(Color.secondary.opacity(0.30)).frame(width: cacheW)
-					}
-					.clipShape(Capsule())
-					Rectangle()
-						.fill(previewMetal > Double(MetalLimit.cautionGiB) ? Color.orange : Color.primary.opacity(0.75))
-						.frame(width: 2, height: 12)
-						.offset(x: limitX - 1)
-				}
-			}
-			.frame(height: 12)
+			SegmentedMemoryBar(
+				wired: wired,
+				apps: apps,
+				compressed: comp,
+				cached: cached,
+				total: total,
+				metalLimitGiB: previewMetal,
+				height: 8
+			)
 
 			HStack(spacing: 14) {
-				LegendDot(color: Color.accentColor.opacity(0.85), label: "Wired (GPU/Kernel)", value: formatGiB(wired))
-				LegendDot(color: Color.orange.opacity(0.85), label: "Apps", value: formatGiB(apps))
-				LegendDot(color: Color.purple.opacity(0.85), label: "Compressed", value: formatGiB(comp))
-				LegendDot(color: Color.secondary.opacity(0.35), label: "File Cache", value: formatGiB(cached))
+				LegendDot(color: UI.memWired, label: "Wired (GPU/Kernel)", value: formatGiB(wired))
+				LegendDot(color: UI.memApps, label: "Apps", value: formatGiB(apps))
+				LegendDot(color: UI.memCompressed, label: "Compressed", value: formatGiB(comp))
+				LegendDot(color: UI.memCache, label: "File Cache", value: formatGiB(cached))
 				Spacer()
 			}
 
 			ProcessMetalLimitBar(model: model)
 		}
-		.padding(.horizontal, 14)
-		.padding(.vertical, 12)
+		.padding(.horizontal, 16)
+		.padding(.vertical, 13)
 	}
 
 	private var toolbarRow: some View {
@@ -329,7 +322,7 @@ struct ProcessManagerView: View {
 				Image(systemName: "magnifyingglass")
 					.font(.system(size: 11))
 					.foregroundStyle(.secondary)
-				TextField("Filter…", text: $model.searchText)
+				TextField("Filter processes…", text: $model.searchText)
 					.textFieldStyle(.plain)
 					.font(.system(size: 12))
 				if !model.searchText.isEmpty {
@@ -344,7 +337,7 @@ struct ProcessManagerView: View {
 			.padding(.horizontal, 8)
 			.padding(.vertical, 4)
 			.frame(minWidth: 110, maxWidth: .infinity)
-			.background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
+			.background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.06)))
 
 			Button("Clean RAM") { model.cleanRAM(deep: false) }
 				.controlSize(.small)
@@ -354,9 +347,9 @@ struct ProcessManagerView: View {
 			Button("Deep Clean") { model.cleanRAM(deep: true) }
 				.controlSize(.small)
 				.fixedSize()
-				.help("Forces a 2-second non-allocating memory pressure trim across all apps + Apple daemons + purge (even while LLM servers run).")
+				.help("Forces a 2-second non-allocating memory pressure trim across all apps + Apple daemons + purge.")
 
-			Button("Quit Other Apps") { model.quitNonEssentialApps() }
+			Button("Quit Apps") { model.quitNonEssentialApps() }
 				.controlSize(.small)
 				.fixedSize()
 				.disabled(model.reclaimableAppsGiB < 0.05)
@@ -369,8 +362,27 @@ struct ProcessManagerView: View {
 			.controlSize(.small)
 			.help("Refresh process list")
 		}
-		.padding(.horizontal, 14)
+		.padding(.horizontal, 16)
 		.padding(.vertical, 8)
+	}
+
+	private var tableColumnHeader: some View {
+		HStack(spacing: 10) {
+			Text("PROCESS")
+				.padding(.leading, 34)
+			Spacer()
+			Text("CPU")
+				.frame(width: 58, alignment: .trailing)
+			Text("MEMORY")
+				.frame(width: 82, alignment: .trailing)
+			Text("ACTION")
+				.frame(width: 92, alignment: .trailing)
+		}
+		.font(.system(size: 10, weight: .semibold))
+		.foregroundStyle(.tertiary)
+		.padding(.horizontal, 16)
+		.padding(.vertical, 5)
+		.background(Color.primary.opacity(0.02))
 	}
 
 	private var processList: some View {
@@ -381,8 +393,13 @@ struct ProcessManagerView: View {
 				VStack(spacing: 6) {
 					Spacer()
 					Text(model.loading ? "Inspecting memory…" : "No matching processes")
-						.font(.system(size: 12))
+						.font(.system(size: 12.5, weight: .medium))
 						.foregroundStyle(.secondary)
+					if !model.loading && (!model.searchText.isEmpty || model.filterTab != .all) {
+						Text("Clear the filter or switch tabs to see all memory consumers.")
+							.font(.system(size: 11))
+							.foregroundStyle(.tertiary)
+					}
 					Spacer()
 				}
 				.frame(maxWidth: .infinity)
@@ -397,7 +414,7 @@ struct ProcessManagerView: View {
 								onStop: { model.stopItem(item, force: false) },
 								onForce: { model.stopItem(item, force: true) }
 							)
-							Divider().padding(.leading, 48)
+							Divider().padding(.leading, 50)
 						}
 					}
 				}
@@ -409,16 +426,16 @@ struct ProcessManagerView: View {
 		let cached = model.snapshot?.memory.cached_gib ?? 0
 		let appsGiB = model.reclaimableAppsGiB
 		return HStack(spacing: 10) {
-			Text("\(model.filteredItems.count) items · Reclaimable: ~\(formatGiB(appsGiB)) apps + \(formatGiB(cached)) file cache")
+			Text("\(model.filteredItems.count) items · Reclaimable: ~\(formatGiB(appsGiB)) apps + \(formatGiB(cached)) cache")
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
 				.monospacedDigit()
 			Spacer()
-			Text("Quit apps can be restored via Reopen Apps")
+			Text("Quit apps restore via Reopen Apps")
 				.font(.system(size: 11))
 				.foregroundStyle(.tertiary)
 		}
-		.padding(.horizontal, 14)
+		.padding(.horizontal, 16)
 		.padding(.vertical, 8)
 	}
 }
@@ -438,12 +455,12 @@ private struct ProcessRowView: View {
 			VStack(alignment: .leading, spacing: 2) {
 				HStack(spacing: 6) {
 					Text(item.name)
-						.font(.system(size: 12, weight: .medium))
+						.font(.system(size: 12.5, weight: .medium))
 						.lineLimit(1)
 					if item.kind == "engine" {
-						TagBadge(text: "LLM", color: .blue)
+						TagBadge(text: "LLM", color: UI.memWired)
 					} else if item.is_heavy {
-						TagBadge(text: "Heavy", color: .orange)
+						TagBadge(text: "Heavy", color: UI.warn)
 					} else if item.protected {
 						TagBadge(text: "Protected", color: .secondary)
 					}
@@ -456,18 +473,16 @@ private struct ProcessRowView: View {
 
 			Spacer(minLength: 8)
 
-			if item.cpu_pct >= 1.0 {
-				Text(String(format: "%.0f%% CPU", item.cpu_pct))
-					.font(.system(size: 10.5))
-					.foregroundStyle(.secondary)
-					.monospacedDigit()
-					.frame(width: 58, alignment: .trailing)
-			}
+			Text(item.cpu_pct >= 0.5 ? String(format: "%.0f%%", item.cpu_pct) : "–")
+				.font(.system(size: 11))
+				.foregroundStyle(.secondary)
+				.monospacedDigit()
+				.frame(width: 58, alignment: .trailing)
 
 			VStack(alignment: .trailing, spacing: 3) {
 				Text(formatGiB(item.rss_gib))
 					.font(.system(size: 12, weight: .semibold))
-					.foregroundStyle(item.is_heavy ? .orange : .primary)
+					.foregroundStyle(item.is_heavy ? UI.warn : .primary)
 					.monospacedDigit()
 				GeometryReader { geo in
 					ZStack(alignment: .leading) {
@@ -477,14 +492,14 @@ private struct ProcessRowView: View {
 							.frame(width: max(3, geo.size.width * min(1, item.rss_gib / max(maxGiB, 0.1))))
 					}
 				}
-				.frame(width: 72, height: 4)
+				.frame(width: 74, height: 3.5)
 			}
-			.frame(width: 78, alignment: .trailing)
+			.frame(width: 82, alignment: .trailing)
 
 			actionButtons
-				.frame(width: 96, alignment: .trailing)
+				.frame(width: 92, alignment: .trailing)
 		}
-		.padding(.horizontal, 14)
+		.padding(.horizontal, 16)
 		.padding(.vertical, 7)
 		.background(hovered ? Color.primary.opacity(0.04) : Color.clear)
 		.onHover { hovered = $0 }
@@ -492,26 +507,24 @@ private struct ProcessRowView: View {
 	}
 
 	private var barColor: Color {
-		if item.kind == "engine" { return .accentColor }
-		if item.is_heavy { return .orange }
-		return .secondary.opacity(0.75)
+		if item.kind == "engine" { return UI.memWired }
+		if item.is_heavy { return UI.warn }
+		return .secondary.opacity(0.65)
 	}
 
 	@ViewBuilder
 	private var rowIcon: some View {
-		if let path = item.bundle_path, FileManager.default.fileExists(atPath: path) {
-			Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+		if item.kind == "engine", let engKey = item.engine, let eng = EngineID(rawValue: engKey) {
+			EngineBadgeIcon(engine: eng)
+		} else if let path = item.bundle_path, let img = AppIconCache.icon(forPath: path) {
+			Image(nsImage: img)
 				.resizable()
 				.interpolation(.high)
 				.aspectRatio(contentMode: .fit)
-		} else if item.kind == "engine" {
-			Image(systemName: "cpu.fill")
-				.font(.system(size: 14))
-				.foregroundStyle(Color.accentColor)
 		} else if item.is_heavy {
 			Image(systemName: "exclamationmark.triangle.fill")
 				.font(.system(size: 14))
-				.foregroundStyle(.orange)
+				.foregroundStyle(UI.warn)
 		} else {
 			Image(systemName: "terminal")
 				.font(.system(size: 13))
@@ -535,7 +548,7 @@ private struct ProcessRowView: View {
 			HStack(spacing: 4) {
 				Button(item.kind == "app" ? "Quit" : "Stop", action: onStop)
 					.controlSize(.small)
-					.help(item.kind == "app" ? "Quit \(item.name) gracefully (can be restored via Reopen Apps)" : "Send SIGTERM to pid \(item.pid)")
+					.help(item.kind == "app" ? "Quit \(item.name) gracefully (restores via Reopen Apps)" : "Send SIGTERM to pid \(item.pid)")
 				Button(action: onForce) {
 					Image(systemName: "xmark.octagon")
 						.font(.system(size: 11))
@@ -553,9 +566,9 @@ private struct PressurePill: View {
 
 	private var color: Color {
 		switch pressure {
-		case "critical": return .red
-		case "warn": return .orange
-		default: return .green
+		case "critical": return UI.danger
+		case "warn": return UI.warn
+		default: return UI.ok
 		}
 	}
 
@@ -565,7 +578,7 @@ private struct PressurePill: View {
 			Text("Pressure: \(pressure.capitalized)")
 				.font(.system(size: 10.5, weight: .medium))
 		}
-		.foregroundStyle(color == .green ? .secondary : color)
+		.foregroundStyle(color == UI.ok ? .secondary : color)
 		.padding(.horizontal, 7)
 		.padding(.vertical, 2)
 		.background(Capsule().fill(color.opacity(0.12)))
@@ -579,7 +592,7 @@ private struct LegendDot: View {
 
 	var body: some View {
 		HStack(spacing: 5) {
-			Circle().fill(color).frame(width: 7, height: 7)
+			Circle().fill(color).frame(width: 6.5, height: 6.5)
 			Text("\(label) \(value)")
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
@@ -596,8 +609,8 @@ private struct TagBadge: View {
 		Text(text)
 			.font(.system(size: 9.5, weight: .semibold))
 			.foregroundStyle(color)
-			.padding(.horizontal, 5)
-			.padding(.vertical, 1)
+			.padding(.horizontal, 5.5)
+			.padding(.vertical, 1.5)
 			.background(Capsule().fill(color.opacity(0.14)))
 	}
 }
@@ -611,16 +624,18 @@ private struct ProcessMetalLimitBar: View {
 		let shownGiB = Int(model.metalDraftGiB.rounded())
 		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
 		let isCaution = shownGiB > MetalLimit.cautionGiB
+		let milestoneTicks: [Double] = [64, 128, 192, Double(MetalLimit.cautionGiB)]
+			.filter { $0 >= Double(MetalLimit.minGiB) && $0 <= Double(MetalLimit.maxGiB) }
 
-		HStack(spacing: 8) {
-			VStack(alignment: .leading, spacing: 1) {
+		HStack(spacing: 10) {
+			VStack(alignment: .leading, spacing: 1.5) {
 				Text("Metal Working Set Limit")
 					.font(.system(size: 11, weight: .medium))
 				Text(!isCustom && !isDirty
-					? "Auto (\(shownGiB) GB · \(osReserveGiB) GB OS)"
-					: "\(shownGiB) GB · \(osReserveGiB) GB OS reserve")
+					? "Auto · \(shownGiB) GB (\(osReserveGiB) GB OS)"
+					: "\(shownGiB) GB · \(osReserveGiB) GB OS")
 					.font(.system(size: 10.5, weight: (isCaution || isDirty) ? .semibold : .regular))
-					.foregroundStyle(isCaution ? .orange : (isDirty ? Color.accentColor : .secondary))
+					.foregroundStyle(isCaution ? UI.warn : (isDirty ? Color.accentColor : .secondary))
 					.monospacedDigit()
 			}
 			.frame(width: 175, alignment: .leading)
@@ -629,9 +644,11 @@ private struct ProcessMetalLimitBar: View {
 				value: model.metalDraftGiB,
 				range: Double(MetalLimit.minGiB)...Double(MetalLimit.maxGiB),
 				step: 4,
-				accentColor: isCaution ? .orange : .accentColor,
+				accentColor: isCaution ? UI.warn : .accentColor,
+				ticks: milestoneTicks,
 				onChange: { model.updateMetalDraft($0) }
 			)
+			.frame(height: 20)
 
 			HStack(spacing: 4) {
 				ForEach(MetalLimit.presetsGiB, id: \.self) { gb in
@@ -645,14 +662,14 @@ private struct ProcessMetalLimitBar: View {
 					.controlSize(.mini)
 					.buttonStyle(.bordered)
 					.tint(!isCustom && !isDirty ? .accentColor : nil)
-					.disabled(model.applyingMetal)
+					.disabled((!isCustom && !isDirty) || model.applyingMetal)
 				Button("Apply") { model.applyMetalLimit(gib: shownGiB) }
 					.controlSize(.mini)
 					.buttonStyle(.borderedProminent)
 					.disabled(!isDirty || model.applyingMetal)
 			}
 		}
-		.padding(.top, 4)
-		.help("Drag slider or pick a preset, then click Apply to set sysctl iogpu.wired_limit_mb (persisted across reboots). Click Auto to reset to macOS default.")
+		.padding(.top, 3)
+		.help("Drag slider or pick a preset, then click Apply to set sysctl iogpu.wired_limit_mb (persisted across reboots). Closing the window discards unsaved edits.")
 	}
 }
