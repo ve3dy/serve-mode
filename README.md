@@ -24,11 +24,11 @@
 
 ## Features
 
-- **Multi-select co-serve** — Run one engine or co-serve multiple together (e.g. Darkbloom + oMLX) with live RAM estimates, over-budget blocking, and per-engine startup spinners.
-- **Model picker** — Choose which local model(s) each runner loads directly from the popover.
-- **Metal memory limit** — Live slider for `sysctl iogpu.wired_limit_mb` with **Apply** / **Auto** presets and reboot persistence.
-- **Memory & Processes** — Grouped view of GUI apps, LLM servers, and heavy jobs (`≥ 4 GB`) with one-click Quit/Stop and **Deep Clean**.
-- **Clean RAM** — Stops idle Apple background daemons, trims volatile app caches (`memory_pressure -S`), and purges file cache — reporting active RAM freed and cache purged separately.
+- **Multi-select co-serve:** Run one engine or co-serve multiple together (e.g. Darkbloom + oMLX) with live RAM estimates, over-budget blocking, and per-engine startup spinners.
+- **Model picker:** Choose which local model(s) each runner loads directly from the popover.
+- **Metal memory limit:** Live slider for `sysctl iogpu.wired_limit_mb` with **Apply** / **Auto** presets and reboot persistence.
+- **Memory & Processes:** Grouped view of GUI apps, LLM servers, and heavy jobs (`≥ 4 GB`) with one-click Quit/Stop and **Deep Clean**.
+- **Clean RAM:** Stops idle Apple background daemons, trims volatile app caches (`memory_pressure -S`), and purges file cache, reporting active RAM freed and cache purged separately.
 
 ## Install
 
