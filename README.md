@@ -25,17 +25,16 @@ jobs compete for RAM, gives you a live Metal working-set limit slider, and inclu
 
 | Feature | Details |
 |---|---|
-| **Multi-Select Co-Serve** | Check any combination of engines in the menu bar (`serve-mode serve darkbloom,omlx`) and click **Apply**. Shows a live combined RAM estimate against your Metal limit, starts Darkbloom first so its preload check sees full headroom, and automatically launches oMLX in safe co-serve profile (`16 GB` hot cache + `--memory-guard safe`). |
+| **Multi-Select Co-Serve** | Check any combination of engines in the menu bar (`serve-mode serve darkbloom,omlx`) and click **Start / Co-serve**. Shows a live combined RAM estimate against your Metal limit (turns red and disables starting if over budget), keeps the popover open with per-engine loading spinners until ready, starts Darkbloom first so its preload check sees full headroom, and runs oMLX in safe co-serve profile (`16 GB` hot cache + `--memory-guard safe`). |
 | **Per-Runner Model Picker** | Expand any runner row (`⌄`) to choose which model(s) it loads — multi-select for Darkbloom (applied live via `darkbloom switch` / `start`) and single-model picker for Sushi (`--model`), TensorFold (`INKLING_MODEL`), oMLX, and MLX-Serve, with resident weight sizes shown. |
 | **Keep Apps or Quit Apps (`--keep-apps`)** | Toggle **Keep apps** directly in the Apply bar (defaults ON for lighter selections, OFF for ~200 GB models) — no surprise quit-app popups. |
-| **Memory & Processes manager** | Native task-manager window grouping GUI apps by bundle (summing all renderer/helper processes), LLM servers, and background jobs. Filter by category or search, quit individual apps (restorable via Reopen Apps), stop/force-kill PIDs, stop a single LLM engine, or run **Deep Clean**. |
-| **Metal Working Set Limit slider** | Lag-free native slider for `sysctl iogpu.wired_limit_mb` with explicit **Apply** and always-visible **Auto** buttons (closing the popover or window automatically resets unsaved drags), vertical cap tick on the memory bar, quick presets (`192G`, `224G`, `244G`, `Auto`), OS reserve readout, safe bounds, and reboot persistence via `restore`. |
-| **Guards against memory fights** | Any background job holding 4 GB or more blocks serving. You see the list and choose to stop them; their commands are saved for resuming. |
-| **Stop Servers (Free GPU)** | Stops every engine and purges the file cache without quitting any app, so ComfyUI or another GPU job gets the whole machine. |
+| **Memory & Processes manager** | Native task-manager window grouping GUI apps by bundle (summing all renderer/helper processes), LLM servers with real icons, and background jobs. Filter by category or search, quit individual apps, stop/force-kill PIDs, stop a single LLM engine, or run **Deep Clean**. |
+| **Metal Working Set Limit slider** | Lag-free native AppKit slider for `sysctl iogpu.wired_limit_mb` with explicit **Apply** and always-visible **Auto** buttons (closing the popover or window automatically resets unsaved drags), vertical cap tick on the memory bar, quick presets (`192G`, `224G`, `244G`, `Auto`), OS reserve readout, safe bounds, and reboot persistence via `restore`. |
+| **Guards against memory fights** | Any background job holding 4 GB or more flags a warning and prompts before serving (saving commands for resuming), while over-budget engine selections are blocked in red before launch. |
+| **Stop Servers** | Stops every engine and purges the file cache without quitting any app, so ComfyUI or another GPU job gets the whole machine. |
 | **Restore after reboot** | At launch, re-applies any saved Metal wired limit and brings back the last selected engine(s) once per boot in the background without quitting your apps. |
-| **Reopen Apps** | Brings back everything Serve Mode closed (shown with an exact count), except model servers, which never restart behind your back. |
 | **Effective, Honest Clean RAM (`--deep`)** | Kills idle Apple background bloat daemons (Spotlight, Siri/Apple Intelligence, media analysis, telemetry), runs a non-allocating `memory_pressure -S -l warn` volatile cache trim (when safe, or always with **Deep Clean** / `--deep`), and purges file cache — reporting **active RAM freed** and **file cache purged** separately (e.g. `1.9 GB RAM · 16.1 GB cache`). |
-| **Live status & Log window** | Per-engine loaded models and live RAM usage, segmented memory bar (Wired / Apps / Compressed / Cache) with Memory Pressure pill, optional router status on `:11230`, and a self-trimming log viewer. |
+| **Live status & Log window** | Per-engine loaded models, live RAM usage, and startup/stop spinners, segmented memory bar (Wired / Apps / Compressed / Cache) with Memory Pressure pill, optional router status on `:11230`, and a self-trimming log viewer. |
 
 Terminals stay open (Orca, Ghostty), so agent sessions and long jobs inside them survive a mode switch.
 
@@ -60,10 +59,10 @@ Terminals stay open (Orca, Ghostty), so agent sessions and long jobs inside them
   </tr>
 </table>
 
-- **Header**: `Not optimized` when no mode is set, `Optimized · Dual` (or engine name) while serving,
-  `Optimized · Dual (partial)` if only one co-serve engine is up, and `Optimized · … stopped` when down.
+- **Header**: `Idle` when nothing is serving, the active engine name when serving solo, `Co-serving · N`
+  when multiple engines run together, and a live spinner (`Starting…` / `Stopping…`) while transitioning.
 - **Router :11230**: shown when an OpenAI-compatible router answers on `127.0.0.1:11230/router/status`
-  (`Dual ready · no swap`, `Auto-swap ready`, active requests, or swap target).
+  (`Co-serving · 2 active`, `Auto-swap ready`, active requests, or swap target).
 - **Segmented Memory Bar**: shows **Wired (GPU/Kernel)** in blue, **Apps** in orange, **Compressed** in
   purple, **File Cache** in gray, and a vertical tick mark at the active **Metal Working Set Limit**.
 
@@ -95,11 +94,11 @@ flowchart TD
 
 | Mode / Engine | Started as | Port | Wait |
 |---|---|---|---|
-| **Dual (`dual`)** | Darkbloom preloaded first (`enabled_models` in `provider.toml`), then oMLX in `dual` profile (`16 GB` hot cache, `--memory-guard safe`) | 8001 + 11236 | 90 s + 60 s |
-| **Darkbloom** | `~/.darkbloom/bin/darkbloom start --model …` with every `enabled_models` entry; restarted when one isn't loaded | 8001 | Darkbloom's start |
-| **oMLX** | `omlx-cli serve --headless` from `/Applications/oMLX.app` (`32 GB` hot cache, `--memory-guard balanced` solo) | 11236 | 60 s |
-| **Sushi** | `sushi serve` plus the `sushibar` tray | 12345 | 30 s |
-| **TensorFold** | `$TENSORFOLD_SERVE` when executable, else TensorFold Studio | 11235 | 120 s |
+| **Co-serve (`serve e1,e2`)** | Starts Darkbloom first (if selected) so preload checks see full RAM, then remaining selected engines (`omlx` uses safe co-serve profile: `16 GB` hot cache, `--memory-guard safe`) | Selected ports | 90 s + 60 s |
+| **Darkbloom** | `~/.darkbloom/bin/darkbloom start --model …` (or live `darkbloom switch --model …` when running) for your selected models | 8001 | Darkbloom's start |
+| **oMLX** | `omlx-cli serve --headless` from `/Applications/oMLX.app` (`32 GB` hot cache solo / `16 GB` co-served) | 11236 | 60 s |
+| **Sushi** | `sushi serve --model <selected>` plus the `sushibar` tray | 12345 | 30 s |
+| **TensorFold** | `INKLING_MODEL=<selected> $TENSORFOLD_SERVE` when executable, else TensorFold Studio | 11235 | 120 s |
 | **MLX-Serve** | The MLX-Serve app, opened hidden with its windows closed and App Nap off | 11234 | 60 s |
 
 Stopping Darkbloom also disables its provider and watchdog LaunchAgents, so it can't revive itself
@@ -138,7 +137,7 @@ Everything the panel and Memory & Processes window do is a plain command, so you
 | `serve-mode clean [--deep]` | Clean RAM (idle Apple daemons + volatile app cache trim + file cache purge), reporting RAM freed & cache purged separately |
 | `serve-mode procs [--json]` | List grouped GUI apps, LLM engines, heavy jobs, and processes sorted by RAM |
 | `serve-mode quit-apps` | Quit non-essential GUI apps and purge cache without stopping running servers |
-| `serve-mode quit-app <bundle-id> [--force]` | Quit one GUI app by bundle ID (recorded for `off` / Reopen Apps) |
+| `serve-mode quit-app <bundle-id> [--force]` | Quit one GUI app by bundle ID (recorded for `serve-mode off`) |
 | `serve-mode kill-pid <pid> [--force]` | Stop one user process (`SIGTERM`, escalating to `SIGKILL` or immediate with `--force`) |
 | `serve-mode metal-limit [GB \| auto]` | Show or set `iogpu.wired_limit_mb` (validated against safe bounds and persisted across reboots) |
 | `serve-mode status [--json]` | Mode, engines, per-engine models & RAM, router, memory breakdown, Metal limit, and competing jobs |
