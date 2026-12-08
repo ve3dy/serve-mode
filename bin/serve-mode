@@ -1612,7 +1612,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.1.0"
+	print "0.1.1"
 }
 
 auto_update_enabled() {
@@ -1919,6 +1919,36 @@ status_json() {
 			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
 }
 
+LOCK_DIR="$STATE_DIR/engine.lock"
+LOCK_HELD=0
+
+release_engine_lock() {
+	(( LOCK_HELD )) && rm -rf "$LOCK_DIR" 2>/dev/null
+	LOCK_HELD=0
+}
+
+# Serialize engine start/stop/swap operations across concurrent callers (router, tray, CLI).
+acquire_engine_lock() {
+	mkdir -p "$STATE_DIR"
+	local deadline=$((SECONDS + 120))
+	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+		local holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+		if [[ -n $holder ]] && ! kill -0 "$holder" 2>/dev/null; then
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			continue
+		fi
+		if (( SECONDS >= deadline )); then
+			log "engine lock wait timed out after 120s (holder pid=${holder:-unknown}); breaking stale lock"
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			continue
+		fi
+		sleep 0.25
+	done
+	print -r -- "$$" > "$LOCK_DIR/pid"
+	LOCK_HELD=1
+	trap release_engine_lock EXIT INT TERM HUP
+}
+
 usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
@@ -1948,14 +1978,14 @@ case ${1:-} in
 		fi
 		# New session: survives the terminal that started it being quit.
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$0" _serve "$target_mode" "$keep_apps_flag" "$stop_jobs_flag" </dev/null >/dev/null 2>&1 &!
+			"$SCRIPT_PATH" _serve "$target_mode" "$keep_apps_flag" "$stop_jobs_flag" </dev/null >/dev/null 2>&1 &!
 		if (( keep_apps_flag )); then
 			print "serve-mode $target_mode: starting $target_mode in the background (keeping apps open); log: $LOG"
 		else
 			print "serve-mode $target_mode: closing apps and starting $target_mode in the background; log: $LOG"
 		fi
 		;;
-	_serve) trim_log; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
+	_serve) trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
 	models)
 		case ${2:-} in
 			'') models_catalog_json | jq -r '.available | to_entries[] | "\(.key): " + ([.value[] | "\(.id) (\(.size_gib) GB)"] | join(", "))' ;;
@@ -2002,13 +2032,13 @@ case ${1:-} in
 			exit 0
 		fi
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$0" _restore "$saved_mode" </dev/null >/dev/null 2>&1 &!
+			"$SCRIPT_PATH" _restore "$saved_mode" </dev/null >/dev/null 2>&1 &!
 		print "serve-mode restore $saved_mode: starting in background/tray; log: $LOG"
 		;;
-	_restore) trim_log; restore_mode "$2" ;;
-	stop) trim_log; stop_all_servers ;;
-	stop-engine) [[ -n ${2:-} ]] || usage; trim_log; stop_single_engine "$2" ;;
-	off) trim_log; turn_off ;;
+	_restore) trim_log; acquire_engine_lock; restore_mode "$2" ;;
+	stop) trim_log; acquire_engine_lock; stop_all_servers ;;
+	stop-engine) [[ -n ${2:-} ]] || usage; trim_log; acquire_engine_lock; stop_single_engine "$2" ;;
+	off) trim_log; acquire_engine_lock; turn_off ;;
 	quit-apps) trim_log; quit_non_essential_apps ;;
 	quit-app)
 		[[ -n ${2:-} ]] || usage

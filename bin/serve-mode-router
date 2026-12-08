@@ -23,6 +23,9 @@ LISTEN_PORT = int(os.environ.get("SERVE_MODE_ROUTER_PORT", "11230"))
 AUTO_SWAP_ENABLED = os.environ.get("SERVE_MODE_ROUTER_AUTO_SWAP", "1") != "0"
 PROBE_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_PROBE_TIMEOUT", "1.5"))
 SWAP_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_TIMEOUT", "150"))
+SWAP_IDLE_GRACE = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_IDLE_GRACE", "10"))
+SWAP_MAX_HOLD = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_MAX_HOLD", "45"))
+SWAP_DRAIN_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_DRAIN_TIMEOUT", "30"))
 CACHE_TTL = 2.0
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -148,8 +151,13 @@ class RouterState:
         self.lock = threading.Lock()
         self.swap_lock = threading.Lock()
         self.in_flight = 0
+        self.last_activity_at = 0.0
         self.drain_cond = threading.Condition(self.lock)
+        self.draining_for_swap = False
+        self.drain_barrier = threading.Event()
+        self.drain_barrier.set()
         self.swapping_to = None
+        self.pending_swap = None
         self.cache_at = 0.0
         self.cached_topo = None
         self.meta_at = 0.0
@@ -158,14 +166,20 @@ class RouterState:
     def begin_flight(self):
         with self.lock:
             self.in_flight += 1
+            self.last_activity_at = time.monotonic()
 
     def end_flight(self):
         with self.lock:
             self.in_flight = max(0, self.in_flight - 1)
+            self.last_activity_at = time.monotonic()
             if self.in_flight == 0:
                 self.drain_cond.notify_all()
 
-    def wait_drain(self, timeout=30.0):
+    def wait_if_draining(self):
+        if self.draining_for_swap:
+            self.drain_barrier.wait(timeout=SWAP_TIMEOUT)
+
+    def wait_drain(self, timeout=SWAP_DRAIN_TIMEOUT):
         deadline = time.monotonic() + timeout
         with self.lock:
             while self.in_flight > 0:
@@ -282,9 +296,9 @@ class RouterState:
                 return mid, eng
         return None
 
-    def swap_to_engines(self, target_engines: list, requested_model=None):
+    def swap_to_engines(self, target_engines: list, requested_model=None, force_immediate=False):
+        enqueued_at = time.monotonic()
         with self.swap_lock:
-            self.wait_drain(timeout=30.0)
             topo = self.get_topology(force=True)
             if requested_model and requested_model in topo["model_to_backend"]:
                 return topo
@@ -292,26 +306,61 @@ class RouterState:
             meta = topo["meta"]
             running = [b["engine"] for b in topo["up_backends"]]
             desired = list(dict.fromkeys(target_engines))
+            if not requested_model and all(e in running for e in desired):
+                return topo
+
             heavy_jobs = meta.get("heavy_jobs") or []
             heavy_gib = sum(float(j.get("gib") or 0.0) for j in heavy_jobs)
 
             # Dynamic memory-budget co-serve: keep running engines alive when combined fits safely
+            will_co_serve = False
             if len(desired) == 1 and running and desired[0] not in running:
                 combined = list(dict.fromkeys(running + desired))
                 combined_gib = sum(self.estimate_engine_gib(e, meta) for e in combined) + heavy_gib + BASE_OS_RESERVE_GIB
                 if combined_gib <= SAFE_MEMORY_CEILING_GIB:
                     desired = combined
+                    will_co_serve = True
+
+            will_evict = bool(running) and (not will_co_serve) and any(e not in desired for e in running)
+            mode_csv = ",".join(desired)
+
+            # Phase 1: Anti-thrash idle-grace hold before evicting an active mutually-exclusive engine.
+            if will_evict and not force_immediate:
+                self.pending_swap = mode_csv
+                try:
+                    while True:
+                        with self.lock:
+                            flight = self.in_flight
+                            last_act = self.last_activity_at
+                        idle_s = (time.monotonic() - last_act) if last_act > 0 else float("inf")
+                        waited_s = time.monotonic() - enqueued_at
+                        if flight == 0 and idle_s >= SWAP_IDLE_GRACE:
+                            break
+                        if waited_s >= SWAP_MAX_HOLD:
+                            break
+                        time.sleep(0.5)
+                finally:
+                    self.pending_swap = None
+
+                topo = self.get_topology(force=True)
+                if requested_model and requested_model in topo["model_to_backend"]:
+                    return topo
 
             total_est = sum(self.estimate_engine_gib(e, meta) for e in desired) + heavy_gib + BASE_OS_RESERVE_GIB
             if (heavy_jobs or len(desired) > 1) and total_est > SAFE_MEMORY_CEILING_GIB:
                 raise RuntimeError(
-                    f"Refused to start {','.join(desired)}: projected {total_est:.1f} GiB > "
+                    f"Refused to start {mode_csv}: projected {total_est:.1f} GiB > "
                     f"{SAFE_MEMORY_CEILING_GIB:.1f} GiB ceiling on {TOTAL_RAM_GIB:.0f} GiB Mac."
                 )
 
-            mode_csv = ",".join(desired)
+            # Phase 2: Commit & drain — pause new incoming requests until swap completes.
             self.swapping_to = mode_csv
+            if will_evict:
+                self.drain_barrier.clear()
+                self.draining_for_swap = True
             try:
+                if will_evict:
+                    self.wait_drain(timeout=SWAP_DRAIN_TIMEOUT)
                 os.makedirs(STATE_DIR, exist_ok=True)
                 with open(MODE_FILE, "w", encoding="utf-8") as f:
                     f.write(mode_csv + "\n")
@@ -324,15 +373,21 @@ class RouterState:
                     topo = self.get_topology(force=True)
                     if requested_model:
                         if requested_model in topo["model_to_backend"]:
+                            with self.lock:
+                                self.last_activity_at = time.monotonic()
                             return topo
                     else:
                         up_set = {b["engine"] for b in topo["up_backends"]}
                         if all(e in up_set for e in desired):
+                            with self.lock:
+                                self.last_activity_at = time.monotonic()
                             return topo
                     time.sleep(1.0)
                 raise RuntimeError(f"Timed out waiting for {requested_model or mode_csv}")
             finally:
                 self.swapping_to = None
+                self.draining_for_swap = False
+                self.drain_barrier.set()
 
 
 STATE = RouterState()
@@ -373,6 +428,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 "listen": f"{LISTEN_HOST}:{LISTEN_PORT}",
                 "auto_swap": AUTO_SWAP_ENABLED,
                 "swapping_to": STATE.swapping_to,
+                "pending_swap": STATE.pending_swap,
                 "in_flight": STATE.in_flight,
                 "active_backends": [
                     {
@@ -439,7 +495,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             if not engines:
                 return self.send_json(400, {"error": {"message": "Specify model, engine, or engines", "type": "invalid_request"}})
             try:
-                topo = STATE.swap_to_engines(engines, requested_model=target_model)
+                topo = STATE.swap_to_engines(engines, requested_model=target_model, force_immediate=True)
                 return self.send_json(200, {
                     "status": "ok",
                     "engines": engines,
@@ -462,6 +518,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def proxy_any(self, raw_body: bytes):
+        STATE.wait_if_draining()
         parsed = None
         req_model = None
         ctype = (self.headers.get("Content-Type") or "").lower()
