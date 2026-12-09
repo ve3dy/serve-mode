@@ -79,73 +79,41 @@ struct EngineBadgeIcon: View {
 	}
 }
 
-/// Uses Splash.app's real icon when installed (`ai.inco.splash`), else renders Splash's official
-/// AppIcon vector mark (deep ocean gradient + aqua wave & droplets from `app/AppIcon.icon`).
+/// Inco AI (`incoai`) logo badge: coral-orange squircle (#F88C73) with the 3-ribbon white mark.
 struct SplashIcon: View {
 	var body: some View {
-		if let img = AppIconCache.icon(forBundleID: "ai.inco.splash") {
-			Image(nsImage: img)
-				.resizable()
-				.interpolation(.high)
-				.aspectRatio(contentMode: .fit)
-		} else {
-			GeometryReader { geo in
-				let side = geo.size.width * 0.82
-				ZStack {
-					RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
-						.fill(
-							LinearGradient(
-								colors: [
-									Color(red: 0.051, green: 0.208, blue: 0.314),
-									Color(red: 0.027, green: 0.133, blue: 0.200),
-								],
-								startPoint: .top,
-								endPoint: .bottom
-							)
-						)
-						.shadow(color: .black.opacity(0.24), radius: 1, y: 0.5)
-					Canvas { context, size in
-						let s = min(size.width, size.height) / 1024.0
-						let pt: (CGFloat, CGFloat) -> CGPoint = { CGPoint(x: $0 * s, y: $1 * s) }
-						let aqua = Color(red: 0.345, green: 0.902, blue: 0.878)
-
-						var lines = Path()
-						lines.move(to: pt(200, 717.2))
-						lines.addCurve(to: pt(398, 717.2), control1: pt(270, 699.2), control2: pt(340, 699.2))
-						lines.addCurve(to: pt(606, 717.2), control1: pt(444, 733.2), control2: pt(560, 733.2))
-						lines.addCurve(to: pt(824, 717.2), control1: pt(670, 699.2), control2: pt(744, 699.2))
-
-						lines.move(to: pt(502, 711.2))
-						lines.addCurve(to: pt(604, 399.2), control1: pt(500, 593.2), control2: pt(534, 471.2))
-
-						lines.move(to: pt(516, 711.2))
-						lines.addCurve(to: pt(700, 547.2), control1: pt(544, 633.2), control2: pt(606, 567.2))
-
-						lines.move(to: pt(490, 711.2))
-						lines.addCurve(to: pt(364, 609.2), control1: pt(466, 653.2), control2: pt(424, 621.2))
-
-						context.stroke(
-							lines,
-							with: .color(aqua),
-							style: StrokeStyle(lineWidth: 76 * s, lineCap: .round, lineJoin: .round)
-						)
-
-						let drops: [(CGFloat, CGFloat, CGFloat)] = [
-							(684.3, 312.8, 36),
-							(805.2, 522.6, 30),
-							(267.2, 588.4, 25),
-						]
-						for (cx, cy, r) in drops {
-							let rect = CGRect(x: (cx - r) * s, y: (cy - r) * s, width: r * 2 * s, height: r * 2 * s)
-							context.fill(Path(ellipseIn: rect), with: .color(aqua))
-						}
-					}
+		GeometryReader { geo in
+			let side = geo.size.width * 0.82
+			ZStack {
+				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+					.fill(Color(red: 248 / 255, green: 140 / 255, blue: 115 / 255))
+					.shadow(color: .black.opacity(0.24), radius: 1, y: 0.5)
+				IncoMark()
+					.fill(Color(red: 250 / 255, green: 249 / 255, blue: 247 / 255))
 					.frame(width: side, height: side)
-				}
-				.frame(width: side, height: side)
-				.position(x: geo.size.width / 2, y: geo.size.height / 2)
 			}
+			.frame(width: side, height: side)
+			.position(x: geo.size.width / 2, y: geo.size.height / 2)
 		}
+	}
+}
+
+private struct IncoMark: Shape {
+	// Normalized to the 256×256 official incoai logo grid.
+	private static let polygons: [[(CGFloat, CGFloat)]] = [
+		[(97, 57), (199, 57), (158, 93), (94, 93), (76, 109), (56, 109), (56, 93)],
+		[(181, 93), (199, 93), (199, 109), (158, 146), (94, 146), (76, 162), (56, 162), (56, 146), (97, 109), (162, 109)],
+		[(181, 146), (199, 146), (199, 162), (158, 198), (56, 198), (97, 162), (162, 162)],
+	]
+
+	func path(in rect: CGRect) -> Path {
+		let scale = min(rect.width, rect.height) / 256.0
+		var path = Path()
+		for points in Self.polygons {
+			path.addLines(points.map { CGPoint(x: rect.minX + $0.0 * scale, y: rect.minY + $0.1 * scale) })
+			path.closeSubpath()
+		}
+		return path
 	}
 }
 
