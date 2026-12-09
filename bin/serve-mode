@@ -875,7 +875,9 @@ stop_omlx() {
 start_omlx() {
 	local profile=${1:-solo}
 	local use_app=0
-	[[ ${OMLX_HEADLESS:-0} != 1 && -d /Applications/oMLX.app ]] && use_app=1
+	# Default to headless omlx-cli to avoid oMLX.app's false-positive "Menubar Icon Hidden"
+	# modal alert on macOS with menu bar auto-hide (jundot/omlx#5298). Set OMLX_HEADLESS=0 to use oMLX.app.
+	[[ ${OMLX_HEADLESS:-1} == 0 && -d /Applications/oMLX.app ]] && use_app=1
 
 	if omlx_answering; then
 		if (( ! use_app )) || is_running "$OMLX_APP"; then
