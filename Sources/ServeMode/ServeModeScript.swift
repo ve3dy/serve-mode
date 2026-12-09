@@ -100,6 +100,95 @@ enum ServeModeScript {
 		}
 	}
 
+	/// `serve-mode engines --json`; full catalog of supported engines with install state and versions.
+	static func engines(done: @escaping @MainActor (EngineCatalog?, String?) -> Void) {
+		run(["engines", "--json"]) { result in
+			if result.status == 0, let cat = try? JSONDecoder().decode(EngineCatalog.self, from: Data(result.stdout.utf8)) {
+				done(cat, nil)
+			} else {
+				done(nil, result.failureText)
+			}
+		}
+	}
+
+	/// Runs serve-mode streaming combined stdout+stderr lines on the main thread; returns the running Process for cancellation.
+	@discardableResult
+	static func stream(
+		_ args: [String],
+		onLine: @escaping @MainActor (String) -> Void,
+		done: @escaping @MainActor (Result) -> Void
+	) -> Process? {
+		let process = Process()
+		process.executableURL = URL(fileURLWithPath: path)
+		process.arguments = args
+		var env = ProcessInfo.processInfo.environment
+		env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:\(home)/.local/bin"
+		process.environment = env
+
+		let outPipe = Pipe()
+		let errPipe = Pipe()
+		process.standardOutput = outPipe
+		process.standardError = errPipe
+		process.standardInput = FileHandle.nullDevice
+
+		do {
+			try process.run()
+		} catch {
+			let msg = "Could not run \(path): \(error.localizedDescription)"
+			DispatchQueue.main.async { MainActor.assumeIsolated { done(Result(status: -1, stdout: "", stderr: msg)) } }
+			return nil
+		}
+
+		DispatchQueue.global(qos: .userInitiated).async {
+			let outLock = NSLock()
+			var allOut = ""
+			var allErr = ""
+
+			func pump(_ handle: FileHandle, isErr: Bool) {
+				var buf = Data()
+				while true {
+					let chunk = handle.availableData
+					if chunk.isEmpty { break }
+					buf.append(chunk)
+					while let nl = buf.firstIndex(of: 0x0A) {
+						let lineData = buf[..<nl]
+						buf.removeSubrange(...nl)
+						let line = String(decoding: lineData, as: UTF8.self)
+							.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+						outLock.lock()
+						if isErr { allErr += line + "\n" } else { allOut += line + "\n" }
+						outLock.unlock()
+						if !line.isEmpty {
+							DispatchQueue.main.async { MainActor.assumeIsolated { onLine(line) } }
+						}
+					}
+				}
+				if !buf.isEmpty {
+					let line = String(decoding: buf, as: UTF8.self)
+						.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+					outLock.lock()
+					if isErr { allErr += line } else { allOut += line }
+					outLock.unlock()
+					if !line.isEmpty {
+						DispatchQueue.main.async { MainActor.assumeIsolated { onLine(line) } }
+					}
+				}
+			}
+
+			let errDone = DispatchSemaphore(value: 0)
+			DispatchQueue.global(qos: .userInitiated).async {
+				pump(errPipe.fileHandleForReading, isErr: true)
+				errDone.signal()
+			}
+			pump(outPipe.fileHandleForReading, isErr: false)
+			errDone.wait()
+			process.waitUntilExit()
+			let res = Result(status: process.terminationStatus, stdout: allOut, stderr: allErr)
+			DispatchQueue.main.async { MainActor.assumeIsolated { done(res) } }
+		}
+		return process
+	}
+
 	private static func extractNumber(pattern: String, in text: String) -> Double? {
 		guard let rx = try? NSRegularExpression(pattern: pattern),
 		      let match = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),

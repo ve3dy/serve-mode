@@ -17,14 +17,20 @@
       <img src="docs/panel.png" alt="Serve Mode menu-bar popover" width="318">
     </td>
     <td width="62%" valign="top" align="center">
-      <img src="docs/procs.png" alt="Memory & Processes window" width="100%">
+      <img src="docs/engines.png" alt="Local LLM Engines installer window" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/procs.png" alt="Memory & Processes window" width="76%">
     </td>
   </tr>
 </table>
 
 ## Features
 
-- **Auto-detection:** Automatically detects installed engines (oMLX, Splash, MLX-Serve, Darkbloom, Sushi, TensorFold), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
+- **Engine installer & new-Mac setup:** Install, update, or remove official releases (oMLX, Darkbloom, Splash, Sushi, TensorFold, MLX-Serve) directly from the **Engines** window or `serve-mode install <engine>`, even on a fresh Mac without Homebrew.
+- **Auto-detection:** Automatically detects installed engines (hiding uninstalled apps until you install them), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
 - **Built-in OpenAI router:** Zero-dependency local router on `http://127.0.0.1:11230/v1` with dynamic co-serve and auto-swap. Start it in one click from the menu bar or via `serve-mode router start`.
 - **Multi-select co-serve:** Run one engine or co-serve multiple together with live RAM estimates, red over-budget blocking, and per-engine startup spinners.
 - **Model picker:** Choose which local model(s) each runner loads directly from the popover.
@@ -57,6 +63,8 @@ Admin actions (`purge`, `memory_pressure -S`, `metal-limit`) use passwordless `s
 serve-mode serve darkbloom,omlx --keep-apps   # co-serve engines (omit --keep-apps to quit other apps)
 serve-mode omlx | splash | darkbloom | sushi | tensorfold | mlx
 serve-mode router start | stop | status       # unified OpenAI router on :11230/v1
+serve-mode engines [--json]                   # list supported engines, versions & install status
+serve-mode install | uninstall <engine>       # download/install or remove an engine (keeps models)
 serve-mode models                             # list local models & selections
 serve-mode set-models <engine> <m1,m2>        # set models for a runner
 serve-mode metal-limit [GB | auto]            # show or set Metal wired limit

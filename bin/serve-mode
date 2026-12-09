@@ -10,6 +10,9 @@
 #   serve-mode dual        alias for `serve-mode serve darkbloom,omlx`
 #   serve-mode models [--json]                  list discovered local models and selected models per runner
 #   serve-mode set-models <engine> <m1,m2,...>  save selected model(s) for a runner (also updates Darkbloom config)
+#   serve-mode engines [--json]                 list supported LLM engines, install status, and versions
+#   serve-mode install <engine>                 download and install an official LLM engine release
+#   serve-mode uninstall <engine>               stop and remove an engine (preserves downloaded model weights)
 #   serve-mode restore [--force]  on boot, restore saved Metal limit and selected engine(s) in background/tray
 #   serve-mode off         reopen the apps and services that serve mode closed; serving continues
 #   serve-mode stop        stop all LLM servers and purge file cache (free GPU/RAM for ComfyUI without quitting apps)
@@ -1287,6 +1290,7 @@ PY
 	fi
 
 	local bin=$OMLX_BIN
+	[[ -x $bin ]] || bin="$HOME/Applications/oMLX.app/Contents/MacOS/omlx-cli"
 	[[ -x $bin ]] || bin=$(command -v omlx-cli 2>/dev/null || true)
 	if [[ -z $bin || ! -x $bin ]]; then
 		log "omlx-cli binary not found ($OMLX_BIN)"
@@ -1996,16 +2000,18 @@ installed_engines_json() {
 	if [[ -x $DARKBLOOM ]] || command -v darkbloom >/dev/null 2>&1 || [[ -d "$HOME/.darkbloom/Darkbloom.app" ]] || [[ -d /Applications/Darkbloom.app ]]; then
 		installed+=(darkbloom)
 	fi
-	if [[ -x $OMLX_BIN ]] || command -v omlx-cli >/dev/null 2>&1 || [[ -d /Applications/oMLX.app ]] || [[ -d "$HOME/Applications/oMLX.app" ]]; then
+	if [[ -x $OMLX_BIN ]] || [[ -x "$HOME/Applications/oMLX.app/Contents/MacOS/omlx-cli" ]] || command -v omlx-cli >/dev/null 2>&1 || [[ -d /Applications/oMLX.app ]] || [[ -d "$HOME/Applications/oMLX.app" ]]; then
 		installed+=(omlx)
 	fi
-	if [[ -x $SPLASH_BIN ]] || command -v splash >/dev/null 2>&1 || [[ -d /Applications/Splash.app ]] || [[ -d "$HOME/Applications/Splash.app" ]]; then
+	# Only show Splash in the active runner list when Splash.app is installed (or explicitly opted-in via SPLASH_SHOW_CLI=1),
+	# avoiding clutter when the splash CLI is only installed as an internal backend for oMLX.
+	if [[ -d /Applications/Splash.app ]] || [[ -d "$HOME/Applications/Splash.app" ]] || [[ ${SPLASH_SHOW_CLI:-0} == 1 ]]; then
 		installed+=(splash)
 	fi
 	if [[ -x $SUSHI_BIN ]] || command -v sushi >/dev/null 2>&1; then
 		installed+=(sushi)
 	fi
-	if [[ -x $TENSORFOLD_SERVE ]] || [[ -d /Applications/TensorFold.app ]] || [[ -d "$HOME/Applications/TensorFold.app" ]] || [[ -x "$HOME/.local/tensorfold/current/bin/tensorfold-native" ]]; then
+	if [[ -x $TENSORFOLD_SERVE ]] || [[ -d /Applications/TensorFold.app ]] || [[ -d "$HOME/Applications/TensorFold.app" ]] || [[ -x "$HOME/.local/tensorfold/current/bin/tensorfold-native" ]] || command -v tensorfold-native >/dev/null 2>&1 || command -v tensorfold >/dev/null 2>&1; then
 		installed+=(tensorfold)
 	fi
 	if [[ -d /Applications/MLX-Serve.app ]] || [[ -d "$HOME/Applications/MLX-Serve.app" ]] || command -v mlx-serve >/dev/null 2>&1; then
@@ -2016,6 +2022,518 @@ installed_engines_json() {
 	else
 		printf '%s\n' "${installed[@]}" | jq -R . | jq -cs .
 	fi
+}
+
+# Full catalog of supported LLM engines with install status, version, source, and metadata.
+engines_catalog_json() {
+	OMLX_BIN_ENV="$OMLX_BIN" SPLASH_BIN_ENV="$SPLASH_BIN" SUSHI_BIN_ENV="$SUSHI_BIN" \
+	TENSORFOLD_SERVE_ENV="$TENSORFOLD_SERVE" DARKBLOOM_BIN_ENV="$DARKBLOOM" \
+	SPLASH_SHOW_CLI_ENV="${SPLASH_SHOW_CLI:-0}" /usr/bin/python3 - <<'PY'
+import json, os, plistlib, shutil, subprocess
+
+home = os.path.expanduser("~")
+brew_path = shutil.which("brew") or ("/opt/homebrew/bin/brew" if os.path.exists("/opt/homebrew/bin/brew") else None)
+
+def find_app(*paths):
+    for p in paths:
+        if p and os.path.isdir(p):
+            return p
+    return None
+
+def app_version(app_path):
+    if not app_path:
+        return None
+    plist = os.path.join(app_path, "Contents", "Info.plist")
+    try:
+        with open(plist, "rb") as f:
+            d = plistlib.load(f)
+        v = str(d.get("CFBundleShortVersionString") or d.get("CFBundleVersion") or "").strip()
+        return v or None
+    except Exception:
+        return None
+
+def cmd_version(cmd, args):
+    if not cmd:
+        return None
+    try:
+        out = subprocess.check_output([cmd, *args], text=True, stderr=subprocess.STDOUT, timeout=3).strip()
+        first = out.splitlines()[0] if out else ""
+        for tok in first.replace(",", " ").split():
+            cleaned = tok.lstrip("v")
+            if cleaned and cleaned[0].isdigit() and "." in cleaned:
+                return cleaned
+        return None
+    except Exception:
+        return None
+
+def find_bin(env_val, *names):
+    if env_val and os.path.isfile(env_val) and os.access(env_val, os.X_OK):
+        return env_val
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+        for prefix in ("/opt/homebrew/bin", os.path.join(home, ".local/bin")):
+            cand = os.path.join(prefix, n)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+# Check whether oMLX currently delegates to Splash CLI
+omlx_uses_splash = False
+try:
+    omlx_settings = json.load(open(os.path.join(home, ".omlx/settings.json"), "r", encoding="utf-8"))
+    if omlx_settings.get("splash_path") or (omlx_settings.get("integrations") or {}).get("splash_path"):
+        omlx_uses_splash = True
+except Exception:
+    pass
+
+# 1. Darkbloom
+db_app = find_app(os.path.join(home, ".darkbloom/Darkbloom.app"), "/Applications/Darkbloom.app", os.path.join(home, "Applications/Darkbloom.app"))
+db_bin = find_bin(os.environ.get("DARKBLOOM_BIN_ENV"), "darkbloom")
+db_ver = app_version(db_app) or cmd_version(db_bin, ["--version"])
+db_inst = bool(db_app or db_bin)
+
+# 2. oMLX
+omlx_app = find_app("/Applications/oMLX.app", os.path.join(home, "Applications/oMLX.app"))
+omlx_bin = find_bin(os.environ.get("OMLX_BIN_ENV"), "omlx-cli")
+if not omlx_bin and omlx_app:
+    c = os.path.join(omlx_app, "Contents/MacOS/omlx-cli")
+    if os.path.isfile(c) and os.access(c, os.X_OK):
+        omlx_bin = c
+omlx_ver = app_version(omlx_app)
+omlx_inst = bool(omlx_app or omlx_bin)
+
+# 3. Splash
+splash_app = find_app("/Applications/Splash.app", os.path.join(home, "Applications/Splash.app"))
+splash_bin = find_bin(os.environ.get("SPLASH_BIN_ENV"), "splash")
+splash_ver = app_version(splash_app) or cmd_version(splash_bin, ["--version"])
+splash_show_cli = os.environ.get("SPLASH_SHOW_CLI_ENV") == "1"
+splash_inst = bool(splash_app or splash_show_cli)
+splash_note = None
+if not splash_app and splash_bin:
+    vtag = f" v{splash_ver}" if splash_ver else ""
+    splash_note = f"CLI{vtag} active inside oMLX" if omlx_uses_splash else f"CLI{vtag} installed (install app to show in tray)"
+
+# 4. Sushi
+sushi_bin = find_bin(os.environ.get("SUSHI_BIN_ENV"), "sushi")
+sushi_ver = cmd_version(sushi_bin, ["--version"])
+sushi_inst = bool(sushi_bin)
+
+# 5. TensorFold
+tf_app = find_app("/Applications/TensorFold.app", os.path.join(home, "Applications/TensorFold.app"))
+tf_native = find_bin(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native"), "tensorfold-native", "tensorfold")
+tf_serve = os.environ.get("TENSORFOLD_SERVE_ENV")
+tf_has_serve = bool(tf_serve and os.path.isfile(tf_serve) and os.access(tf_serve, os.X_OK))
+tf_ver = app_version(tf_app) or cmd_version(tf_native, ["--version"])
+tf_inst = bool(tf_app or tf_native or tf_has_serve)
+
+# 6. MLX-Serve
+mlx_app = find_app("/Applications/MLX-Serve.app", os.path.join(home, "Applications/MLX-Serve.app"))
+mlx_bin = find_bin(None, "mlx-serve")
+mlx_ver = app_version(mlx_app) or cmd_version(mlx_bin, ["--version"])
+mlx_inst = bool(mlx_app or mlx_bin)
+
+engines = [
+    {
+        "id": "omlx",
+        "name": "oMLX",
+        "summary": "Fast MLX server with DFlash2 speculative decoding and Splash backend support.",
+        "homepage": "https://github.com/jundot/omlx",
+        "source": "GitHub Release · .dmg",
+        "installed": omlx_inst,
+        "app_installed": bool(omlx_app),
+        "cli_installed": bool(omlx_bin),
+        "version": omlx_ver,
+        "app_path": omlx_app,
+        "note": None,
+        "recommended": True,
+    },
+    {
+        "id": "darkbloom",
+        "name": "Darkbloom",
+        "summary": "Multi-model local daemon for Gemma, GPT-OSS, and Qwen with one-step pulls.",
+        "homepage": "https://darkbloom.dev",
+        "source": "Official installer",
+        "installed": db_inst,
+        "app_installed": bool(db_app),
+        "cli_installed": bool(db_bin),
+        "version": db_ver,
+        "app_path": db_app,
+        "note": None,
+        "recommended": True,
+    },
+    {
+        "id": "splash",
+        "name": "Splash",
+        "summary": "Standalone Apple Silicon Metal engine with native DFlash2 drafting and BF16 KV.",
+        "homepage": "https://github.com/incoai/splash",
+        "source": "GitHub Release · .dmg",
+        "installed": splash_inst,
+        "app_installed": bool(splash_app),
+        "cli_installed": bool(splash_bin),
+        "version": splash_ver,
+        "app_path": splash_app,
+        "note": splash_note,
+        "recommended": True,
+    },
+    {
+        "id": "sushi",
+        "name": "Sushi",
+        "summary": "High-throughput MoE server (DeepSeek-V4.1 STQ) with OpenAI and Anthropic APIs.",
+        "homepage": "https://github.com/beamivalice/sushi",
+        "source": "Homebrew / GitHub Release",
+        "installed": sushi_inst,
+        "app_installed": False,
+        "cli_installed": bool(sushi_bin),
+        "version": sushi_ver,
+        "app_path": None,
+        "note": None,
+        "recommended": False,
+    },
+    {
+        "id": "tensorfold",
+        "name": "TensorFold",
+        "summary": "Native Zig + Metal EXL3 engine built for ultra-low-bit large models.",
+        "homepage": "https://github.com/ashhart/TensorFold",
+        "source": "GitHub Release · .tar.gz",
+        "installed": tf_inst,
+        "app_installed": bool(tf_app),
+        "cli_installed": bool(tf_native or tf_has_serve),
+        "version": tf_ver,
+        "app_path": tf_app,
+        "note": None,
+        "recommended": False,
+    },
+    {
+        "id": "mlx",
+        "name": "MLX-Serve",
+        "summary": "Native macOS menu-bar server and Zig backend for MLX model packs.",
+        "homepage": "https://github.com/ddalcu/mlx-serve",
+        "source": "GitHub Release · .dmg",
+        "installed": mlx_inst,
+        "app_installed": bool(mlx_app),
+        "cli_installed": bool(mlx_bin),
+        "version": mlx_ver,
+        "app_path": mlx_app,
+        "note": None,
+        "recommended": False,
+    },
+]
+
+print(json.dumps({
+    "homebrew_installed": bool(brew_path),
+    "engines": engines,
+}))
+PY
+}
+
+show_engines() {
+	engines_catalog_json | jq -r '.engines[] | "  \(.id | . + (" " * (12 - length)))  \(if .installed then "installed" else "available" end)  \(.version // "-")  \(.summary)"'
+}
+
+# Fetch latest matching release asset URL & name from GitHub Releases (supports prereleases if latest is 404).
+github_release_asset() {
+	local repo=$1 regex=$2 fallback_regex=${3:-}
+	REPO="$repo" RX="$regex" FALLBACK_RX="$fallback_regex" /usr/bin/python3 - <<'PY'
+import json, os, re, sys, urllib.error, urllib.request
+
+repo = os.environ["REPO"]
+rx = re.compile(os.environ["RX"], re.I)
+fb = re.compile(os.environ["FALLBACK_RX"], re.I) if os.environ.get("FALLBACK_RX") else None
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "serve-mode",
+    })
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+releases = []
+try:
+    releases.append(fetch(f"https://api.github.com/repos/{repo}/releases/latest"))
+except Exception:
+    pass
+if not releases:
+    try:
+        data = fetch(f"https://api.github.com/repos/{repo}/releases?per_page=5")
+        if isinstance(data, list):
+            releases.extend(data)
+    except Exception as exc:
+        print(f"ERROR: Could not query GitHub releases for {repo}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+for rel in releases:
+    tag = str(rel.get("tag_name") or "").strip()
+    assets = rel.get("assets") or []
+    for pattern in [p for p in (rx, fb) if p is not None]:
+        for a in assets:
+            name = str(a.get("name") or "")
+            dl = str(a.get("browser_download_url") or "")
+            if dl and pattern.search(name):
+                sha_url = ""
+                for s in assets:
+                    if str(s.get("name") or "") == name + ".sha256":
+                        sha_url = str(s.get("browser_download_url") or "")
+                        break
+                print(f"{tag}\t{name}\t{dl}\t{sha_url}")
+                raise SystemExit(0)
+
+print(f"ERROR: No matching macOS arm64 release asset found in {repo}", file=sys.stderr)
+raise SystemExit(1)
+PY
+}
+
+# Download a GitHub release .dmg, mount silently, copy .app into /Applications (or ~/Applications), and clean up.
+install_github_dmg() {
+	local label=$1 repo=$2 regex=$3 fallback_regex=$4 app_name=$5
+	print -r -- "STEP: Checking latest $label release…"
+	local info
+	info=$(github_release_asset "$repo" "$regex" "$fallback_regex") || return 1
+	local tag name url sha_url
+	IFS=$'\t' read -r tag name url sha_url <<< "$info"
+	[[ -n $url ]] || { print -u2 "No download URL found for $label"; return 1; }
+
+	local tmp=$(mktemp -d)
+	local mount_point=""
+	cleanup_dmg() {
+		[[ -n $mount_point ]] && hdiutil detach "$mount_point" -quiet 2>/dev/null || true
+		rm -rf "$tmp"
+	}
+	trap cleanup_dmg EXIT INT TERM
+
+	print -r -- "STEP: Downloading $name ($tag)…"
+	log "install $label: downloading $url"
+	if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
+		print -u2 "Failed to download $name from $repo"
+		return 1
+	fi
+
+	print -r -- "STEP: Mounting $name…"
+	mount_point=$(hdiutil attach -nobrowse -readonly -plist "$tmp/$name" 2>>"$LOG" | /usr/bin/python3 -c '
+import plistlib, sys
+data = plistlib.loads(sys.stdin.buffer.read())
+for ent in data.get("system-entities", []):
+    mp = ent.get("mount-point")
+    if mp:
+        print(mp)
+        break
+' 2>/dev/null)
+	if [[ -z $mount_point || ! -d $mount_point ]]; then
+		print -u2 "Could not mount disk image $name"
+		return 1
+	fi
+
+	local src_app="$mount_point/$app_name"
+	if [[ ! -d $src_app ]]; then
+		src_app=$(find "$mount_point" -maxdepth 2 -name '*.app' -print -quit 2>/dev/null)
+	fi
+	if [[ -z $src_app || ! -d $src_app ]]; then
+		print -u2 "No .app bundle found inside $name"
+		return 1
+	fi
+
+	local apps_dir="/Applications"
+	if [[ ! -w /Applications ]]; then
+		apps_dir="$HOME/Applications"
+		mkdir -p "$apps_dir"
+	fi
+	local dst_app="$apps_dir/${src_app:t}"
+	print -r -- "STEP: Installing ${src_app:t} to $apps_dir…"
+	rm -rf "$dst_app"
+	if ! ditto "$src_app" "$dst_app" 2>>"$LOG"; then
+		print -u2 "Failed to copy ${src_app:t} into $apps_dir"
+		return 1
+	fi
+	xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
+	hdiutil detach "$mount_point" -quiet 2>/dev/null || true
+	mount_point=""
+	rm -rf "$tmp"
+	trap - EXIT INT TERM
+	log "install $label: installed $dst_app ($tag)"
+	print -r -- "STEP: Installed $label ($tag)"
+	return 0
+}
+
+install_engine() {
+	local eng=$1
+	mkdir -p "${LOG:h}" "$HOME/.local/bin"
+	log "serve-mode install $eng"
+	case $eng in
+		darkbloom)
+			print -r -- "STEP: Running official Darkbloom installer…"
+			if curl -fsSL https://api.darkbloom.dev/install.sh | bash 2>&1 | tee -a "$LOG"; then
+				print -r -- "STEP: Installed Darkbloom"
+				return 0
+			fi
+			print -u2 "Darkbloom installer failed; see $LOG"
+			return 1
+			;;
+		omlx)
+			local mac_major
+			mac_major=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
+			if [[ $mac_major =~ ^[0-9]+$ && $mac_major -ge 26 ]]; then
+				install_github_dmg "oMLX" "jundot/omlx" '^oMLX-.*macos26.*\.dmg$' '^oMLX-.*\.dmg$' "oMLX.app"
+			else
+				install_github_dmg "oMLX" "jundot/omlx" '^oMLX-.*macos15.*\.dmg$' '^oMLX-.*\.dmg$' "oMLX.app"
+			fi
+			;;
+		splash)
+			install_github_dmg "Splash" "incoai/splash" '^Splash-.*\.dmg$' '\.dmg$' "Splash.app"
+			;;
+		sushi)
+			if command -v brew >/dev/null 2>&1 || [[ -x /opt/homebrew/bin/brew ]]; then
+				local brew_bin=$(command -v brew 2>/dev/null || print /opt/homebrew/bin/brew)
+				print -r -- "STEP: Installing Sushi via Homebrew…"
+				if "$brew_bin" install beamivalice/tap/sushi 2>&1 | tee -a "$LOG"; then
+					local sb=$(command -v sushi 2>/dev/null || print /opt/homebrew/bin/sushi)
+					[[ -x $sb ]] && ln -sf "$sb" "$HOME/.local/bin/sushi"
+					local bar=$(command -v sushibar 2>/dev/null || print /opt/homebrew/bin/sushibar)
+					[[ -x $bar ]] && ln -sf "$bar" "$HOME/.local/bin/sushibar"
+					print -r -- "STEP: Installed Sushi"
+					return 0
+				fi
+				print -u2 "Homebrew install for Sushi failed; see $LOG"
+				return 1
+			fi
+			print -r -- "STEP: Checking latest Sushi release…"
+			local info
+			info=$(github_release_asset "beamivalice/sushi" '^sushi-bin-macos-arm64\.tar\.gz$' 'macos-arm64\.tar\.gz$') || return 1
+			local tag name url sha_url
+			IFS=$'\t' read -r tag name url sha_url <<< "$info"
+			local tmp=$(mktemp -d)
+			print -r -- "STEP: Downloading $name ($tag)…"
+			if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
+				rm -rf "$tmp"; print -u2 "Failed to download $name"; return 1
+			fi
+			if [[ -n $sha_url ]]; then
+				print -r -- "STEP: Verifying SHA-256 checksum…"
+				if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
+					if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
+						rm -rf "$tmp"; print -u2 "SHA-256 verification failed for $name"; return 1
+					fi
+				fi
+			fi
+			print -r -- "STEP: Extracting Sushi to ~/.local/sushi…"
+			rm -rf "$HOME/.local/sushi"
+			mkdir -p "$HOME/.local/sushi"
+			tar -xzf "$tmp/$name" -C "$HOME/.local/sushi" 2>>"$LOG" || { rm -rf "$tmp"; print -u2 "Failed to extract $name"; return 1; }
+			xattr -dr com.apple.quarantine "$HOME/.local/sushi" 2>/dev/null || true
+			[[ -x "$HOME/.local/sushi/sushi" ]] && ln -sf "$HOME/.local/sushi/sushi" "$HOME/.local/bin/sushi"
+			[[ -x "$HOME/.local/sushi/sushibar" ]] && ln -sf "$HOME/.local/sushi/sushibar" "$HOME/.local/bin/sushibar"
+			rm -rf "$tmp"
+			print -r -- "STEP: Installed Sushi ($tag)"
+			;;
+		tensorfold)
+			print -r -- "STEP: Checking latest TensorFold release…"
+			local info
+			info=$(github_release_asset "ashhart/TensorFold" '^tensorfold-.*-macos-arm64\.tar\.gz$' 'macos-arm64\.tar\.gz$') || return 1
+			local tag name url sha_url
+			IFS=$'\t' read -r tag name url sha_url <<< "$info"
+			local tmp=$(mktemp -d)
+			print -r -- "STEP: Downloading $name ($tag)…"
+			if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
+				rm -rf "$tmp"; print -u2 "Failed to download $name"; return 1
+			fi
+			if [[ -n $sha_url ]]; then
+				print -r -- "STEP: Verifying SHA-256 checksum…"
+				if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
+					if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
+						rm -rf "$tmp"; print -u2 "SHA-256 verification failed for $name"; return 1
+					fi
+				fi
+			fi
+			local dest_root="$HOME/.local/tensorfold"
+			local folder="${name%.tar.gz}"
+			print -r -- "STEP: Extracting TensorFold to ~/.local/tensorfold/$folder…"
+			mkdir -p "$dest_root"
+			rm -rf "$dest_root/$folder"
+			tar -xzf "$tmp/$name" -C "$dest_root" 2>>"$LOG" || { rm -rf "$tmp"; print -u2 "Failed to extract $name"; return 1; }
+			local extracted="$dest_root/$folder"
+			[[ -d $extracted ]] || extracted=$(find "$dest_root" -maxdepth 1 -type d -name 'tensorfold-*' -print -quit)
+			xattr -dr com.apple.quarantine "$extracted" 2>/dev/null || true
+			ln -sfn "$extracted" "$dest_root/current"
+			[[ -x "$dest_root/current/bin/tensorfold-native" ]] && ln -sf "$dest_root/current/bin/tensorfold-native" "$HOME/.local/bin/tensorfold-native"
+			rm -rf "$tmp"
+			print -r -- "STEP: Installed TensorFold ($tag)"
+			;;
+		mlx)
+			install_github_dmg "MLX-Serve" "ddalcu/mlx-serve" '^MLX-Serve.*\.dmg$' '\.dmg$' "MLX-Serve.app"
+			;;
+		*)
+			print -u2 "install: unknown engine '$eng' (choose: omlx, darkbloom, splash, sushi, tensorfold, mlx)"
+			return 2
+			;;
+	esac
+}
+
+uninstall_engine() {
+	local eng=$1
+	mkdir -p "${LOG:h}"
+	log "serve-mode uninstall $eng"
+	case $eng in
+		darkbloom)
+			print -r -- "STEP: Stopping Darkbloom…"
+			stop_darkbloom
+			print -r -- "STEP: Removing ~/.darkbloom (keeping model weights)…"
+			rm -rf "$HOME/.darkbloom" /Applications/Darkbloom.app "$HOME/Applications/Darkbloom.app"
+			print -r -- "STEP: Removed Darkbloom"
+			;;
+		omlx)
+			print -r -- "STEP: Stopping oMLX…"
+			stop_omlx
+			print -r -- "STEP: Removing oMLX.app (keeping ~/.omlx/models)…"
+			rm -rf /Applications/oMLX.app "$HOME/Applications/oMLX.app"
+			print -r -- "STEP: Removed oMLX"
+			;;
+		splash)
+			print -r -- "STEP: Stopping standalone Splash…"
+			stop_splash
+			print -r -- "STEP: Removing Splash.app…"
+			rm -rf /Applications/Splash.app "$HOME/Applications/Splash.app"
+			# Only remove Homebrew splash CLI if oMLX does not depend on it.
+			local omlx_uses_splash=0
+			if [[ -f "$HOME/.omlx/settings.json" ]] && jq -e '(.integrations.splash_path // .splash_path // empty) | length > 0' "$HOME/.omlx/settings.json" >/dev/null 2>&1; then
+				omlx_uses_splash=1
+			fi
+			if (( omlx_uses_splash )); then
+				print -r -- "STEP: Removed Splash.app (kept splash CLI used by oMLX)"
+			else
+				print -r -- "STEP: Removed Splash"
+			fi
+			;;
+		sushi)
+			print -r -- "STEP: Stopping Sushi…"
+			stop_sushi
+			if command -v brew >/dev/null 2>&1 && brew list --formula sushi >/dev/null 2>&1; then
+				print -r -- "STEP: Uninstalling Sushi via Homebrew…"
+				brew uninstall sushi >>"$LOG" 2>&1 || true
+			fi
+			rm -rf "$HOME/.local/sushi"
+			rm -f "$HOME/.local/bin/sushi" "$HOME/.local/bin/sushibar"
+			print -r -- "STEP: Removed Sushi (kept ~/.sushi/models)"
+			;;
+		tensorfold)
+			print -r -- "STEP: Stopping TensorFold…"
+			stop_tensorfold
+			print -r -- "STEP: Removing TensorFold (keeping ~/models)…"
+			rm -rf /Applications/TensorFold.app "$HOME/Applications/TensorFold.app"
+			rm -f "$HOME/.local/tensorfold/current" "$HOME/.local/bin/tensorfold-native"
+			print -r -- "STEP: Removed TensorFold"
+			;;
+		mlx)
+			print -r -- "STEP: Stopping MLX-Serve…"
+			stop_mlx
+			print -r -- "STEP: Removing MLX-Serve.app (keeping ~/.mlx-serve/models)…"
+			rm -rf /Applications/MLX-Serve.app "$HOME/Applications/MLX-Serve.app"
+			print -r -- "STEP: Removed MLX-Serve"
+			;;
+		*)
+			print -u2 "uninstall: unknown engine '$eng'"
+			return 2
+			;;
+	esac
 }
 
 engine_ports_json() {
@@ -2069,7 +2587,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.1.2"
+	print "0.2.0"
 }
 
 auto_update_enabled() {
@@ -2410,7 +2928,7 @@ acquire_engine_lock() {
 	trap release_engine_lock EXIT INT TERM HUP
 }
 
-usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
+usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
 	serve|darkbloom|mlx|tensorfold|sushi|omlx|splash|dual|*,*)
@@ -2447,6 +2965,21 @@ case ${1:-} in
 		fi
 		;;
 	_serve) trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
+	engines)
+		case ${2:-} in
+			'') show_engines ;;
+			--json) engines_catalog_json ;;
+			*) usage ;;
+		esac
+		;;
+	install)
+		[[ -n ${2:-} ]] || usage
+		trim_log; install_engine "$2"
+		;;
+	uninstall)
+		[[ -n ${2:-} ]] || usage
+		trim_log; acquire_engine_lock; uninstall_engine "$2"
+		;;
 	models)
 		case ${2:-} in
 			'') models_catalog_json | jq -r '.available | to_entries[] | "\(.key): " + ([.value[] | "\(.id) (\(.size_gib) GB)"] | join(", "))' ;;

@@ -16,6 +16,17 @@ final class Controller: ObservableObject {
 	/// Engines currently transitioning so rows & header show live spinners until ready/stopped.
 	@Published private(set) var startingEngines: Set<EngineID> = []
 	@Published private(set) var stoppingEngines: Set<EngineID> = []
+	/// Engine catalog & live installer state (shared by the popover onboarding and Engines window).
+	@Published private(set) var engineCatalog: EngineCatalog?
+	@Published private(set) var loadingCatalog = false
+	@Published private(set) var catalogError: String?
+	@Published private(set) var activeInstallEngine: String?
+	@Published private(set) var activeInstallMode: String? // "install" | "uninstall"
+	@Published private(set) var installStepText: String?
+	@Published private(set) var installLogLines: [String] = []
+	@Published private(set) var installErrors: [String: String] = [:]
+	@Published private(set) var engineBanner: String?
+	private var installProcess: Process?
 	private var refreshing = false
 	private var lastNotifiedUpdateVersion: String?
 	private var transitionTimer: Timer?
@@ -482,6 +493,10 @@ final class Controller: ObservableObject {
 		ProcessManagerWindow.shared.show(controller: self)
 	}
 
+	func openEngines() {
+		EnginesWindow.shared.show(controller: self)
+	}
+
 	func openLog() {
 		LogWindow.shared.show()
 	}
@@ -490,10 +505,112 @@ final class Controller: ObservableObject {
 		AboutWindow.shared.show(controller: self)
 	}
 
+	// MARK: Engine catalog & one-click install/uninstall
+
+	func refreshEngineCatalog(force: Bool = false) {
+		if loadingCatalog && !force { return }
+		loadingCatalog = true
+		ServeModeScript.engines { [weak self] cat, err in
+			guard let self else { return }
+			self.loadingCatalog = false
+			if let cat { self.engineCatalog = cat }
+			self.catalogError = err
+			self.onChange()
+		}
+	}
+
+	func installEngine(_ id: String, displayName: String) {
+		guard activeInstallEngine == nil else { return }
+		activeInstallEngine = id
+		activeInstallMode = "install"
+		installStepText = "Starting \(displayName) install…"
+		installLogLines = []
+		installErrors.removeValue(forKey: id)
+		engineBanner = nil
+		onChange()
+
+		installProcess = ServeModeScript.stream(["install", id], onLine: { [weak self] line in
+			guard let self else { return }
+			if line.hasPrefix("STEP: ") {
+				self.installStepText = String(line.dropFirst(6))
+			} else {
+				self.installLogLines.append(line)
+				if self.installLogLines.count > 120 {
+					self.installLogLines.removeFirst(self.installLogLines.count - 120)
+				}
+			}
+		}, done: { [weak self] result in
+			guard let self else { return }
+			let wasCancelled = (self.installProcess == nil)
+			self.installProcess = nil
+			self.activeInstallEngine = nil
+			self.activeInstallMode = nil
+			self.installStepText = nil
+			if result.status == 0 {
+				self.showEngineBanner("Installed \(displayName)")
+				self.onFlash("Installed \(displayName)")
+			} else if !wasCancelled {
+				let msg = result.failureText.split(separator: "\n").last.map(String.init) ?? result.failureText
+				self.installErrors[id] = msg
+			}
+			self.refresh()
+			self.refreshEngineCatalog(force: true)
+		})
+	}
+
+	func uninstallEngine(_ id: String, displayName: String) {
+		guard activeInstallEngine == nil else { return }
+		activeInstallEngine = id
+		activeInstallMode = "uninstall"
+		installStepText = "Removing \(displayName)…"
+		installLogLines = []
+		installErrors.removeValue(forKey: id)
+		engineBanner = nil
+		onChange()
+
+		installProcess = ServeModeScript.stream(["uninstall", id], onLine: { [weak self] line in
+			guard let self else { return }
+			if line.hasPrefix("STEP: ") {
+				self.installStepText = String(line.dropFirst(6))
+			} else {
+				self.installLogLines.append(line)
+			}
+		}, done: { [weak self] result in
+			guard let self else { return }
+			self.installProcess = nil
+			self.activeInstallEngine = nil
+			self.activeInstallMode = nil
+			self.installStepText = nil
+			if result.status == 0 {
+				self.showEngineBanner("Removed \(displayName)")
+				self.onFlash("Removed \(displayName)")
+			} else {
+				let msg = result.failureText.split(separator: "\n").last.map(String.init) ?? result.failureText
+				self.installErrors[id] = msg
+			}
+			self.refresh()
+			self.refreshEngineCatalog(force: true)
+		})
+	}
+
+	func cancelEngineInstall() {
+		guard let proc = installProcess else { return }
+		installProcess = nil
+		proc.terminate()
+		installStepText = "Cancelling…"
+	}
+
+	private func showEngineBanner(_ text: String) {
+		engineBanner = text
+		DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+			if self?.engineBanner == text { self?.engineBanner = nil }
+		}
+	}
+
 	var currentVersion: String {
 		if let v = status?.version, !v.isEmpty { return v }
 		if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
-		return "0.1.2"
+		return "0.2.0"
 	}
 
 	func notifyIfJustUpdated() {

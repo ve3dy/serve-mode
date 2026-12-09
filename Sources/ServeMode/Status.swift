@@ -137,6 +137,28 @@ struct UpdateInfo: Decodable, Equatable {
 	let error: String?
 }
 
+struct EngineCatalogItem: Decodable, Equatable, Identifiable {
+	let id: String
+	let name: String
+	let summary: String
+	let homepage: String
+	let source: String
+	let installed: Bool
+	let app_installed: Bool
+	let cli_installed: Bool
+	let version: String?
+	let app_path: String?
+	let note: String?
+	let recommended: Bool
+
+	var engineID: EngineID? { EngineID(rawValue: id) }
+}
+
+struct EngineCatalog: Decodable, Equatable {
+	let homebrew_installed: Bool
+	let engines: [EngineCatalogItem]
+}
+
 struct Status: Decodable, Equatable {
 	let version: String?
 	let auto_update: Bool?

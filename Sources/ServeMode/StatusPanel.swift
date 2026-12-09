@@ -100,6 +100,9 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		case .openProcessManager:
 			popover.performClose(nil)
 			controller.openProcessManager()
+		case .openEngines:
+			popover.performClose(nil)
+			controller.openEngines()
 		case .openLog:
 			popover.performClose(nil)
 			controller.openLog()
@@ -116,7 +119,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case applySelection, stopServers, cleanRAM, openProcessManager, openLog, openAbout, quit
+	case applySelection, stopServers, cleanRAM, openProcessManager, openEngines, openLog, openAbout, quit
 }
 
 struct PanelView: View {
@@ -177,17 +180,12 @@ struct PanelView: View {
 			// Zone 1: Multi-select runners (auto-filtered to installed engines) + inline model drawers
 			let engines = status?.visibleEngines ?? EngineID.allCases
 			if engines.isEmpty {
-				VStack(alignment: .leading, spacing: 3) {
-					Text("No local LLM engines found")
-						.font(.system(size: 12, weight: .medium))
-						.foregroundStyle(.secondary)
-					Text("Install oMLX, Splash, MLX-Serve, Darkbloom, Sushi, or TensorFold to get started.")
-						.font(.system(size: 11))
-						.foregroundStyle(.tertiary)
-						.fixedSize(horizontal: false, vertical: true)
-				}
-				.padding(.horizontal, UI.insetX)
-				.padding(.vertical, 8)
+				NewMacOnboardingCard(
+					controller: controller,
+					onBrowseAll: { perform(.openEngines) }
+				)
+				.padding(.horizontal, 8)
+				.padding(.vertical, 4)
 			} else {
 				VStack(spacing: 2) {
 					ForEach(engines) { engine in
@@ -243,6 +241,19 @@ struct PanelView: View {
 					enabled: true
 				) { perform(.openProcessManager) }
 					.help("Inspect grouped apps, jobs, and servers; stop selectively or run Deep Clean.")
+
+				let uninstalledCount = status.map { max(0, EngineID.allCases.count - $0.visibleEngines.count) } ?? 0
+				ActionRow(
+					title: "Engines",
+					symbol: "square.and.arrow.down",
+					detail: controller.activeInstallEngine != nil
+						? "Installing…"
+						: (uninstalledCount > 0 ? "\(uninstalledCount) available" : nil),
+					detailTint: controller.activeInstallEngine != nil ? Color.accentColor : nil,
+					showsDisclosure: true,
+					enabled: true
+				) { perform(.openEngines) }
+					.help("Download, update, or remove local LLM engines for Apple silicon.")
 
 				ActionRow(
 					title: "Clean RAM",
@@ -314,6 +325,90 @@ struct PanelView: View {
 		if running.isEmpty { return "Idle" }
 		if running.count == 1 { return running[0].displayName }
 		return "Co-serving · \(running.count)"
+	}
+}
+
+// MARK: First-run onboarding empty state (brand-new Mac with zero engines installed)
+
+private struct NewMacOnboardingCard: View {
+	@ObservedObject var controller: Controller
+	let onBrowseAll: () -> Void
+
+	private struct QuickPick: Identifiable {
+		let engine: EngineID
+		let tagline: String
+		var id: String { engine.rawValue }
+	}
+
+	private let picks: [QuickPick] = [
+		QuickPick(engine: .omlx, tagline: "MLX + DFlash2 drafting"),
+		QuickPick(engine: .darkbloom, tagline: "Multi-model serving"),
+		QuickPick(engine: .splash, tagline: "Apple Silicon Metal"),
+	]
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 8) {
+			VStack(alignment: .leading, spacing: 2) {
+				Text("Set up local LLMs")
+					.font(.system(size: 12.5, weight: .semibold))
+				Text("Pick an engine to download and start serving.")
+					.font(.system(size: 11))
+					.foregroundStyle(.secondary)
+			}
+			.padding(.horizontal, 4)
+
+			VStack(spacing: 2) {
+				ForEach(picks) { pick in
+					let isInstalling = controller.activeInstallEngine == pick.id
+					let err = controller.installErrors[pick.id]
+					HStack(spacing: 9) {
+						EngineBadgeIcon(engine: pick.engine)
+							.frame(width: 24, height: 24)
+						VStack(alignment: .leading, spacing: 1) {
+							Text(pick.engine.displayName)
+								.font(.system(size: 12, weight: .medium))
+							Text(isInstalling
+								? (controller.installStepText ?? "Installing…")
+								: (err ?? pick.tagline))
+								.font(.system(size: 10.5))
+								.foregroundStyle(isInstalling ? Color.accentColor : (err != nil ? UI.danger : .secondary))
+								.lineLimit(1)
+						}
+						Spacer(minLength: 6)
+						if isInstalling {
+							ProgressView().controlSize(.mini)
+						} else {
+							Button(err != nil ? "Retry" : "Install") {
+								controller.installEngine(pick.id, displayName: pick.engine.displayName)
+							}
+							.controlSize(.mini)
+							.buttonStyle(.bordered)
+							.disabled(controller.activeInstallEngine != nil)
+						}
+					}
+					.padding(.horizontal, 6)
+					.padding(.vertical, 4.5)
+					.background(
+						RoundedRectangle(cornerRadius: UI.rowRadius, style: .continuous)
+							.fill(Color.primary.opacity(0.04))
+					)
+				}
+			}
+
+			Button(action: onBrowseAll) {
+				HStack(spacing: 4) {
+					Text("Browse all \(EngineID.allCases.count) engines")
+						.font(.system(size: 11, weight: .medium))
+					Image(systemName: "chevron.right")
+						.font(.system(size: 9.5, weight: .semibold))
+				}
+				.foregroundStyle(Color.accentColor)
+				.padding(.horizontal, 4)
+				.padding(.top, 1)
+			}
+			.buttonStyle(.plain)
+		}
+		.padding(6)
 	}
 }
 
