@@ -71,9 +71,80 @@ struct EngineBadgeIcon: View {
 		switch engine {
 		case .darkbloom: DarkbloomIcon()
 		case .omlx: AppIconView(bundleID: "app.omlx", fallbackSymbol: "cpu")
+		case .splash: SplashIcon()
 		case .sushi: SushiIcon()
 		case .tensorfold: AppIconView(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")
 		case .mlx: AppIconView(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")
+		}
+	}
+}
+
+/// Uses Splash.app's real icon when installed (`ai.inco.splash`), else renders Splash's official
+/// AppIcon vector mark (deep ocean gradient + aqua wave & droplets from `app/AppIcon.icon`).
+struct SplashIcon: View {
+	var body: some View {
+		if let img = AppIconCache.icon(forBundleID: "ai.inco.splash") {
+			Image(nsImage: img)
+				.resizable()
+				.interpolation(.high)
+				.aspectRatio(contentMode: .fit)
+		} else {
+			GeometryReader { geo in
+				let side = geo.size.width * 0.82
+				ZStack {
+					RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+						.fill(
+							LinearGradient(
+								colors: [
+									Color(red: 0.051, green: 0.208, blue: 0.314),
+									Color(red: 0.027, green: 0.133, blue: 0.200),
+								],
+								startPoint: .top,
+								endPoint: .bottom
+							)
+						)
+						.shadow(color: .black.opacity(0.24), radius: 1, y: 0.5)
+					Canvas { context, size in
+						let s = min(size.width, size.height) / 1024.0
+						let pt: (CGFloat, CGFloat) -> CGPoint = { CGPoint(x: $0 * s, y: $1 * s) }
+						let aqua = Color(red: 0.345, green: 0.902, blue: 0.878)
+
+						var lines = Path()
+						lines.move(to: pt(200, 717.2))
+						lines.addCurve(to: pt(398, 717.2), control1: pt(270, 699.2), control2: pt(340, 699.2))
+						lines.addCurve(to: pt(606, 717.2), control1: pt(444, 733.2), control2: pt(560, 733.2))
+						lines.addCurve(to: pt(824, 717.2), control1: pt(670, 699.2), control2: pt(744, 699.2))
+
+						lines.move(to: pt(502, 711.2))
+						lines.addCurve(to: pt(604, 399.2), control1: pt(500, 593.2), control2: pt(534, 471.2))
+
+						lines.move(to: pt(516, 711.2))
+						lines.addCurve(to: pt(700, 547.2), control1: pt(544, 633.2), control2: pt(606, 567.2))
+
+						lines.move(to: pt(490, 711.2))
+						lines.addCurve(to: pt(364, 609.2), control1: pt(466, 653.2), control2: pt(424, 621.2))
+
+						context.stroke(
+							lines,
+							with: .color(aqua),
+							style: StrokeStyle(lineWidth: 76 * s, lineCap: .round, lineJoin: .round)
+						)
+
+						let drops: [(CGFloat, CGFloat, CGFloat)] = [
+							(684.3, 312.8, 36),
+							(805.2, 522.6, 30),
+							(267.2, 588.4, 25),
+						]
+						for (cx, cy, r) in drops {
+							let rect = CGRect(x: (cx - r) * s, y: (cy - r) * s, width: r * 2 * s, height: r * 2 * s)
+							context.fill(Path(ellipseIn: rect), with: .color(aqua))
+						}
+					}
+					.frame(width: side, height: side)
+				}
+				.frame(width: side, height: side)
+				.position(x: geo.size.width / 2, y: geo.size.height / 2)
+			}
 		}
 	}
 }

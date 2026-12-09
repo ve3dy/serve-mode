@@ -35,10 +35,11 @@ DARKBLOOM_TOKEN_PATH = os.path.join(HOME, ".darkbloom", "local_token")
 STATE_DIR = os.path.join(HOME, ".local", "state", "serve-mode")
 MODE_FILE = os.path.join(STATE_DIR, "mode")
 
-ENGINE_ORDER = ["darkbloom", "omlx", "sushi", "tensorfold", "mlx"]
+ENGINE_ORDER = ["darkbloom", "omlx", "splash", "sushi", "tensorfold", "mlx"]
 DEFAULT_PORTS = {
     "darkbloom": 8001,
     "omlx": 8000,
+    "splash": 11237,
     "sushi": 12345,
     "tensorfold": 11235,
     "mlx": 11234,
@@ -46,6 +47,7 @@ DEFAULT_PORTS = {
 ENGINE_OVERHEAD_GIB = {
     "darkbloom": 14.0,
     "omlx": 20.0,
+    "splash": 18.0,
     "sushi": 18.0,
     "tensorfold": 20.0,
     "mlx": 18.0,
@@ -219,7 +221,8 @@ class RouterState:
             for m in avail.get(eng, []) or []:
                 mid = m.get("id")
                 if mid:
-                    catalog[mid] = eng
+                    if mid not in catalog:
+                        catalog[mid] = eng
                     sizes[(eng, mid)] = float(m.get("size_gib") or 0.0)
         return catalog, sizes
 
@@ -247,6 +250,9 @@ class RouterState:
         threads = []
 
         def _worker(idx, eng):
+            if eng == "splash" and ports.get("splash") == ports.get("omlx") and not meta.get("splash_running"):
+                results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
+                return
             results[idx] = probe_backend(eng, ports[eng])
 
         for i, eng in enumerate(engines):

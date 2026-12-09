@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>macOS menu-bar app &amp; CLI for local LLM servers, unified memory, and Metal limits on Apple silicon.</b><br>
-  Supports <a href="https://darkbloom.dev">Darkbloom</a>, oMLX, Sushi, TensorFold, and MLX-Serve.
+  Supports <a href="https://darkbloom.dev">Darkbloom</a>, oMLX, <a href="https://github.com/incoai/splash">Splash</a>, Sushi, TensorFold, and MLX-Serve.
 </p>
 
 ---
@@ -24,7 +24,7 @@
 
 ## Features
 
-- **Auto-detection:** Automatically detects installed engines (oMLX, MLX-Serve, Darkbloom, Sushi, TensorFold), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
+- **Auto-detection:** Automatically detects installed engines (oMLX, Splash, MLX-Serve, Darkbloom, Sushi, TensorFold), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
 - **Built-in OpenAI router:** Zero-dependency local router on `http://127.0.0.1:11230/v1` with dynamic co-serve and auto-swap. Start it in one click from the menu bar or via `serve-mode router start`.
 - **Multi-select co-serve:** Run one engine or co-serve multiple together with live RAM estimates, red over-budget blocking, and per-engine startup spinners.
 - **Model picker:** Choose which local model(s) each runner loads directly from the popover.
@@ -55,7 +55,7 @@ Admin actions (`purge`, `memory_pressure -S`, `metal-limit`) use passwordless `s
 
 ```sh
 serve-mode serve darkbloom,omlx --keep-apps   # co-serve engines (omit --keep-apps to quit other apps)
-serve-mode omlx | darkbloom | sushi | tensorfold | mlx
+serve-mode omlx | splash | darkbloom | sushi | tensorfold | mlx
 serve-mode router start | stop | status       # unified OpenAI router on :11230/v1
 serve-mode models                             # list local models & selections
 serve-mode set-models <engine> <m1,m2>        # set models for a runner
@@ -77,4 +77,4 @@ make release     # build dist/ServeMode-v<VERSION>-arm64.tar.gz + SHA256SUMS.txt
 make uninstall   # remove app and login agent
 ```
 
-Protected apps (`KEEP_APPS`), heavy-job threshold (`HEAVY_GIB`), and engine binary overrides (`OMLX_BIN`, `SUSHI_BIN`, `TENSORFOLD_SERVE`) live at the top of [`bin/serve-mode`](bin/serve-mode).
+Protected apps (`KEEP_APPS`), heavy-job threshold (`HEAVY_GIB`), and engine binary overrides (`OMLX_BIN`, `SPLASH_BIN`, `SUSHI_BIN`, `TENSORFOLD_SERVE`) live at the top of [`bin/serve-mode`](bin/serve-mode).

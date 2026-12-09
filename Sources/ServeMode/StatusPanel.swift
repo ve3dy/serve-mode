@@ -181,7 +181,7 @@ struct PanelView: View {
 					Text("No local LLM engines found")
 						.font(.system(size: 12, weight: .medium))
 						.foregroundStyle(.secondary)
-					Text("Install oMLX, MLX-Serve, Darkbloom, Sushi, or TensorFold to get started.")
+					Text("Install oMLX, Splash, MLX-Serve, Darkbloom, Sushi, or TensorFold to get started.")
 						.font(.system(size: 11))
 						.foregroundStyle(.tertiary)
 						.fixedSize(horizontal: false, vertical: true)

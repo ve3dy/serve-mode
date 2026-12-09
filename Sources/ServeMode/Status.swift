@@ -35,7 +35,7 @@ enum MetalLimit {
 }
 
 enum EngineID: String, CaseIterable, Identifiable, Hashable {
-	case darkbloom, omlx, sushi, tensorfold, mlx
+	case darkbloom, omlx, splash, sushi, tensorfold, mlx
 
 	var id: String { rawValue }
 
@@ -43,6 +43,7 @@ enum EngineID: String, CaseIterable, Identifiable, Hashable {
 		switch self {
 		case .darkbloom: return "Darkbloom"
 		case .omlx: return "oMLX"
+		case .splash: return "Splash"
 		case .sushi: return "Sushi"
 		case .tensorfold: return "TensorFold"
 		case .mlx: return "MLX-Serve"
@@ -59,6 +60,7 @@ enum EngineID: String, CaseIterable, Identifiable, Hashable {
 		switch self {
 		case .darkbloom: return 45
 		case .omlx: return 80
+		case .splash: return 75
 		case .sushi: return 200
 		case .tensorfold: return 210
 		case .mlx: return 200
@@ -70,6 +72,7 @@ enum EngineID: String, CaseIterable, Identifiable, Hashable {
 		switch self {
 		case .darkbloom: return 14
 		case .omlx: return coServing ? 20 : 34
+		case .splash: return coServing ? 14 : 22
 		case .sushi: return 18
 		case .tensorfold: return 20
 		case .mlx: return 18
@@ -147,6 +150,8 @@ struct Status: Decodable, Equatable {
 	let sushi_answering: Bool
 	let omlx_running: Bool
 	let omlx_answering: Bool
+	let splash_running: Bool?
+	let splash_answering: Bool?
 	let dual_active: Bool?
 	let quit_apps_count: Int?
 	let installed_engines: [String]?
@@ -191,6 +196,7 @@ struct Status: Decodable, Equatable {
 		var set: Set<EngineID> = []
 		if darkbloom_running { set.insert(.darkbloom) }
 		if omlx_answering || omlx_running { set.insert(.omlx) }
+		if (splash_answering ?? false) || (splash_running ?? false) { set.insert(.splash) }
 		if sushi_answering || sushi_running { set.insert(.sushi) }
 		if tensorfold_serving || tensorfold_running { set.insert(.tensorfold) }
 		if mlx_answering { set.insert(.mlx) }
@@ -208,6 +214,7 @@ struct Status: Decodable, Equatable {
 		switch engine {
 		case .darkbloom: return darkbloom_running
 		case .omlx: return omlx_answering || omlx_running
+		case .splash: return (splash_answering ?? false) || (splash_running ?? false)
 		case .sushi: return sushi_answering || sushi_running
 		case .tensorfold: return tensorfold_serving || tensorfold_running
 		case .mlx: return mlx_answering
@@ -218,6 +225,7 @@ struct Status: Decodable, Equatable {
 		switch engine {
 		case .darkbloom: return darkbloom_running
 		case .omlx: return omlx_answering
+		case .splash: return splash_answering ?? false
 		case .sushi: return sushi_answering
 		case .tensorfold: return tensorfold_serving
 		case .mlx: return mlx_answering
