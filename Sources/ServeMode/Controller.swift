@@ -19,6 +19,7 @@ final class Controller: ObservableObject {
 	/// Engine catalog & live installer state (shared by the popover onboarding and Engines window).
 	@Published private(set) var engineCatalog: EngineCatalog?
 	@Published private(set) var loadingCatalog = false
+	@Published private(set) var checkingEngineUpdates = false
 	@Published private(set) var catalogError: String?
 	@Published private(set) var activeInstallEngine: String?
 	@Published private(set) var activeInstallMode: String? // "install" | "uninstall"
@@ -507,13 +508,37 @@ final class Controller: ObservableObject {
 
 	// MARK: Engine catalog & one-click install/uninstall
 
+	var engineUpdatesCount: Int {
+		engineCatalog?.updatesCount ?? 0
+	}
+
 	func refreshEngineCatalog(force: Bool = false) {
 		if loadingCatalog && !force { return }
 		loadingCatalog = true
-		ServeModeScript.engines { [weak self] cat, err in
+		ServeModeScript.engines(checkUpdates: false, force: false) { [weak self] cat, err in
 			guard let self else { return }
 			self.loadingCatalog = false
 			if let cat { self.engineCatalog = cat }
+			self.catalogError = err
+			self.onChange()
+		}
+	}
+
+	func checkEngineUpdates(force: Bool = false) {
+		if checkingEngineUpdates { return }
+		checkingEngineUpdates = true
+		catalogError = nil
+		onChange()
+		ServeModeScript.engines(checkUpdates: true, force: force) { [weak self] cat, err in
+			guard let self else { return }
+			self.checkingEngineUpdates = false
+			if let cat {
+				self.engineCatalog = cat
+				if force && err == nil {
+					let n = cat.updatesCount
+					self.showEngineBanner(n == 0 ? "All engines up to date" : "\(n) engine update\(n == 1 ? "" : "s") available")
+				}
+			}
 			self.catalogError = err
 			self.onChange()
 		}
@@ -610,7 +635,7 @@ final class Controller: ObservableObject {
 	var currentVersion: String {
 		if let v = status?.version, !v.isEmpty { return v }
 		if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
-		return "0.2.0"
+		return "0.2.1"
 	}
 
 	func notifyIfJustUpdated() {

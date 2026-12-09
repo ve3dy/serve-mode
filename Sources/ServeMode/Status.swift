@@ -147,16 +147,26 @@ struct EngineCatalogItem: Decodable, Equatable, Identifiable {
 	let app_installed: Bool
 	let cli_installed: Bool
 	let version: String?
+	let latest_version: String?
+	let update_available: Bool?
 	let app_path: String?
 	let note: String?
 	let recommended: Bool
 
 	var engineID: EngineID? { EngineID(rawValue: id) }
+	var hasUpdate: Bool { update_available == true }
 }
 
 struct EngineCatalog: Decodable, Equatable {
 	let homebrew_installed: Bool
+	let updates_checked_at: Int?
+	let updates_available_count: Int?
+	let check_error: String?
 	let engines: [EngineCatalogItem]
+
+	var updatesCount: Int {
+		updates_available_count ?? engines.filter(\.hasUpdate).count
+	}
 }
 
 struct Status: Decodable, Equatable {

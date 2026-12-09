@@ -75,6 +75,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	private func show() {
 		guard let button = statusItem.button else { return }
 		controller.refresh()
+		controller.refreshEngineCatalog(force: false)
 		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
 		NSRunningApplication.current.activate()
 		if let win = popover.contentViewController?.view.window {
@@ -242,14 +243,14 @@ struct PanelView: View {
 				) { perform(.openProcessManager) }
 					.help("Inspect grouped apps, jobs, and servers; stop selectively or run Deep Clean.")
 
-				let uninstalledCount = status.map { max(0, EngineID.allCases.count - $0.visibleEngines.count) } ?? 0
+				let engineUpdates = controller.engineUpdatesCount
 				ActionRow(
 					title: "Engines",
 					symbol: "square.and.arrow.down",
 					detail: controller.activeInstallEngine != nil
 						? "Installing…"
-						: (uninstalledCount > 0 ? "\(uninstalledCount) available" : nil),
-					detailTint: controller.activeInstallEngine != nil ? Color.accentColor : nil,
+						: (engineUpdates > 0 ? plural(engineUpdates, "update") : nil),
+					detailTint: (controller.activeInstallEngine != nil || engineUpdates > 0) ? Color.accentColor : nil,
 					showsDisclosure: true,
 					enabled: true
 				) { perform(.openEngines) }

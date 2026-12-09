@@ -11,7 +11,7 @@ final class EnginesWindow: NSObject, NSWindowDelegate {
 	func show(controller: Controller) {
 		if window == nil {
 			let win = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: 660, height: 600),
+				contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
 				styleMask: [.titled, .closable, .miniaturizable, .resizable],
 				backing: .buffered,
 				defer: false
@@ -25,6 +25,7 @@ final class EnginesWindow: NSObject, NSWindowDelegate {
 			self.window = win
 		}
 		controller.refreshEngineCatalog(force: true)
+		controller.checkEngineUpdates(force: false)
 		NSApp.activate(ignoringOtherApps: true)
 		window?.makeKeyAndOrderFront(nil)
 	}
@@ -49,6 +50,14 @@ struct EnginesView: View {
 
 	private var installedCount: Int {
 		items.filter(\.installed).count
+	}
+
+	private var updatesCount: Int {
+		controller.engineUpdatesCount
+	}
+
+	private var hasCheckedUpdates: Bool {
+		controller.engineCatalog?.updates_checked_at != nil
 	}
 
 	private var filteredItems: [EngineCatalogItem] {
@@ -110,7 +119,7 @@ struct EnginesView: View {
 			Divider()
 			footerBar
 		}
-		.frame(minWidth: 580, minHeight: 420)
+		.frame(minWidth: 640, minHeight: 440)
 	}
 
 	private var headerBar: some View {
@@ -128,12 +137,32 @@ struct EnginesView: View {
 							.background(Capsule().fill(UI.ok.opacity(0.14)))
 					}
 				}
-				Text(items.isEmpty
-					? (controller.loadingCatalog ? "Checking installed engines…" : "Apple silicon inference engines")
-					: "\(installedCount) of \(items.count) installed · official releases for Apple silicon")
-					.font(.system(size: 11))
-					.foregroundStyle(.secondary)
-					.monospacedDigit()
+				HStack(spacing: 5) {
+					if items.isEmpty {
+						Text(controller.loadingCatalog ? "Checking installed engines…" : "Apple silicon inference engines")
+							.foregroundStyle(.secondary)
+					} else {
+						Text("\(installedCount) of \(items.count) installed")
+							.foregroundStyle(.secondary)
+						Text("·").foregroundStyle(.tertiary)
+						if controller.checkingEngineUpdates {
+							Text("Checking for updates…")
+								.foregroundStyle(.secondary)
+						} else if updatesCount > 0 {
+							Text("\(updatesCount) update\(updatesCount == 1 ? "" : "s") available")
+								.foregroundStyle(Color.accentColor)
+								.fontWeight(.medium)
+						} else if hasCheckedUpdates {
+							Text("All up to date")
+								.foregroundStyle(.secondary)
+						} else {
+							Text("Official releases for Apple silicon")
+								.foregroundStyle(.secondary)
+						}
+					}
+				}
+				.font(.system(size: 11))
+				.monospacedDigit()
 			}
 
 			Spacer(minLength: 10)
@@ -148,13 +177,25 @@ struct EnginesView: View {
 			.labelsHidden()
 			.fixedSize()
 
-			Button { controller.refreshEngineCatalog(force: true) } label: {
-				Image(systemName: "arrow.clockwise")
-					.font(.system(size: 11))
+			Button { controller.checkEngineUpdates(force: true) } label: {
+				HStack(spacing: 5) {
+					if controller.checkingEngineUpdates {
+						ProgressView()
+							.controlSize(.mini)
+							.scaleEffect(0.75)
+							.frame(width: 11, height: 11)
+					} else {
+						Image(systemName: "arrow.clockwise")
+							.font(.system(size: 10.5))
+					}
+					Text(controller.checkingEngineUpdates ? "Checking…" : "Check for Updates")
+				}
 			}
 			.controlSize(.small)
-			.disabled(controller.loadingCatalog)
-			.help("Rescan installed engines")
+			.buttonStyle(.bordered)
+			.fixedSize()
+			.disabled(controller.checkingEngineUpdates || controller.activeInstallEngine != nil)
+			.help("Check GitHub Releases and Darkbloom for newer engine versions")
 		}
 		.padding(.horizontal, 16)
 		.padding(.vertical, 12)
@@ -201,6 +242,7 @@ struct EnginesView: View {
 								errorText: controller.installErrors[item.id],
 								hasLogs: controller.activeInstallEngine == item.id && !controller.installLogLines.isEmpty,
 								showOutput: $showOutput,
+								hasCheckedUpdates: hasCheckedUpdates,
 								highlightRecommended: installedCount == 0 && item.recommended,
 								onInstall: { controller.installEngine(item.id, displayName: item.name) },
 								onCancel: { controller.cancelEngineInstall() },
@@ -278,6 +320,7 @@ private struct EngineCatalogRow: View {
 	let errorText: String?
 	let hasLogs: Bool
 	@Binding var showOutput: Bool
+	let hasCheckedUpdates: Bool
 	let highlightRecommended: Bool
 	let onInstall: () -> Void
 	let onCancel: () -> Void
@@ -301,7 +344,10 @@ private struct EngineCatalogRow: View {
 					Text(item.name)
 						.font(.system(size: 13, weight: .medium))
 					if isRunning {
-						EnginePill(text: "Running", color: UI.ok)
+						EnginePill(
+							text: item.version.map { "Running · v\($0)" } ?? "Running",
+							color: UI.ok
+						)
 					} else if item.installed {
 						EnginePill(
 							text: item.version.map { "Installed · v\($0)" } ?? "Installed",
@@ -309,6 +355,9 @@ private struct EngineCatalogRow: View {
 						)
 					} else if highlightRecommended {
 						EnginePill(text: "Recommended", color: .accentColor)
+					}
+					if item.hasUpdate, let latest = item.latest_version {
+						EnginePill(text: "v\(latest) available", color: .accentColor)
 					}
 				}
 
@@ -382,11 +431,21 @@ private struct EngineCatalogRow: View {
 		} else {
 			HStack(spacing: 6) {
 				if item.installed {
-					Button("Update", action: onInstall)
-						.controlSize(.small)
-						.buttonStyle(.bordered)
-						.disabled(anyJobRunning)
-						.help("Download and install the latest official \(item.name) release")
+					if item.hasUpdate {
+						Button("Update", action: onInstall)
+							.controlSize(.small)
+							.buttonStyle(.borderedProminent)
+							.disabled(anyJobRunning)
+							.help(item.latest_version.map { "Update \(item.name) to v\($0)" } ?? "Update \(item.name)")
+					} else {
+						Button("Update") {}
+							.controlSize(.small)
+							.buttonStyle(.bordered)
+							.disabled(true)
+							.help(hasCheckedUpdates
+								? "\(item.name) is up to date"
+								: "Click Check for Updates to check for a newer release")
+					}
 					Button("Remove", action: onRemove)
 						.controlSize(.small)
 						.buttonStyle(.bordered)

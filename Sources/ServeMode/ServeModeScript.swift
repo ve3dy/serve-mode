@@ -100,11 +100,18 @@ enum ServeModeScript {
 		}
 	}
 
-	/// `serve-mode engines --json`; full catalog of supported engines with install state and versions.
-	static func engines(done: @escaping @MainActor (EngineCatalog?, String?) -> Void) {
-		run(["engines", "--json"]) { result in
+	/// `serve-mode engines --json [--check-updates] [--force]`; full catalog with install state, versions, and optional upstream check.
+	static func engines(
+		checkUpdates: Bool = false,
+		force: Bool = false,
+		done: @escaping @MainActor (EngineCatalog?, String?) -> Void
+	) {
+		var args = ["engines", "--json"]
+		if checkUpdates { args.append("--check-updates") }
+		if force { args.append("--force") }
+		run(args) { result in
 			if result.status == 0, let cat = try? JSONDecoder().decode(EngineCatalog.self, from: Data(result.stdout.utf8)) {
-				done(cat, nil)
+				done(cat, cat.check_error)
 			} else {
 				done(nil, result.failureText)
 			}

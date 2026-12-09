@@ -29,7 +29,7 @@
 
 ## Features
 
-- **Engine installer & new-Mac setup:** Install, update, or remove official releases (oMLX, Darkbloom, Splash, Sushi, TensorFold, MLX-Serve) directly from the **Engines** window or `serve-mode install <engine>`, even on a fresh Mac without Homebrew.
+- **Engine installer & update checker:** Install, update, or remove official releases (oMLX, Darkbloom, Splash, Sushi, TensorFold, MLX-Serve) directly from the **Engines** window or `serve-mode install <engine>`, even on a fresh Mac without Homebrew. Checks upstream releases with **Check for Updates** and badges only real available updates.
 - **Auto-detection:** Automatically detects installed engines (hiding uninstalled apps until you install them), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
 - **Built-in OpenAI router:** Zero-dependency local router on `http://127.0.0.1:11230/v1` with dynamic co-serve and auto-swap. Start it in one click from the menu bar or via `serve-mode router start`.
 - **Multi-select co-serve:** Run one engine or co-serve multiple together with live RAM estimates, red over-budget blocking, and per-engine startup spinners.
@@ -63,7 +63,7 @@ Admin actions (`purge`, `memory_pressure -S`, `metal-limit`) use passwordless `s
 serve-mode serve darkbloom,omlx --keep-apps   # co-serve engines (omit --keep-apps to quit other apps)
 serve-mode omlx | splash | darkbloom | sushi | tensorfold | mlx
 serve-mode router start | stop | status       # unified OpenAI router on :11230/v1
-serve-mode engines [--json]                   # list supported engines, versions & install status
+serve-mode engines [--json] [--check-updates] # list engines, versions & check upstream updates
 serve-mode install | uninstall <engine>       # download/install or remove an engine (keeps models)
 serve-mode models                             # list local models & selections
 serve-mode set-models <engine> <m1,m2>        # set models for a runner

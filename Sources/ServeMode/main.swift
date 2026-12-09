@@ -25,9 +25,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		// Quietly check GitHub Releases shortly after launch and every 6 hours.
 		DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
 			self?.controller.checkForUpdates(force: false, allowAutoInstall: true)
+			self?.controller.checkEngineUpdates(force: false)
 		}
 		let uTimer = Timer(timeInterval: 6 * 3600, repeats: true) { [weak self] _ in
-			MainActor.assumeIsolated { self?.controller.checkForUpdates(force: false, allowAutoInstall: true) }
+			MainActor.assumeIsolated {
+				self?.controller.checkForUpdates(force: false, allowAutoInstall: true)
+				self?.controller.checkEngineUpdates(force: false)
+			}
 		}
 		RunLoop.main.add(uTimer, forMode: .common)
 		self.updateTimer = uTimer

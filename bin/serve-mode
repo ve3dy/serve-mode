@@ -178,7 +178,7 @@ KILL_DAEMONS=(
 	homed homeenergyd corespotlightd amsengagementd TGOnDeviceInferenceProviderService
 	generativeexperiencesd intelligenceplatformd modelmanagerd spotlightknowledged
 	suggestd duetexpertd knowledge-agent parsecd BiomeAgent triald
-	proactiveeventtrackerd newsd stocksd tipsd parsec-fbf WallpaperImageExtension
+	proactiveeventtrackerd newsd stocksd tipsd parsec-fbf
 )
 # Background processes apps leave running after they quit. (Orca's are kept: Orca stays open.)
 LEFTOVER_PATTERNS=()
@@ -189,6 +189,7 @@ SELECTED_MODELS_FILE=$STATE_DIR/selected-models.json
 METAL_LIMIT_FILE=$STATE_DIR/metal-limit-mb
 ROUTER_ENABLED_FILE=$STATE_DIR/router-enabled
 UPDATE_CACHE_FILE=$STATE_DIR/update-check.json
+ENGINE_UPDATES_CACHE_FILE=$STATE_DIR/engine-updates.json
 AUTO_UPDATE_FILE=$STATE_DIR/auto-update
 BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
 SERVE_MODE_REPO=${SERVE_MODE_REPO:-ve3dy/serve-mode}
@@ -2024,15 +2025,24 @@ installed_engines_json() {
 	fi
 }
 
-# Full catalog of supported LLM engines with install status, version, source, and metadata.
+# Full catalog of supported LLM engines with install status, version, upstream check, and metadata.
+# Args: $1 = check_updates (0|1), $2 = force_refresh (0|1)
 engines_catalog_json() {
+	local check_updates=${1:-0} force_refresh=${2:-0}
+	mkdir -p "$STATE_DIR"
 	OMLX_BIN_ENV="$OMLX_BIN" SPLASH_BIN_ENV="$SPLASH_BIN" SUSHI_BIN_ENV="$SUSHI_BIN" \
 	TENSORFOLD_SERVE_ENV="$TENSORFOLD_SERVE" DARKBLOOM_BIN_ENV="$DARKBLOOM" \
-	SPLASH_SHOW_CLI_ENV="${SPLASH_SHOW_CLI:-0}" /usr/bin/python3 - <<'PY'
-import json, os, plistlib, shutil, subprocess
+	SPLASH_SHOW_CLI_ENV="${SPLASH_SHOW_CLI:-0}" \
+	ENGINE_CACHE_FILE="$ENGINE_UPDATES_CACHE_FILE" \
+	CHECK_UPDATES="$check_updates" FORCE_REFRESH="$force_refresh" /usr/bin/python3 - <<'PY'
+import concurrent.futures, json, os, plistlib, re, shutil, subprocess, time, urllib.request
 
 home = os.path.expanduser("~")
 brew_path = shutil.which("brew") or ("/opt/homebrew/bin/brew" if os.path.exists("/opt/homebrew/bin/brew") else None)
+cache_file = os.environ.get("ENGINE_CACHE_FILE", os.path.join(home, ".local/state/serve-mode/engine-updates.json"))
+want_check = os.environ.get("CHECK_UPDATES") == "1"
+force_refresh = os.environ.get("FORCE_REFRESH") == "1"
+ttl = 6 * 3600
 
 def find_app(*paths):
     for p in paths:
@@ -2079,6 +2089,28 @@ def find_bin(env_val, *names):
                 return cand
     return None
 
+def parse_version_key(v):
+    if not v:
+        return None
+    s = str(v).strip().lstrip("vV")
+    m = re.match(r"^(\d+(?:\.\d+)*)(?:[-.]?(dev|alpha|a|beta|b|rc)\.?(\d*))?", s, re.I)
+    if not m:
+        return None
+    nums = tuple(int(x) for x in m.group(1).split("."))
+    while len(nums) < 3:
+        nums = nums + (0,)
+    pre_tag = (m.group(2) or "").lower()
+    pre_num = int(m.group(3)) if (m.group(3) and m.group(3).isdigit()) else 0
+    pre_rank = {"": 4, "rc": 3, "beta": 2, "b": 2, "alpha": 1, "a": 1, "dev": 0}.get(pre_tag, 0)
+    return (nums, pre_rank, pre_num)
+
+def is_newer_version(latest, current):
+    lk = parse_version_key(latest)
+    ck = parse_version_key(current)
+    if not lk or not ck:
+        return False
+    return lk > ck
+
 # Check whether oMLX currently delegates to Splash CLI
 omlx_uses_splash = False
 try:
@@ -2091,7 +2123,7 @@ except Exception:
 # 1. Darkbloom
 db_app = find_app(os.path.join(home, ".darkbloom/Darkbloom.app"), "/Applications/Darkbloom.app", os.path.join(home, "Applications/Darkbloom.app"))
 db_bin = find_bin(os.environ.get("DARKBLOOM_BIN_ENV"), "darkbloom")
-db_ver = app_version(db_app) or cmd_version(db_bin, ["--version"])
+db_ver = cmd_version(db_bin, ["--version"]) or app_version(db_app)
 db_inst = bool(db_app or db_bin)
 
 # 2. oMLX
@@ -2125,7 +2157,7 @@ tf_app = find_app("/Applications/TensorFold.app", os.path.join(home, "Applicatio
 tf_native = find_bin(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native"), "tensorfold-native", "tensorfold")
 tf_serve = os.environ.get("TENSORFOLD_SERVE_ENV")
 tf_has_serve = bool(tf_serve and os.path.isfile(tf_serve) and os.access(tf_serve, os.X_OK))
-tf_ver = app_version(tf_app) or cmd_version(tf_native, ["--version"])
+tf_ver = cmd_version(tf_native, ["--version"]) or app_version(tf_app)
 tf_inst = bool(tf_app or tf_native or tf_has_serve)
 
 # 6. MLX-Serve
@@ -2134,102 +2166,161 @@ mlx_bin = find_bin(None, "mlx-serve")
 mlx_ver = app_version(mlx_app) or cmd_version(mlx_bin, ["--version"])
 mlx_inst = bool(mlx_app or mlx_bin)
 
+# Load cached upstream versions
+now = int(time.time())
+cached = {}
+try:
+    with open(cache_file, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+        if isinstance(loaded, dict):
+            cached = loaded
+except Exception:
+    pass
+
+checked_at = cached.get("checked_at") if isinstance(cached.get("checked_at"), int) else None
+latest_map = cached.get("latest") if isinstance(cached.get("latest"), dict) else {}
+check_error = None
+
+def fetch_github_latest(repo):
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "serve-mode"}
+    for url in (
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        f"https://api.github.com/repos/{repo}/releases?per_page=3",
+    ):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=7) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            tag = str(data.get("tag_name") or "").strip().lstrip("vV")
+            if tag:
+                return tag
+        except Exception:
+            continue
+    return None
+
+def check_darkbloom_latest():
+    if not db_bin:
+        return db_ver
+    try:
+        out = subprocess.check_output([db_bin, "update", "--check-only"], text=True, stderr=subprocess.STDOUT, timeout=8)
+        m_upd = re.search(r"(?:available|latest|update to)[^0-9]*v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)", out, re.I)
+        if m_upd:
+            return m_upd.group(1)
+        m_up = re.search(r"up to date\s*\(v?(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)\)", out, re.I)
+        if m_up:
+            return m_up.group(1)
+    except Exception:
+        pass
+    return None
+
+need_network = want_check and (force_refresh or not checked_at or (now - checked_at) >= ttl)
+if need_network:
+    repos = {
+        "omlx": "jundot/omlx",
+        "splash": "incoai/splash",
+        "sushi": "beamivalice/sushi",
+        "tensorfold": "ashhart/TensorFold",
+        "mlx": "ddalcu/mlx-serve",
+    }
+    fresh = dict(latest_map)
+    fetched_any = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = {eid: pool.submit(fetch_github_latest, repo) for eid, repo in repos.items()}
+        futs["darkbloom"] = pool.submit(check_darkbloom_latest)
+        for eid, fut in futs.items():
+            try:
+                val = fut.result(timeout=10)
+                if val:
+                    fresh[eid] = val
+                    fetched_any = True
+            except Exception:
+                pass
+    if fetched_any:
+        latest_map = fresh
+        checked_at = now
+        try:
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"checked_at": checked_at, "latest": latest_map}, f, indent=2)
+        except Exception:
+            pass
+    else:
+        check_error = "Could not reach GitHub to check for engine updates."
+
+def make_entry(eid, name, summary, homepage, source, installed, app_installed, cli_installed, version, app_path, note, recommended):
+    latest = latest_map.get(eid)
+    upd = bool(installed and latest and version and is_newer_version(latest, version))
+    return {
+        "id": eid,
+        "name": name,
+        "summary": summary,
+        "homepage": homepage,
+        "source": source,
+        "installed": installed,
+        "app_installed": app_installed,
+        "cli_installed": cli_installed,
+        "version": version,
+        "latest_version": latest,
+        "update_available": upd,
+        "app_path": app_path,
+        "note": note,
+        "recommended": recommended,
+    }
+
 engines = [
-    {
-        "id": "omlx",
-        "name": "oMLX",
-        "summary": "Fast MLX server with DFlash2 speculative decoding and Splash backend support.",
-        "homepage": "https://github.com/jundot/omlx",
-        "source": "GitHub Release · .dmg",
-        "installed": omlx_inst,
-        "app_installed": bool(omlx_app),
-        "cli_installed": bool(omlx_bin),
-        "version": omlx_ver,
-        "app_path": omlx_app,
-        "note": None,
-        "recommended": True,
-    },
-    {
-        "id": "darkbloom",
-        "name": "Darkbloom",
-        "summary": "Multi-model local daemon for Gemma, GPT-OSS, and Qwen with one-step pulls.",
-        "homepage": "https://darkbloom.dev",
-        "source": "Official installer",
-        "installed": db_inst,
-        "app_installed": bool(db_app),
-        "cli_installed": bool(db_bin),
-        "version": db_ver,
-        "app_path": db_app,
-        "note": None,
-        "recommended": True,
-    },
-    {
-        "id": "splash",
-        "name": "Splash",
-        "summary": "Standalone Apple Silicon Metal engine with native DFlash2 drafting and BF16 KV.",
-        "homepage": "https://github.com/incoai/splash",
-        "source": "GitHub Release · .dmg",
-        "installed": splash_inst,
-        "app_installed": bool(splash_app),
-        "cli_installed": bool(splash_bin),
-        "version": splash_ver,
-        "app_path": splash_app,
-        "note": splash_note,
-        "recommended": True,
-    },
-    {
-        "id": "sushi",
-        "name": "Sushi",
-        "summary": "High-throughput MoE server (DeepSeek-V4.1 STQ) with OpenAI and Anthropic APIs.",
-        "homepage": "https://github.com/beamivalice/sushi",
-        "source": "Homebrew / GitHub Release",
-        "installed": sushi_inst,
-        "app_installed": False,
-        "cli_installed": bool(sushi_bin),
-        "version": sushi_ver,
-        "app_path": None,
-        "note": None,
-        "recommended": False,
-    },
-    {
-        "id": "tensorfold",
-        "name": "TensorFold",
-        "summary": "Native Zig + Metal EXL3 engine built for ultra-low-bit large models.",
-        "homepage": "https://github.com/ashhart/TensorFold",
-        "source": "GitHub Release · .tar.gz",
-        "installed": tf_inst,
-        "app_installed": bool(tf_app),
-        "cli_installed": bool(tf_native or tf_has_serve),
-        "version": tf_ver,
-        "app_path": tf_app,
-        "note": None,
-        "recommended": False,
-    },
-    {
-        "id": "mlx",
-        "name": "MLX-Serve",
-        "summary": "Native macOS menu-bar server and Zig backend for MLX model packs.",
-        "homepage": "https://github.com/ddalcu/mlx-serve",
-        "source": "GitHub Release · .dmg",
-        "installed": mlx_inst,
-        "app_installed": bool(mlx_app),
-        "cli_installed": bool(mlx_bin),
-        "version": mlx_ver,
-        "app_path": mlx_app,
-        "note": None,
-        "recommended": False,
-    },
+    make_entry(
+        "omlx", "oMLX",
+        "Fast MLX server with DFlash2 speculative decoding and Splash backend support.",
+        "https://github.com/jundot/omlx", "GitHub Release · .dmg",
+        omlx_inst, bool(omlx_app), bool(omlx_bin), omlx_ver, omlx_app, None, True,
+    ),
+    make_entry(
+        "darkbloom", "Darkbloom",
+        "Multi-model local daemon for Gemma, GPT-OSS, and Qwen with one-step pulls.",
+        "https://darkbloom.dev", "Official installer",
+        db_inst, bool(db_app), bool(db_bin), db_ver, db_app, None, True,
+    ),
+    make_entry(
+        "splash", "Splash",
+        "Standalone Apple Silicon Metal engine with native DFlash2 drafting and BF16 KV.",
+        "https://github.com/incoai/splash", "GitHub Release · .dmg",
+        splash_inst, bool(splash_app), bool(splash_bin), splash_ver, splash_app, splash_note, True,
+    ),
+    make_entry(
+        "sushi", "Sushi",
+        "High-throughput MoE server (DeepSeek-V4.1 STQ) with OpenAI and Anthropic APIs.",
+        "https://github.com/beamivalice/sushi", "Homebrew / GitHub Release",
+        sushi_inst, False, bool(sushi_bin), sushi_ver, None, None, False,
+    ),
+    make_entry(
+        "tensorfold", "TensorFold",
+        "Native Zig + Metal EXL3 engine built for ultra-low-bit large models.",
+        "https://github.com/ashhart/TensorFold", "GitHub Release · .tar.gz",
+        tf_inst, bool(tf_app), bool(tf_native or tf_has_serve), tf_ver, tf_app, None, False,
+    ),
+    make_entry(
+        "mlx", "MLX-Serve",
+        "Native macOS menu-bar server and Zig backend for MLX model packs.",
+        "https://github.com/ddalcu/mlx-serve", "GitHub Release · .dmg",
+        mlx_inst, bool(mlx_app), bool(mlx_bin), mlx_ver, mlx_app, None, False,
+    ),
 ]
+
+updates_count = sum(1 for e in engines if e["update_available"])
 
 print(json.dumps({
     "homebrew_installed": bool(brew_path),
+    "updates_checked_at": checked_at,
+    "updates_available_count": updates_count,
+    "check_error": check_error,
     "engines": engines,
 }))
 PY
 }
 
 show_engines() {
-	engines_catalog_json | jq -r '.engines[] | "  \(.id | . + (" " * (12 - length)))  \(if .installed then "installed" else "available" end)  \(.version // "-")  \(.summary)"'
+	engines_catalog_json "${1:-0}" "${2:-0}" | jq -r '.engines[] | "  \(.id | . + (" " * (12 - length)))  \(if .installed then "installed" else "available" end)  \(.version // "-")\(if .update_available then " -> \(.latest_version)" else "" end)  \(.summary)"'
 }
 
 # Fetch latest matching release asset URL & name from GitHub Releases (supports prereleases if latest is 404).
@@ -2362,6 +2453,13 @@ install_engine() {
 	log "serve-mode install $eng"
 	case $eng in
 		darkbloom)
+			if [[ -x $DARKBLOOM ]]; then
+				print -r -- "STEP: Updating Darkbloom…"
+				if "$DARKBLOOM" update 2>&1 | tee -a "$LOG"; then
+					print -r -- "STEP: Updated Darkbloom"
+					return 0
+				fi
+			fi
 			print -r -- "STEP: Running official Darkbloom installer…"
 			if curl -fsSL https://api.darkbloom.dev/install.sh | bash 2>&1 | tee -a "$LOG"; then
 				print -r -- "STEP: Installed Darkbloom"
@@ -2385,8 +2483,10 @@ install_engine() {
 		sushi)
 			if command -v brew >/dev/null 2>&1 || [[ -x /opt/homebrew/bin/brew ]]; then
 				local brew_bin=$(command -v brew 2>/dev/null || print /opt/homebrew/bin/brew)
-				print -r -- "STEP: Installing Sushi via Homebrew…"
-				if "$brew_bin" install beamivalice/tap/sushi 2>&1 | tee -a "$LOG"; then
+				local brew_verb=install brew_label="Installing"
+				"$brew_bin" list --formula sushi >/dev/null 2>&1 && { brew_verb=upgrade; brew_label="Upgrading"; }
+				print -r -- "STEP: ${brew_label} Sushi via Homebrew…"
+				if "$brew_bin" "$brew_verb" beamivalice/tap/sushi 2>&1 | tee -a "$LOG"; then
 					local sb=$(command -v sushi 2>/dev/null || print /opt/homebrew/bin/sushi)
 					[[ -x $sb ]] && ln -sf "$sb" "$HOME/.local/bin/sushi"
 					local bar=$(command -v sushibar 2>/dev/null || print /opt/homebrew/bin/sushibar)
@@ -2394,7 +2494,7 @@ install_engine() {
 					print -r -- "STEP: Installed Sushi"
 					return 0
 				fi
-				print -u2 "Homebrew install for Sushi failed; see $LOG"
+				print -u2 "Homebrew $brew_verb for Sushi failed; see $LOG"
 				return 1
 			fi
 			print -r -- "STEP: Checking latest Sushi release…"
@@ -2587,7 +2687,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.2.0"
+	print "0.2.1"
 }
 
 auto_update_enabled() {
@@ -2928,7 +3028,7 @@ acquire_engine_lock() {
 	trap release_engine_lock EXIT INT TERM HUP
 }
 
-usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
+usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] [--check-updates] [--force] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
 	serve|darkbloom|mlx|tensorfold|sushi|omlx|splash|dual|*,*)
@@ -2966,11 +3066,21 @@ case ${1:-} in
 		;;
 	_serve) trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
 	engines)
-		case ${2:-} in
-			'') show_engines ;;
-			--json) engines_catalog_json ;;
-			*) usage ;;
-		esac
+		shift
+		eng_json=0; eng_check=0; eng_force=0
+		for arg in "$@"; do
+			case $arg in
+				--json) eng_json=1 ;;
+				--check-updates) eng_check=1 ;;
+				--force) eng_force=1; eng_check=1 ;;
+				*) usage ;;
+			esac
+		done
+		if (( eng_json )); then
+			engines_catalog_json "$eng_check" "$eng_force"
+		else
+			show_engines "$eng_check" "$eng_force"
+		fi
 		;;
 	install)
 		[[ -n ${2:-} ]] || usage
