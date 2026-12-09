@@ -275,7 +275,7 @@ heavy_jobs() {
 	bundles=(${bundles:#})
 	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
 		while read -r pid rss args; do
-			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
+			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/splash/*/libexec/*|*splash\ serve-native*|*splash\ serve*|*splash-omlx*|*splash-watchdog*|*/Splash.app/*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
 			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
 			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
 		done
@@ -870,6 +870,9 @@ stop_omlx() {
 	local pids=(${(f)"$(pgrep -u $UID -f '(^|/)omlx-server([[:space:]]|$)|omlx\.cli serve|/Applications/oMLX\.app/Contents/MacOS/oMLX' 2>/dev/null)"})
 	kill_pids_graceful "omlx server" $pids
 	kill_port_listeners "oMLX" "$OMLX_PORT"
+	# Clean up any orphaned Splash child processes launched by oMLX's external Splash engine.
+	local spids=(${(f)"$(pgrep -u $UID -f 'splash-watchdog|splash-omlx serve|/libexec/engine/splash serve-native|/splash/[^/[:space:]]+/libexec/python.*-m server\.server' 2>/dev/null)"})
+	kill_pids_graceful "omlx splash child" $spids
 }
 
 start_omlx() {
@@ -1386,7 +1389,7 @@ sorted_bundle_paths = sorted(apps_by_path.keys(), key=len, reverse=True)
 
 ENGINE_RULES = [
     ("darkbloom", "Darkbloom", "io.darkbloom.provider", re.compile(r"(/\.darkbloom/|/darkbloom\b)")),
-    ("omlx", "oMLX", "app.omlx", re.compile(r"(/oMLX\.app/|omlx\.cli\s+serve|(^|/)omlx-server(\s|$)|omlx-cli\s+serve)")),
+    ("omlx", "oMLX", "app.omlx", re.compile(r"(/oMLX\.app/|omlx\.cli\s+serve|(^|/)omlx-server(\s|$)|omlx-cli\s+serve|splash-watchdog|splash-omlx\s+serve|/libexec/engine/splash\s+serve-native|/splash/[^/\s]+/libexec/python\b.*-m\s+server\.server)")),
     ("sushi", "Sushi", None, re.compile(r"((^|/)sushi(\s+(serve|--serve|run))(\s|$)|(^|/)sushibar(\s|$))")),
     ("tensorfold", "TensorFold", "dev.tensorfold.studio", re.compile(r"(/TensorFold\.app/|tensorfold-native)")),
     ("mlx", "MLX-Serve", "com.dalcu.mlx-core", re.compile(r"(/MLX-Serve\.app/|MLXCore|(^|/)mlx-serve(\s|$))")),
@@ -1554,7 +1557,7 @@ engine_mem_json() {
 			rss = $1 / 1048576.0
 			$1 = ""
 			if ($0 ~ /\/\.darkbloom\/|\/darkbloom([[:space:]]|$)/) db += rss
-			else if ($0 ~ /\/oMLX\.app\/|omlx\.cli serve|omlx-server|omlx-cli serve/) omlx += rss
+			else if ($0 ~ /\/oMLX\.app\/|omlx\.cli serve|omlx-server|omlx-cli serve|splash-watchdog|splash-omlx serve|\/libexec\/engine\/splash serve-native|\/splash\/[^\/[:space:]]+\/libexec\/python.*-m server\.server/) omlx += rss
 			else if ($0 ~ /(^|\/)sushi (serve|--serve|run)|(^|\/)sushibar/) sushi += rss
 			else if ($0 ~ /\/TensorFold\.app\/|tensorfold-native/) tf += rss
 			else if ($0 ~ /\/MLX-Serve\.app\/|MLXCore|(^|\/)mlx-serve/) mlx += rss
