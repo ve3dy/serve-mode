@@ -11,6 +11,9 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 	private let popover = NSPopover()
 	private var showSignal: DispatchSourceSignal?
+	private var lastServingIcon: Bool?
+	private lazy var servingIconImage: NSImage = markIcon(serving: true)
+	private lazy var idleIconImage: NSImage = markIcon(serving: false)
 
 	init(controller: Controller) {
 		self.controller = controller
@@ -49,13 +52,16 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		guard let button = statusItem.button else { return }
 		let running = controller.status?.runningEngines ?? []
 		let serving = !running.isEmpty
-		button.image = markIcon(serving: serving)
+		if lastServingIcon != serving {
+			lastServingIcon = serving
+			button.image = serving ? servingIconImage : idleIconImage
+			button.image?.accessibilityDescription = serving ? "Serve Mode: serving" : "Serve Mode: idle"
+		}
 		if let s = controller.status {
 			let label = running.isEmpty ? "Idle" : EngineID.allCases.filter { running.contains($0) }.map(\.displayName).joined(separator: " + ")
 			let updSuffix = (controller.updateInfo?.update_available == true) ? " · Update v\(controller.updateInfo!.latest) available" : ""
 			button.toolTip = "Serve Mode: \(label) · \(formatGiB(s.mem_used_gib)) used (\(formatGiB(s.mem_free_gib)) free)\(updSuffix)"
 		}
-		button.image?.accessibilityDescription = serving ? "Serve Mode: serving" : "Serve Mode: idle"
 	}
 
 	private func flash(_ text: String) {
@@ -101,6 +107,9 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		case .openProcessManager:
 			popover.performClose(nil)
 			controller.openProcessManager()
+		case .openModels(let engine, let focusSearch):
+			popover.performClose(nil)
+			controller.openModels(engine: engine, focusSearch: focusSearch)
 		case .openEngines:
 			popover.performClose(nil)
 			controller.openEngines()
@@ -120,13 +129,13 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case applySelection, stopServers, cleanRAM, openProcessManager, openEngines, openLog, openAbout, quit
+	case applySelection, stopServers, cleanRAM, openProcessManager, openModels(EngineID?, Bool), openEngines, openLog, openAbout, quit
 }
 
 struct PanelView: View {
 	@ObservedObject var controller: Controller
 	let perform: (PanelAction) -> Void
-	@State private var expandedEngine: EngineID?
+	@State var expandedEngine: EngineID? = nil
 
 	var body: some View {
 		let status = controller.status
@@ -197,13 +206,19 @@ struct PanelView: View {
 							isStarting: controller.startingEngines.contains(engine),
 							isStopping: controller.stoppingEngines.contains(engine),
 							selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
+							multiModelActive: controller.isMultiModelActive(for: engine),
 							expanded: expandedEngine == engine,
 							enabled: idle && status != nil,
 							onToggleEngine: { controller.toggleEngine(engine) },
 							onToggleExpand: {
 								expandedEngine = (expandedEngine == engine) ? nil : engine
 							},
-							onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) }
+							onToggleModel: { modelID in controller.toggleModel(modelID, for: engine) },
+							onToggleMultiModel: { enabled in controller.setMultiModel(enabled, for: engine) },
+							canAddModel: { modelID in controller.canAddModel(modelID, to: engine) },
+							projectedBudget: { modelID in controller.projectedBudgetIfAdding(modelID, to: engine) },
+							metalLimitGiB: controller.effectiveMetalGiB,
+							onBrowseModels: { perform(.openModels(engine, true)) }
 						)
 					}
 				}
@@ -242,6 +257,16 @@ struct PanelView: View {
 					enabled: true
 				) { perform(.openProcessManager) }
 					.help("Inspect grouped apps, jobs, and servers; stop selectively or run Deep Clean.")
+
+				let totalModels = controller.totalLocalModelsCount
+				ActionRow(
+					title: "Models",
+					symbol: "square.stack.3d.up",
+					detail: totalModels >= 10 ? "\(totalModels) local" : nil,
+					showsDisclosure: true,
+					enabled: true
+				) { perform(.openModels(nil, false)) }
+					.help("Search, sort, and manage local models across all installed engines (⌘F).")
 
 				let engineUpdates = controller.engineUpdatesCount
 				ActionRow(
@@ -294,7 +319,12 @@ struct PanelView: View {
 		return HStack(spacing: 8) {
 			Text("Serve Mode")
 				.font(.system(size: 13, weight: .semibold))
-			Spacer(minLength: 8)
+			Spacer(minLength: 6)
+			if controller.totalLocalModelsCount > 0 {
+				HeaderIconButton(symbol: "magnifyingglass", help: "Search local models") {
+					perform(.openModels(nil, true))
+				}
+			}
 			if let busy = controller.busy {
 				HStack(spacing: 5) {
 					ProgressView().controlSize(.mini)
@@ -422,11 +452,17 @@ private struct RunnerRow: View {
 	let isStarting: Bool
 	let isStopping: Bool
 	let selectedModels: [String]
+	let multiModelActive: Bool
 	let expanded: Bool
 	let enabled: Bool
 	let onToggleEngine: () -> Void
 	let onToggleExpand: () -> Void
 	let onToggleModel: (String) -> Void
+	let onToggleMultiModel: (Bool) -> Void
+	let canAddModel: (String) -> Bool
+	let projectedBudget: (String) -> Double
+	let metalLimitGiB: Double
+	let onBrowseModels: () -> Void
 	@State private var hovered = false
 	@State private var chevronHovered = false
 
@@ -486,7 +522,7 @@ private struct RunnerRow: View {
 					}
 					.buttonStyle(.plain)
 					.onHover { chevronHovered = $0 }
-					.help("Choose model\(engine.supportsMultiModel ? "s" : "") for \(engine.displayName)")
+					.help("Choose model\(multiModelActive ? "s" : "") for \(engine.displayName) (\(avail.count) available)")
 				}
 
 				if busyRow {
@@ -515,27 +551,19 @@ private struct RunnerRow: View {
 			.onHover { hovered = $0 }
 
 			if expanded && !avail.isEmpty {
-				HStack(alignment: .top, spacing: 8) {
-					Rectangle()
-						.fill(Color.primary.opacity(0.14))
-						.frame(width: 1.5)
-						.padding(.vertical, 3)
-
-					VStack(alignment: .leading, spacing: 1) {
-						ForEach(avail) { item in
-							ModelOptionRow(
-								item: item,
-								picked: selectedModels.contains(item.id),
-								multi: engine.supportsMultiModel,
-								action: { onToggleModel(item.id) }
-							)
-						}
-					}
-				}
-				.padding(.leading, 20)
-				.padding(.trailing, 6)
-				.padding(.top, 3)
-				.padding(.bottom, 5)
+				ModelDrawerView(
+					engineName: engine.displayName,
+					models: avail,
+					selectedModels: selectedModels,
+					supportsMultiModel: engine.supportsMultiModel,
+					multi: multiModelActive,
+					onToggleModel: onToggleModel,
+					onToggleMultiModel: onToggleMultiModel,
+					canAddModel: canAddModel,
+					projectedBudget: projectedBudget,
+					metalLimitGiB: metalLimitGiB,
+					onBrowseAll: onBrowseModels
+				)
 			}
 		}
 	}
@@ -561,31 +589,242 @@ private struct RunnerRow: View {
 	}
 }
 
+/// Inline model picker drawer hardened for large model libraries:
+/// stays compact for 1–6 models, adds search + pinned initial selection + bounded scroll above 6.
+private struct ModelDrawerView: View {
+	let engineName: String
+	let models: [ModelInfo]
+	let selectedModels: [String]
+	let supportsMultiModel: Bool
+	let multi: Bool
+	let onToggleModel: (String) -> Void
+	let onToggleMultiModel: (Bool) -> Void
+	let canAddModel: (String) -> Bool
+	let projectedBudget: (String) -> Double
+	let metalLimitGiB: Double
+	let onBrowseAll: () -> Void
+
+	@State private var query = ""
+	@State private var pinnedIDs: Set<String> = []
+
+	private let searchThreshold = 6
+	private let maxVisibleRows = 7
+	private let scrollViewportHeight: CGFloat = 176
+
+	private var showSearch: Bool { models.count > searchThreshold }
+	private var showMultiModelToggle: Bool { supportsMultiModel && models.count > 1 }
+
+	/// Keeps selected models at the top on open without jumping rows mid-click.
+	private var orderedModels: [ModelInfo] {
+		guard showSearch, !pinnedIDs.isEmpty else { return models }
+		let pinned = models.filter { pinnedIDs.contains($0.id) }
+		let rest = models.filter { !pinnedIDs.contains($0.id) }
+		return pinned + rest
+	}
+
+	private var filteredModels: [ModelInfo] {
+		let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		guard !q.isEmpty else { return orderedModels }
+		return orderedModels.filter {
+			$0.name.lowercased().contains(q) || $0.id.lowercased().contains(q)
+		}
+	}
+
+	var body: some View {
+		let items = filteredModels
+		let isTrimmedQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+		HStack(alignment: .top, spacing: 8) {
+			Rectangle()
+				.fill(Color.primary.opacity(0.14))
+				.frame(width: 1.5)
+				.padding(.vertical, 3)
+
+			VStack(alignment: .leading, spacing: 4) {
+				if showSearch {
+					HStack(spacing: 5) {
+						Image(systemName: "magnifyingglass")
+							.font(.system(size: 10))
+							.foregroundStyle(.secondary)
+						TextField("Filter \(models.count) models…", text: $query)
+							.textFieldStyle(.plain)
+							.font(.system(size: 11))
+						if !query.isEmpty {
+							Button { query = "" } label: {
+								Image(systemName: "xmark.circle.fill")
+									.font(.system(size: 10.5))
+									.foregroundStyle(.secondary)
+							}
+							.buttonStyle(.plain)
+							.help("Clear model filter")
+						}
+					}
+					.padding(.horizontal, 7)
+					.padding(.vertical, 4)
+					.background(
+						RoundedRectangle(cornerRadius: 6, style: .continuous)
+							.fill(Color.primary.opacity(0.06))
+					)
+				}
+
+				if items.isEmpty {
+					HStack(spacing: 6) {
+						Text("No models match “\(query.trimmingCharacters(in: .whitespacesAndNewlines))”")
+							.font(.system(size: 10.5))
+							.foregroundStyle(.secondary)
+							.lineLimit(1)
+							.truncationMode(.tail)
+						Spacer(minLength: 4)
+						Button("Clear") { query = "" }
+							.font(.system(size: 10.5, weight: .medium))
+							.buttonStyle(.plain)
+							.foregroundStyle(Color.accentColor)
+					}
+					.padding(.horizontal, 7)
+					.padding(.vertical, 6)
+				} else if items.count > maxVisibleRows {
+					ScrollView(.vertical, showsIndicators: true) {
+						LazyVStack(alignment: .leading, spacing: 1) {
+							ForEach(items) { item in
+								let picked = selectedModels.contains(item.id)
+								let allowed = picked || canAddModel(item.id)
+								ModelOptionRow(
+									item: item,
+									picked: picked,
+									multi: multi,
+									overBudget: !allowed,
+									projectedGiB: allowed ? nil : projectedBudget(item.id),
+									metalLimitGiB: metalLimitGiB,
+									action: { onToggleModel(item.id) }
+								)
+							}
+						}
+						.padding(.trailing, 4)
+					}
+					.frame(height: scrollViewportHeight)
+				} else {
+					VStack(alignment: .leading, spacing: 1) {
+						ForEach(items) { item in
+							let picked = selectedModels.contains(item.id)
+							let allowed = picked || canAddModel(item.id)
+							ModelOptionRow(
+								item: item,
+								picked: picked,
+								multi: multi,
+								overBudget: !allowed,
+								projectedGiB: allowed ? nil : projectedBudget(item.id),
+								metalLimitGiB: metalLimitGiB,
+								action: { onToggleModel(item.id) }
+							)
+						}
+					}
+				}
+
+				if showMultiModelToggle {
+					VStack(alignment: .leading, spacing: 5) {
+						Rectangle()
+							.fill(Color.primary.opacity(0.11))
+							.frame(height: 0.75)
+							.padding(.horizontal, 7)
+
+						HStack(spacing: 6) {
+							Text("Multi-model")
+								.font(.system(size: 10.5))
+								.foregroundStyle(.secondary)
+							Spacer(minLength: 4)
+							Toggle("", isOn: Binding(
+								get: { multi },
+								set: { onToggleMultiModel($0) }
+							))
+							.labelsHidden()
+							.toggleStyle(.switch)
+							.controlSize(.mini)
+						}
+						.padding(.horizontal, 7)
+					}
+					.padding(.top, 2)
+					.help(multi
+						? "Serving multiple \(engineName) models at once. Turn off for single-click switching."
+						: "Turn on to serve multiple \(engineName) models concurrently (within the \(Int(metalLimitGiB.rounded())) GB Metal limit).")
+				}
+
+				if showSearch {
+					HStack(spacing: 4) {
+						if isTrimmedQuery {
+							Text("\(items.count) of \(models.count) models")
+						} else if multi {
+							Text("\(selectedModels.count) selected · \(models.count) models")
+						} else {
+							Text("\(models.count) models")
+						}
+						Spacer(minLength: 4)
+						Button("Browse all…", action: onBrowseAll)
+							.font(.system(size: 10, weight: .medium))
+							.buttonStyle(.plain)
+							.foregroundStyle(Color.accentColor)
+							.help("Open full Models window with search and sorting")
+					}
+					.font(.system(size: 10))
+					.foregroundStyle(.tertiary)
+					.monospacedDigit()
+					.padding(.horizontal, 7)
+					.padding(.top, 1)
+				}
+			}
+		}
+		.padding(.leading, 20)
+		.padding(.trailing, 6)
+		.padding(.top, 3)
+		.padding(.bottom, 5)
+		.onAppear { pinnedIDs = Set(selectedModels) }
+	}
+}
+
 private struct ModelOptionRow: View {
 	let item: ModelInfo
 	let picked: Bool
 	let multi: Bool
+	var overBudget: Bool = false
+	var projectedGiB: Double? = nil
+	var metalLimitGiB: Double = 0
 	let action: () -> Void
 	@State private var hovered = false
 
+	private var sizeLabel: String? {
+		guard item.size_gib > 0 else { return nil }
+		if item.size_gib < 1.0 { return String(format: "%.1f GB", item.size_gib) }
+		return "\(Int(item.size_gib.rounded())) GB"
+	}
+
+	private var helpText: String {
+		if overBudget, let proj = projectedGiB {
+			return "\(item.id) — adding this needs ~\(Int(proj.rounded())) GB, exceeding the \(Int(metalLimitGiB.rounded())) GB Metal limit. Unselect another model or turn off Multi-model."
+		}
+		return item.size_gib > 0 ? "\(item.id) (\(formatGiB(item.size_gib)))" : item.id
+	}
+
 	var body: some View {
-		Button(action: action) {
+		Button {
+			if !overBudget { action() }
+		} label: {
 			HStack(spacing: 7) {
 				Image(systemName: multi
 					? (picked ? "checkmark.circle.fill" : "circle")
 					: (picked ? "largecircle.fill.circle" : "circle"))
 					.font(.system(size: 11))
-					.foregroundStyle(picked ? Color.accentColor : Color.secondary.opacity(0.6))
+					.foregroundStyle(picked ? Color.accentColor : Color.secondary.opacity(overBudget ? 0.35 : 0.6))
 				Text(item.name)
 					.font(.system(size: 11, weight: picked ? .medium : .regular))
-					.foregroundStyle(picked ? .primary : .secondary)
+					.foregroundStyle(picked ? Color.primary : (overBudget ? Color.primary.opacity(0.48) : Color.secondary))
 					.lineLimit(1)
+					.truncationMode(.middle)
 				Spacer(minLength: 6)
-				if item.size_gib > 0 {
-					Text("\(Int(item.size_gib.rounded())) GB")
+				if let label = sizeLabel {
+					Text(label)
 						.font(.system(size: 10))
-						.foregroundStyle(.tertiary)
+						.foregroundStyle(overBudget ? Color.secondary.opacity(0.55) : Color.secondary.opacity(0.7))
 						.monospacedDigit()
+						.fixedSize()
 				}
 			}
 			.padding(.horizontal, 7)
@@ -593,12 +832,12 @@ private struct ModelOptionRow: View {
 			.contentShape(Rectangle())
 			.background(
 				RoundedRectangle(cornerRadius: 6, style: .continuous)
-					.fill(picked ? Color.accentColor.opacity(0.11) : (hovered ? Color.primary.opacity(0.05) : Color.clear))
+					.fill(picked ? Color.accentColor.opacity(0.11) : (hovered && !overBudget ? Color.primary.opacity(0.05) : Color.clear))
 			)
 		}
 		.buttonStyle(.plain)
 		.onHover { hovered = $0 }
-		.help(item.id)
+		.help(helpText)
 	}
 }
 
@@ -815,8 +1054,10 @@ private struct MemoryTelemetryBlock: View {
 				.padding(.top, 4)
 
 			if !status.heavy_jobs.isEmpty {
+				let shownJobs = Array(status.heavy_jobs.prefix(3))
+				let hiddenCount = status.heavy_jobs.count - shownJobs.count
 				VStack(alignment: .leading, spacing: 3) {
-					ForEach(status.heavy_jobs, id: \.pid) { job in
+					ForEach(shownJobs, id: \.pid) { job in
 						HStack(spacing: 6) {
 							Image(systemName: "exclamationmark.triangle.fill")
 								.font(.system(size: 10))
@@ -828,6 +1069,12 @@ private struct MemoryTelemetryBlock: View {
 						.font(.system(size: 11))
 						.foregroundStyle(.secondary)
 						.help("pid \(String(job.pid)): \(job.command)\nOpen Memory & Processes to stop individually.")
+					}
+					if hiddenCount > 0 {
+						Text("+\(hiddenCount) more heavy job\(hiddenCount == 1 ? "" : "s") in Memory & Processes")
+							.font(.system(size: 10))
+							.foregroundStyle(.tertiary)
+							.padding(.leading, 16)
 					}
 				}
 				.padding(.top, 2)
@@ -1074,6 +1321,28 @@ private struct BroomGlyph: View {
 			context.stroke(motion, with: .foreground, style: stroke)
 		}
 		.accessibilityHidden(true)
+	}
+}
+
+private struct HeaderIconButton: View {
+	let symbol: String
+	let help: String
+	let action: () -> Void
+	@State private var hovered = false
+
+	var body: some View {
+		Button(action: action) {
+			Image(systemName: symbol)
+				.font(.system(size: 11, weight: .medium))
+				.foregroundStyle(hovered ? Color.primary : Color.secondary)
+				.frame(width: 22, height: 22)
+				.background(
+					Circle().fill(Color.primary.opacity(hovered ? 0.10 : 0))
+				)
+		}
+		.buttonStyle(.plain)
+		.onHover { hovered = $0 }
+		.help(help)
 	}
 }
 

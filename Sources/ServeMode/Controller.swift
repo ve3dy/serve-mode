@@ -28,6 +28,7 @@ final class Controller: ObservableObject {
 	@Published private(set) var installErrors: [String: String] = [:]
 	@Published private(set) var engineBanner: String?
 	private var installProcess: Process?
+	private var lastCatalogFetchAt: Date?
 	private var refreshing = false
 	private var lastNotifiedUpdateVersion: String?
 	private var transitionTimer: Timer?
@@ -38,6 +39,11 @@ final class Controller: ObservableObject {
 	@Published private(set) var selectionDirty = false
 	@Published private(set) var selectedModels: [EngineID: [String]] = [:]
 	@Published private(set) var modelsDirty = false
+	/// Supported engines with multi-model serving toggled on (OFF by default; persisted per engine).
+	@Published private(set) var multiModelEngines: Set<EngineID> = {
+		let raw = UserDefaults.standard.stringArray(forKey: "ServeModeMultiModelEngines") ?? []
+		return Set(raw.compactMap(EngineID.init(rawValue:)).filter(\.supportsMultiModel))
+	}()
 	@Published var keepAppsOnApply = true
 	/// Per-engine generation + timestamp protecting model clicks from in-flight stale `status` polls.
 	private var modelSaveGeneration: [EngineID: Int] = [:]
@@ -118,14 +124,23 @@ final class Controller: ObservableObject {
 		updateTransitionState(from: status)
 		if !modelsDirty {
 			var map = selectedModels
+			var multi = multiModelEngines
 			for eng in EngineID.allCases {
 				// Never clobber an engine whose model selection was mutated after this poll began
 				// or still has a write in flight / queued.
 				if modelSaveInFlight.contains(eng) || modelSaveQueued[eng] != nil { continue }
 				if let mutatedAt = lastModelMutationAt[eng], fetchedAt <= mutatedAt { continue }
-				map[eng] = status.selectedModels(for: eng)
+				let sel = status.selectedModels(for: eng)
+				map[eng] = sel
+				// Preserve existing multi-model setups automatically (e.g., Darkbloom serving 2 models).
+				if eng.supportsMultiModel && sel.count > 1 {
+					multi.insert(eng)
+				}
 			}
 			selectedModels = map
+			if multi != multiModelEngines {
+				multiModelEngines = multi
+			}
 		}
 	}
 
@@ -150,7 +165,7 @@ final class Controller: ObservableObject {
 			// If the user previously unchecked all models on this engine, re-enable its default model(s).
 			if (selectedModels[engine] ?? []).isEmpty, let s = status {
 				let defaults = s.selectedModels(for: engine).isEmpty
-					? (engine.supportsMultiModel ? s.availableModels(for: engine).map(\.id) : s.availableModels(for: engine).prefix(1).map(\.id))
+					? s.availableModels(for: engine).prefix(1).map(\.id)
 					: s.selectedModels(for: engine)
 				if !defaults.isEmpty {
 					selectedModels[engine] = defaults
@@ -168,12 +183,76 @@ final class Controller: ObservableObject {
 		onChange()
 	}
 
+	/// True when `engine` supports concurrent multi-model serving and the user has toggled it on
+	/// (or the engine currently has >1 selected models).
+	func isMultiModelActive(for engine: EngineID) -> Bool {
+		guard engine.supportsMultiModel else { return false }
+		if multiModelEngines.contains(engine) { return true }
+		let count = (selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []).count
+		return count > 1
+	}
+
+	func setMultiModel(_ enabled: Bool, for engine: EngineID) {
+		guard engine.supportsMultiModel else { return }
+		if enabled {
+			multiModelEngines.insert(engine)
+		} else {
+			multiModelEngines.remove(engine)
+			// Switching back to single-model mode trims any multi-selection down to its primary model.
+			let current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
+			if current.count > 1, let first = current.first {
+				let trimmed = [first]
+				selectedModels[engine] = trimmed
+				lastModelMutationAt[engine] = Date()
+				enqueueModelSave(engine: engine, models: trimmed)
+				if status?.isRunning(engine) == true {
+					modelsDirty = true
+				}
+			}
+		}
+		persistMultiModelEngines()
+		onDraftChange()
+	}
+
+	private func persistMultiModelEngines() {
+		let ids = EngineID.allCases.filter { multiModelEngines.contains($0) }.map(\.rawValue)
+		UserDefaults.standard.set(ids, forKey: "ServeModeMultiModelEngines")
+	}
+
+	/// Projects total RAM footprint if `modelID` were added to `engine` (respects active co-serve set).
+	func projectedBudgetIfAdding(_ modelID: String, to engine: EngineID) -> Double {
+		guard let status else { return 0 }
+		var current = selectedModels[engine] ?? status.selectedModels(for: engine)
+		if !current.contains(modelID) {
+			current.append(modelID)
+		}
+		var hypothetical = selectedModels
+		hypothetical[engine] = current
+		let scope: Set<EngineID> = selectedEngines.contains(engine) ? selectedEngines : [engine]
+		return status.estimatedBudgetGiB(for: scope, chosenModels: hypothetical)
+	}
+
+	/// Multi-select additions are allowed only while projected RAM fits within the Metal limit.
+	/// Single-model radio swaps are never blocked here because they replace the previous model.
+	func canAddModel(_ modelID: String, to engine: EngineID) -> Bool {
+		guard isMultiModelActive(for: engine) else { return true }
+		let current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
+		if current.contains(modelID) { return true }
+		return projectedBudgetIfAdding(modelID, to: engine) <= effectiveMetalGiB
+	}
+
 	func toggleModel(_ modelID: String, for engine: EngineID) {
 		var current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
-		if engine.supportsMultiModel {
+		if isMultiModelActive(for: engine) {
+			// Keep multi-model active even while unchecking down from 2 -> 1 to pick another model.
+			if !multiModelEngines.contains(engine) {
+				multiModelEngines.insert(engine)
+				persistMultiModelEngines()
+			}
 			if let idx = current.firstIndex(of: modelID) {
 				current.remove(at: idx)
 			} else {
+				guard canAddModel(modelID, to: engine) else { return }
 				current.append(modelID)
 			}
 		} else {
@@ -494,8 +573,17 @@ final class Controller: ObservableObject {
 		ProcessManagerWindow.shared.show(controller: self)
 	}
 
+	func openModels(engine: EngineID? = nil, focusSearch: Bool = false) {
+		ModelsWindow.shared.show(controller: self, engine: engine, focusSearch: focusSearch)
+	}
+
 	func openEngines() {
 		EnginesWindow.shared.show(controller: self)
+	}
+
+	var totalLocalModelsCount: Int {
+		guard let status else { return 0 }
+		return status.visibleEngines.reduce(0) { $0 + status.availableModels(for: $1).count }
 	}
 
 	func openLog() {
@@ -513,12 +601,18 @@ final class Controller: ObservableObject {
 	}
 
 	func refreshEngineCatalog(force: Bool = false) {
+		if !force, engineCatalog != nil, let last = lastCatalogFetchAt, Date().timeIntervalSince(last) < 60 {
+			return
+		}
 		if loadingCatalog && !force { return }
 		loadingCatalog = true
 		ServeModeScript.engines(checkUpdates: false, force: false) { [weak self] cat, err in
 			guard let self else { return }
 			self.loadingCatalog = false
-			if let cat { self.engineCatalog = cat }
+			if let cat {
+				self.engineCatalog = cat
+				self.lastCatalogFetchAt = Date()
+			}
 			self.catalogError = err
 			self.onChange()
 		}
@@ -534,6 +628,7 @@ final class Controller: ObservableObject {
 			self.checkingEngineUpdates = false
 			if let cat {
 				self.engineCatalog = cat
+				self.lastCatalogFetchAt = Date()
 				if force && err == nil {
 					let n = cat.updatesCount
 					self.showEngineBanner(n == 0 ? "All engines up to date" : "\(n) engine update\(n == 1 ? "" : "s") available")

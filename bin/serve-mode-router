@@ -152,6 +152,8 @@ class RouterState:
     def __init__(self):
         self.lock = threading.Lock()
         self.swap_lock = threading.Lock()
+        self.meta_lock = threading.Lock()
+        self.topo_lock = threading.Lock()
         self.in_flight = 0
         self.last_activity_at = 0.0
         self.drain_cond = threading.Condition(self.lock)
@@ -194,11 +196,15 @@ class RouterState:
         now = time.monotonic()
         if not force and self.cached_meta and (now - self.meta_at) < 10.0:
             return self.cached_meta
-        meta = fetch_serve_mode_meta()
-        if meta:
-            self.cached_meta = meta
-            self.meta_at = time.monotonic()
-        return self.cached_meta
+        with self.meta_lock:
+            now = time.monotonic()
+            if not force and self.cached_meta and (now - self.meta_at) < 10.0:
+                return self.cached_meta
+            meta = fetch_serve_mode_meta()
+            if meta:
+                self.cached_meta = meta
+                self.meta_at = time.monotonic()
+            return self.cached_meta
 
     def get_ports(self, meta=None):
         meta = meta if meta is not None else self.get_meta()
@@ -239,57 +245,61 @@ class RouterState:
         now = time.monotonic()
         if not force and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
             return self.cached_topo
-        meta = self.get_meta(force=force)
-        ports = self.get_ports(meta)
-        installed = meta.get("installed_engines")
-        engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
-        if not engines:
-            engines = list(ENGINE_ORDER)
+        with self.topo_lock:
+            now = time.monotonic()
+            if not force and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
+                return self.cached_topo
+            meta = self.get_meta(force=force)
+            ports = self.get_ports(meta)
+            installed = meta.get("installed_engines")
+            engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
+            if not engines:
+                engines = list(ENGINE_ORDER)
 
-        results = [None] * len(engines)
-        threads = []
+            results = [None] * len(engines)
+            threads = []
 
-        def _worker(idx, eng):
-            if eng == "splash" and ports.get("splash") == ports.get("omlx") and not meta.get("splash_running"):
-                results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
-                return
-            results[idx] = probe_backend(eng, ports[eng])
+            def _worker(idx, eng):
+                if eng == "splash" and ports.get("splash") == ports.get("omlx") and not meta.get("splash_running"):
+                    results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
+                    return
+                results[idx] = probe_backend(eng, ports[eng])
 
-        for i, eng in enumerate(engines):
-            t = threading.Thread(target=_worker, args=(i, eng), daemon=True)
-            t.start()
-            threads.append(t)
-        for t in threads:
-            t.join()
+            for i, eng in enumerate(engines):
+                t = threading.Thread(target=_worker, args=(i, eng), daemon=True)
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
 
-        model_to_backend = {}
-        merged_models = []
-        seen = set()
-        up_backends = []
-        for r in results:
-            if not r or not r["up"]:
-                continue
-            up_backends.append(r)
-            for m in r["models"]:
-                mid = model_id_of(m)
-                if not mid or mid in seen:
+            model_to_backend = {}
+            merged_models = []
+            seen = set()
+            up_backends = []
+            for r in results:
+                if not r or not r["up"]:
                     continue
-                seen.add(mid)
-                model_to_backend[mid] = r
-                merged_models.append(
-                    m if isinstance(m, dict) else {"id": mid, "object": "model", "owned_by": r["engine"]}
-                )
+                up_backends.append(r)
+                for m in r["models"]:
+                    mid = model_id_of(m)
+                    if not mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    model_to_backend[mid] = r
+                    merged_models.append(
+                        m if isinstance(m, dict) else {"id": mid, "object": "model", "owned_by": r["engine"]}
+                    )
 
-        topo = {
-            "results": [r for r in results if r],
-            "up_backends": up_backends,
-            "model_to_backend": model_to_backend,
-            "merged_models": merged_models,
-            "meta": meta,
-        }
-        self.cached_topo = topo
-        self.cache_at = time.monotonic()
-        return topo
+            topo = {
+                "results": [r for r in results if r],
+                "up_backends": up_backends,
+                "model_to_backend": model_to_backend,
+                "merged_models": merged_models,
+                "meta": meta,
+            }
+            self.cached_topo = topo
+            self.cache_at = time.monotonic()
+            return topo
 
     def resolve_catalog(self, requested: str, catalog: dict):
         if not requested:

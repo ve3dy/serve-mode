@@ -50,9 +50,13 @@ enum EngineID: String, CaseIterable, Identifiable, Hashable {
 		}
 	}
 
-	/// Darkbloom hosts multiple models concurrently; the others load one active model at a time.
+	/// Darkbloom, oMLX (multi-model LRU), and Sushi (--max-resident-models) can serve multiple models concurrently;
+	/// Splash, TensorFold, and MLX-Serve host one active model per process.
 	var supportsMultiModel: Bool {
-		self == .darkbloom
+		switch self {
+		case .darkbloom, .omlx, .sushi: return true
+		case .splash, .tensorfold, .mlx: return false
+		}
 	}
 
 	/// Fallback peak RAM estimate when no on-disk model size is discovered.
@@ -287,17 +291,20 @@ struct Status: Decodable, Equatable {
 		let coServing = engines.count > 1
 		var total = 0.0
 		for eng in engines {
-			let avail = availableModels(for: eng)
 			let sel = chosenModels[eng] ?? selectedModels(for: eng)
-			let matched = avail.filter { sel.contains($0.id) }
-			let weights = matched.reduce(0.0) { $0 + $1.size_gib }
-			if weights > 0 {
-				total += weights + eng.overheadGiB(coServing: coServing)
-			} else {
-				total += eng.fallbackBudgetGiB
-			}
+			total += estimatedEngineBudgetGiB(for: eng, models: sel, coServing: coServing)
 		}
 		return total
+	}
+
+	func estimatedEngineBudgetGiB(for engine: EngineID, models: [String], coServing: Bool) -> Double {
+		let avail = availableModels(for: engine)
+		let matched = avail.filter { models.contains($0.id) }
+		let weights = matched.reduce(0.0) { $0 + $1.size_gib }
+		if weights > 0 {
+			return weights + engine.overheadGiB(coServing: coServing)
+		}
+		return engine.fallbackBudgetGiB
 	}
 }
 

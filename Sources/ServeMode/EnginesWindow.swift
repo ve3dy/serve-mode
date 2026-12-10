@@ -24,7 +24,9 @@ final class EnginesWindow: NSObject, NSWindowDelegate {
 			win.delegate = self
 			self.window = win
 		}
-		controller.refreshEngineCatalog(force: true)
+		if controller.engineCatalog == nil {
+			controller.refreshEngineCatalog(force: false)
+		}
 		controller.checkEngineUpdates(force: false)
 		NSApp.activate(ignoringOtherApps: true)
 		window?.makeKeyAndOrderFront(nil)

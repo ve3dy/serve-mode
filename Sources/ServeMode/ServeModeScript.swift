@@ -38,10 +38,25 @@ enum ServeModeScript {
 		}
 	}
 
+	/// Runs serve-mode and decodes JSON off the main thread before invoking `done` on `@MainActor`.
+	private static func runDecoded<T: Decodable>(
+		_ args: [String],
+		as type: T.Type,
+		done: @escaping @MainActor (Result, T?) -> Void
+	) {
+		DispatchQueue.global(qos: .userInitiated).async {
+			let result = runSync(args)
+			let decoded: T? = (result.status == 0)
+				? (try? JSONDecoder().decode(T.self, from: Data(result.stdout.utf8)))
+				: nil
+			DispatchQueue.main.async { MainActor.assumeIsolated { done(result, decoded) } }
+		}
+	}
+
 	/// `serve-mode status --json`; nil status plus an error text when it fails.
 	static func status(done: @escaping @MainActor (Status?, String?) -> Void) {
-		run(["status", "--json"]) { result in
-			if result.status == 0, let status = try? JSONDecoder().decode(Status.self, from: Data(result.stdout.utf8)) {
+		runDecoded(["status", "--json"], as: Status.self) { result, status in
+			if let status {
 				done(status, nil)
 			} else {
 				done(nil, result.stderr.isEmpty ? "serve-mode status --json failed (\(result.status))" : result.stderr)
@@ -51,8 +66,8 @@ enum ServeModeScript {
 
 	/// `serve-mode procs --json`; nil snapshot plus an error text when it fails.
 	static func procs(done: @escaping @MainActor (ProcSnapshot?, String?) -> Void) {
-		run(["procs", "--json"]) { result in
-			if result.status == 0, let snap = try? JSONDecoder().decode(ProcSnapshot.self, from: Data(result.stdout.utf8)) {
+		runDecoded(["procs", "--json"], as: ProcSnapshot.self) { result, snap in
+			if let snap {
 				done(snap, nil)
 			} else {
 				done(nil, result.stderr.isEmpty ? "serve-mode procs --json failed (\(result.status))" : result.stderr)
@@ -88,11 +103,11 @@ enum ServeModeScript {
 		run(["set-models", engine.rawValue, models.joined(separator: ",")], done: done)
 	}
 
-	/// `serve-mode check-update --json [--force]`; decodes GitHub release check metadata.
+	/// `serve-mode check-update --json [--force]`; decodes GitHub release check metadata off the main thread.
 	static func checkUpdate(force: Bool = false, done: @escaping @MainActor (UpdateInfo?, String?) -> Void) {
 		let args = force ? ["check-update", "--json", "--force"] : ["check-update", "--json"]
-		run(args) { result in
-			if result.status == 0, let info = try? JSONDecoder().decode(UpdateInfo.self, from: Data(result.stdout.utf8)) {
+		runDecoded(args, as: UpdateInfo.self) { result, info in
+			if let info {
 				done(info, info.error)
 			} else {
 				done(nil, result.failureText)
@@ -100,7 +115,7 @@ enum ServeModeScript {
 		}
 	}
 
-	/// `serve-mode engines --json [--check-updates] [--force]`; full catalog with install state, versions, and optional upstream check.
+	/// `serve-mode engines --json [--check-updates] [--force]`; full catalog decoded off the main thread.
 	static func engines(
 		checkUpdates: Bool = false,
 		force: Bool = false,
@@ -109,8 +124,8 @@ enum ServeModeScript {
 		var args = ["engines", "--json"]
 		if checkUpdates { args.append("--check-updates") }
 		if force { args.append("--force") }
-		run(args) { result in
-			if result.status == 0, let cat = try? JSONDecoder().decode(EngineCatalog.self, from: Data(result.stdout.utf8)) {
+		runDecoded(args, as: EngineCatalog.self) { result, cat in
+			if let cat {
 				done(cat, cat.check_error)
 			} else {
 				done(nil, result.failureText)

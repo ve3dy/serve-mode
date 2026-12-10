@@ -67,106 +67,182 @@ DARKBLOOM_APP=io.darkbloom.provider
 DARKBLOOM=${DARKBLOOM_BIN:-$HOME/.darkbloom/bin/darkbloom}
 DARKBLOOM_CONFIG=$HOME/.config/darkbloom/provider.toml
 
-# Auto-detect each engine's configured local port (with environment overrides).
-detect_omlx_port() {
-	[[ -n ${OMLX_PORT:-} ]] && { print -r -- "$OMLX_PORT"; return; }
-	local p
-	p=$(jq -r '.server.port // empty' "$HOME/.omlx/settings.json" 2>/dev/null || true)
-	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 8000
-}
-detect_omlx_model_dir() {
-	[[ -n ${OMLX_MODEL_DIR:-} ]] && { print -r -- "$OMLX_MODEL_DIR"; return; }
-	local d
-	d=$(jq -r '.model.model_dir // empty' "$HOME/.omlx/settings.json" 2>/dev/null || true)
-	[[ -n $d ]] && print -r -- "$d" || print -r -- "$HOME/.omlx/models"
-}
-detect_mlx_port() {
-	[[ -n ${MLX_SERVE_PORT:-} ]] && { print -r -- "$MLX_SERVE_PORT"; return; }
-	local p
-	p=$(/usr/bin/python3 -c 'import subprocess,plistlib,json
-try:
- d=plistlib.loads(subprocess.check_output(["defaults","export","com.dalcu.mlx-core","-"],stderr=subprocess.DEVNULL))
- o=json.loads(d.get("serverOptions",b"{}"))
- print(int(o.get("port",11234)))
-except Exception:
- print(11234)' 2>/dev/null || print 11234)
-	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 11234
-}
-detect_darkbloom_port() {
-	[[ -n ${DARKBLOOM_PORT:-} ]] && { print -r -- "$DARKBLOOM_PORT"; return; }
-	local p
-	p=$(awk '/^\[local\]/{f=1;next} /^\[/{f=0} f && /^[[:space:]]*port[[:space:]]*=/{gsub(/[^0-9]/,"");print;exit}' "$DARKBLOOM_CONFIG" 2>/dev/null || true)
-	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 8001
-}
-detect_sushi_port() {
-	[[ -n ${SUSHI_PORT:-} ]] && { print -r -- "$SUSHI_PORT"; return; }
-	local p
-	p=$(jq -r '.server.port // empty' "$HOME/.sushi/model-settings.json" 2>/dev/null || true)
-	[[ $p =~ ^[0-9]+$ ]] && print -r -- "$p" || print 12345
-}
-detect_splash_port() {
-	[[ -n ${SPLASH_PORT:-} ]] && { print -r -- "$SPLASH_PORT"; return; }
-	local p
-	p=$(defaults read "$SPLASH_APP" serverPort 2>/dev/null || defaults read "$SPLASH_APP" port 2>/dev/null || true)
-	[[ $p =~ ^[0-9]+$ ]] && { print -r -- "$p"; return; }
-	# Detect a live standalone Splash server's port from its runtime record (ignoring oMLX-spawned Splash children).
-	p=$(/usr/bin/python3 - <<'PY' 2>/dev/null || true
-import glob, json, os, re, subprocess
-rdir = os.path.expanduser("~/Library/Application Support/Splash/runtime")
-if not os.path.isdir(rdir):
-    raise SystemExit(0)
-ps_out = subprocess.check_output(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="], text=True, stderr=subprocess.DEVNULL)
-pp, cmd = {}, {}
-for line in ps_out.splitlines():
-    m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
-    if m:
-        pid = int(m.group(1))
-        pp[pid] = int(m.group(2))
-        cmd[pid] = m.group(3)
-omlx_rx = re.compile(r"(/oMLX\.app/|omlx\.cli\s+serve|(^|/)omlx-server(\s|$)|omlx-cli\s+serve|splash-watchdog|splash-omlx\s+serve|--model\s+omlx/)")
-def under_omlx(pid):
-    cur = pid
-    for _ in range(12):
-        if cur not in cmd:
-            break
-        if omlx_rx.search(cmd[cur]):
-            return True
-        nxt = pp.get(cur, 0)
-        if nxt <= 1 or nxt == cur:
-            break
-        cur = nxt
-    return False
-for path in sorted(glob.glob(os.path.join(rdir, "serve-*.json")), key=os.path.getmtime, reverse=True):
-    m = re.search(r"serve-(\d+)\.json$", path)
-    if not m:
-        continue
-    try:
-        data = json.load(open(path, "r", encoding="utf-8"))
-        pid = int(data.get("pid") or 0)
-    except Exception:
-        continue
-    if pid in cmd and not under_omlx(pid):
-        print(m.group(1))
-        break
-PY
-)
-	[[ $p =~ ^[0-9]+$ ]] && { print -r -- "$p"; return; }
-	# Default to Splash's official port 8000 unless oMLX already occupies 8000 on this Mac.
-	[[ ${OMLX_PORT:-8000} == 8000 ]] && print 11237 || print 8000
-}
+# Preserve caller environment overrides before setting lazy defaults.
+_ENV_MLX_SERVE_PORT=${MLX_SERVE_PORT:-}
+_ENV_TENSORFOLD_PORT=${TENSORFOLD_PORT:-}
+_ENV_SUSHI_PORT=${SUSHI_PORT:-}
+_ENV_OMLX_PORT=${OMLX_PORT:-}
+_ENV_OMLX_MODEL_DIR=${OMLX_MODEL_DIR:-}
+_ENV_SPLASH_PORT=${SPLASH_PORT:-}
+_ENV_DARKBLOOM_PORT=${DARKBLOOM_PORT:-}
 
-MLX_SERVE_PORT=$(detect_mlx_port)
+MLX_SERVE_PORT=${MLX_SERVE_PORT:-11234}
 MLX_SERVE_URL="http://127.0.0.1:${MLX_SERVE_PORT}/v1/models"
 TENSORFOLD_PORT=${TENSORFOLD_PORT:-11235}
 TENSORFOLD_URL="http://127.0.0.1:${TENSORFOLD_PORT}/v1/models"
-SUSHI_PORT=$(detect_sushi_port)
+SUSHI_PORT=${SUSHI_PORT:-12345}
 SUSHI_URL="http://127.0.0.1:${SUSHI_PORT}/v1/models"
-OMLX_PORT=$(detect_omlx_port)
+OMLX_PORT=${OMLX_PORT:-8000}
 OMLX_URL="http://127.0.0.1:${OMLX_PORT}/v1/models"
-OMLX_MODEL_DIR=$(detect_omlx_model_dir)
-SPLASH_PORT=$(detect_splash_port)
+OMLX_MODEL_DIR=${OMLX_MODEL_DIR:-$HOME/.omlx/models}
+SPLASH_PORT=${SPLASH_PORT:-11237}
 SPLASH_URL="http://127.0.0.1:${SPLASH_PORT}/v1/models"
-DARKBLOOM_PORT=$(detect_darkbloom_port)
+DARKBLOOM_PORT=${DARKBLOOM_PORT:-8001}
+_PORTS_INITIALIZED=0
+
+# Resolve configured engine ports & oMLX model dir lazily in a single fast pass (~20 ms vs ~160 ms at startup).
+init_ports() {
+	(( _PORTS_INITIALIZED )) && return 0
+	_PORTS_INITIALIZED=1
+	local out
+	out=$(_ENV_MLX_SERVE_PORT="$_ENV_MLX_SERVE_PORT" _ENV_TENSORFOLD_PORT="$_ENV_TENSORFOLD_PORT" \
+		_ENV_SUSHI_PORT="$_ENV_SUSHI_PORT" _ENV_OMLX_PORT="$_ENV_OMLX_PORT" \
+		_ENV_OMLX_MODEL_DIR="$_ENV_OMLX_MODEL_DIR" _ENV_SPLASH_PORT="$_ENV_SPLASH_PORT" \
+		_ENV_DARKBLOOM_PORT="$_ENV_DARKBLOOM_PORT" DARKBLOOM_CFG="$DARKBLOOM_CONFIG" \
+		/usr/bin/python3 - <<'PY' 2>/dev/null || true
+import glob, json, os, plistlib, re, subprocess
+
+home = os.path.expanduser("~")
+env = os.environ
+
+def int_or(val, default):
+    try:
+        s = str(val).strip()
+        if s.isdigit():
+            return int(s)
+    except Exception:
+        pass
+    return default
+
+# oMLX port + model_dir
+omlx_cfg = {}
+try:
+    with open(os.path.join(home, ".omlx/settings.json"), "r", encoding="utf-8") as f:
+        d = json.load(f)
+        if isinstance(d, dict):
+            omlx_cfg = d
+except Exception:
+    pass
+omlx_port = int_or(env.get("_ENV_OMLX_PORT") or (omlx_cfg.get("server") or {}).get("port"), 8000)
+omlx_mdir = env.get("_ENV_OMLX_MODEL_DIR") or (omlx_cfg.get("model") or {}).get("model_dir") or os.path.join(home, ".omlx/models")
+
+# MLX-Serve port (direct plist read — skips slow `defaults export` subprocess)
+mlx_port = int_or(env.get("_ENV_MLX_SERVE_PORT"), 0)
+if not mlx_port:
+    mlx_port = 11234
+    try:
+        with open(os.path.join(home, "Library/Preferences/com.dalcu.mlx-core.plist"), "rb") as f:
+            pd = plistlib.load(f)
+        raw_opts = pd.get("serverOptions")
+        if raw_opts:
+            opts = json.loads(raw_opts.decode("utf-8") if isinstance(raw_opts, (bytes, bytearray)) else str(raw_opts))
+            mlx_port = int_or(opts.get("port"), 11234)
+    except Exception:
+        pass
+
+# Darkbloom port
+db_port = int_or(env.get("_ENV_DARKBLOOM_PORT"), 0)
+if not db_port:
+    db_port = 8001
+    try:
+        in_local = False
+        with open(env.get("DARKBLOOM_CFG", os.path.join(home, ".config/darkbloom/provider.toml")), "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("["):
+                    in_local = (s == "[local]")
+                elif in_local and re.match(r"^port\s*=", s):
+                    m = re.search(r"(\d+)", s)
+                    if m:
+                        db_port = int(m.group(1))
+                        break
+    except Exception:
+        pass
+
+# Sushi port
+sushi_port = int_or(env.get("_ENV_SUSHI_PORT"), 0)
+if not sushi_port:
+    sushi_port = 12345
+    try:
+        with open(os.path.join(home, ".sushi/model-settings.json"), "r", encoding="utf-8") as f:
+            sd = json.load(f)
+        sushi_port = int_or((sd.get("server") or {}).get("port"), 12345)
+    except Exception:
+        pass
+
+# TensorFold port
+tf_port = int_or(env.get("_ENV_TENSORFOLD_PORT"), 11235)
+
+# Splash port (env -> plist -> live standalone runtime record -> fallback avoiding oMLX:8000)
+splash_port = int_or(env.get("_ENV_SPLASH_PORT"), 0)
+if not splash_port:
+    try:
+        with open(os.path.join(home, "Library/Preferences/ai.inco.splash.plist"), "rb") as f:
+            sp = plistlib.load(f)
+        splash_port = int_or(sp.get("serverPort") or sp.get("port"), 0)
+    except Exception:
+        pass
+if not splash_port:
+    rdir = os.path.join(home, "Library/Application Support/Splash/runtime")
+    if os.path.isdir(rdir):
+        candidates = []
+        for path in sorted(glob.glob(os.path.join(rdir, "serve-*.json")), key=os.path.getmtime, reverse=True):
+            m = re.search(r"serve-(\d+)\.json$", path)
+            if not m:
+                continue
+            try:
+                data = json.load(open(path, "r", encoding="utf-8"))
+                pid = int(data.get("pid") or 0)
+                if pid > 1:
+                    os.kill(pid, 0)
+                    candidates.append((int(m.group(1)), pid))
+            except Exception:
+                continue
+        if candidates:
+            try:
+                ps_out = subprocess.check_output(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="], text=True, stderr=subprocess.DEVNULL)
+                pp, cmd = {}, {}
+                for line in ps_out.splitlines():
+                    mm = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
+                    if mm:
+                        p0 = int(mm.group(1))
+                        pp[p0] = int(mm.group(2))
+                        cmd[p0] = mm.group(3)
+                omlx_rx = re.compile(r"(/oMLX\.app/|omlx\.cli\s+serve|(^|/)omlx-server(\s|$)|omlx-cli\s+serve|splash-watchdog|splash-omlx\s+serve|--model\s+omlx/)")
+                def under_omlx(p0):
+                    cur = p0
+                    for _ in range(12):
+                        c = cmd.get(cur)
+                        if c is None:
+                            return False
+                        if omlx_rx.search(c):
+                            return True
+                        nxt = pp.get(cur, 0)
+                        if nxt <= 1 or nxt == cur:
+                            return False
+                        cur = nxt
+                    return False
+                for port_cand, pid_cand in candidates:
+                    if pid_cand in cmd and not under_omlx(pid_cand):
+                        splash_port = port_cand
+                        break
+            except Exception:
+                pass
+if not splash_port:
+    splash_port = 11237 if omlx_port == 8000 else 8000
+
+print(f"{mlx_port}\t{tf_port}\t{sushi_port}\t{omlx_port}\t{splash_port}\t{db_port}\t{omlx_mdir}")
+PY
+)
+	if [[ -n $out ]]; then
+		IFS=$'\t' read -r MLX_SERVE_PORT TENSORFOLD_PORT SUSHI_PORT OMLX_PORT SPLASH_PORT DARKBLOOM_PORT OMLX_MODEL_DIR <<< "$out"
+	fi
+	MLX_SERVE_URL="http://127.0.0.1:${MLX_SERVE_PORT}/v1/models"
+	TENSORFOLD_URL="http://127.0.0.1:${TENSORFOLD_PORT}/v1/models"
+	SUSHI_URL="http://127.0.0.1:${SUSHI_PORT}/v1/models"
+	OMLX_URL="http://127.0.0.1:${OMLX_PORT}/v1/models"
+	SPLASH_URL="http://127.0.0.1:${SPLASH_PORT}/v1/models"
+}
 # Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
 # display firmware before); Cua Driver lets agents drive the Mac; Orca and Ghostty keep their terminals
 # and agent sessions running (force-quitting a terminal kills every job in it, and one is often the
@@ -186,10 +262,12 @@ STATE_DIR=$HOME/.local/state/serve-mode
 QUIT_LIST=$STATE_DIR/quit-apps
 MODE_FILE=$STATE_DIR/mode
 SELECTED_MODELS_FILE=$STATE_DIR/selected-models.json
+MODEL_SIZES_CACHE_FILE=$STATE_DIR/model-sizes-cache.json
 METAL_LIMIT_FILE=$STATE_DIR/metal-limit-mb
 ROUTER_ENABLED_FILE=$STATE_DIR/router-enabled
 UPDATE_CACHE_FILE=$STATE_DIR/update-check.json
 ENGINE_UPDATES_CACHE_FILE=$STATE_DIR/engine-updates.json
+ENGINE_VERSIONS_CACHE_FILE=$STATE_DIR/engine-versions-cache.json
 AUTO_UPDATE_FILE=$STATE_DIR/auto-update
 BOOT_RESTORED_FILE=$STATE_DIR/restored-boot
 SERVE_MODE_REPO=${SERVE_MODE_REPO:-ve3dy/serve-mode}
@@ -604,242 +682,293 @@ clean_ram() {
 	return $rc
 }
 
-# Discover local models per engine + current selections as JSON:
-# {available: {engine: [{id, name, path, size_gib}]}, selected: {engine: [id,...]}}
-models_catalog_json() {
-	DARKBLOOM_CFG="$DARKBLOOM_CONFIG" SELECTED_FILE="$SELECTED_MODELS_FILE" OMLX_MDIR="$OMLX_MODEL_DIR" SPLASH_MDIR="$SPLASH_MODEL_DIR" /usr/bin/python3 - <<'PY'
-import json, os, re
+# Shared Python model-discovery helper (reused by both `models_catalog_json` and `status_json`).
+IFS= read -r -d '' _MODELS_CATALOG_PY <<'PY' || true
+import json, os, re, tempfile
 
-home = os.path.expanduser("~")
-db_cfg = os.environ.get("DARKBLOOM_CFG", os.path.join(home, ".config/darkbloom/provider.toml"))
-sel_file = os.environ.get("SELECTED_FILE", os.path.join(home, ".local/state/serve-mode/selected-models.json"))
-
-def dir_size_gib(path, skip_engram=False):
-    total = 0
-    seen_inodes = set()
+def discover_models_catalog(home, db_cfg, sel_file, size_cache_file, omlx_dir, splash_dir):
+    size_cache = {}
+    size_cache_dirty = False
     try:
-        for root, _, files in os.walk(path, followlinks=False):
-            for f in files:
-                if skip_engram and f.startswith("engram-") and f.endswith(".safetensors"):
-                    continue
-                fp = os.path.join(root, f)
-                try:
-                    st = os.stat(fp)
-                    key = (st.st_dev, st.st_ino)
-                    if key in seen_inodes:
-                        continue
-                    seen_inodes.add(key)
-                    total += st.st_size
-                except OSError:
-                    pass
-    except OSError:
+        with open(size_cache_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                size_cache = loaded
+    except Exception:
         pass
-    return round(total / (1024**3), 1)
 
-def short_name(mid):
-    base = mid.split("/")[-1]
-    if "DeepSeek-V4.1" in base and "Abliterated" in base:
-        return "DeepSeek-V4.1 Unc."
-    if "DeepSeek-V4.1" in base:
-        return "DeepSeek-V4.1"
-    if "Qwen4-35B" in base:
-        return "Qwen4-35B oQ8"
-    if "inkling-2-small" in base.lower():
-        return "Inkling-2-Small"
-    if base == "gemma-4-26b-qat-4bit":
-        return "Gemma 4 26B"
-    if base == "gpt-oss-20b":
-        return "GPT-OSS 20B"
-    return base if len(base) <= 28 else base[:27] + "…"
-
-def read_darkbloom_enabled():
-    try:
-        with open(db_cfg, "r", encoding="utf-8") as f:
-            raw = f.read()
-        m = re.search(r"^\s*enabled_models\s*=\s*\[([^\]]*)\]", raw, re.M)
-        if not m:
-            return []
-        return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
-    except OSError:
-        return []
-
-def discover_darkbloom():
-    enabled = read_darkbloom_enabled()
-    hub = os.path.join(home, ".cache/huggingface/hub")
-    items = {}
-    NON_LLM_HINTS = ("whisper", "audioset", "forcedaligner", "ast-finetuned")
-    if os.path.isdir(hub):
-        for entry in sorted(os.listdir(hub)):
-            if not entry.startswith("models--"):
-                continue
-            mid = entry[len("models--"):].replace("--", "/")
-            low = mid.lower()
-            if any(h in low for h in NON_LLM_HINTS):
-                continue
-            p = os.path.join(hub, entry)
-            sz = dir_size_gib(p)
-            if sz < 0.5 and mid not in enabled:
-                continue
-            items[mid] = {"id": mid, "name": short_name(mid), "path": p, "size_gib": sz}
-    for mid in enabled:
-        if mid not in items:
-            items[mid] = {"id": mid, "name": short_name(mid), "path": "", "size_gib": 0.0}
-    return sorted(items.values(), key=lambda x: x["name"].lower()), enabled
-
-def discover_flat(base_dir):
-    out = []
-    if not os.path.isdir(base_dir):
-        return out
-    for entry in sorted(os.listdir(base_dir)):
-        if entry.startswith("."):
-            continue
-        p = os.path.join(base_dir, entry)
-        if os.path.isdir(p) and os.path.isfile(os.path.join(p, "config.json")):
-            out.append({"id": entry, "name": short_name(entry), "path": p, "size_gib": dir_size_gib(p)})
-    return out
-
-def discover_sushi(base_dir):
-    out = []
-    if not os.path.isdir(base_dir):
-        return out
-    for entry in sorted(os.listdir(base_dir)):
-        if entry.startswith("."):
-            continue
-        p1 = os.path.join(base_dir, entry)
-        if not os.path.isdir(p1):
-            continue
-        if os.path.isfile(os.path.join(p1, "config.json")):
-            out.append({"id": entry, "name": short_name(entry), "path": p1, "size_gib": dir_size_gib(p1, skip_engram=True)})
-            continue
-        for sub in sorted(os.listdir(p1)):
-            if sub.startswith("."):
-                continue
-            p2 = os.path.join(p1, sub)
-            if os.path.isdir(p2) and os.path.isfile(os.path.join(p2, "config.json")):
-                mid = f"{entry}/{sub}"
-                out.append({"id": mid, "name": short_name(mid), "path": p2, "size_gib": dir_size_gib(p2, skip_engram=True)})
-    return out
-
-def discover_splash(splash_mdir, omlx_mdir):
-    items = {}
-    SPLASH_MODEL_TYPES = {
-        "qwen4_moe", "qwen4_exp", "qwen3_5", "qwen3_5_moe", "qwen3_6_moe",
-        "qwen3_8", "qwen3_8_moe", "flint", "inkling2", "inkling2_loop",
-    }
-
-    # 1. Previously prepared Splash models (upstream Hub repos and local models, excluding oMLX shadows)
-    resolved_dir = os.path.join(home, "Library/Application Support/Splash/models/.resolved")
-    if os.path.isdir(resolved_dir):
-        for entry in sorted(os.listdir(resolved_dir)):
-            mj = os.path.join(resolved_dir, entry, "model.json")
-            if not os.path.isfile(mj):
-                continue
+    def dir_stamp(path):
+        try:
+            m = os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+        for sub in ("snapshots", "blobs"):
+            sp = os.path.join(path, sub)
             try:
-                with open(mj, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
-                continue
-            model_ref = str(data.get("model") or "").strip()
-            if not model_ref or model_ref.startswith("omlx/"):
-                continue
-            files = data.get("files") if isinstance(data.get("files"), dict) else {}
-            if model_ref.startswith("/"):
-                if not os.path.exists(model_ref):
-                    continue
-                mid = os.path.basename(model_ref.rstrip("/"))
-                sz = dir_size_gib(model_ref) if os.path.isdir(model_ref) else round(os.path.getsize(model_ref) / (1024**3), 1)
-                items[mid] = {"id": mid, "name": short_name(mid), "path": model_ref, "size_gib": sz}
-            else:
-                total_bytes = sum(int(v.get("bytes") or 0) for v in files.values() if isinstance(v, dict))
-                sz = round(total_bytes / (1024**3), 1)
-                items[model_ref] = {"id": model_ref, "name": short_name(model_ref), "path": "", "size_gib": sz}
+                sm = os.stat(sp).st_mtime_ns
+                if sm > m:
+                    m = sm
+            except OSError:
+                pass
+        return m
 
-    # 2. Local models in ~/.splash/models (directories with config.json or GGUF files, flat or owner/repo)
-    if splash_mdir and os.path.isdir(splash_mdir):
-        for entry in sorted(os.listdir(splash_mdir)):
+    def dir_size_gib(path, skip_engram=False):
+        nonlocal size_cache_dirty
+        stamp = dir_stamp(path)
+        cache_key = f"{path}|{'1' if skip_engram else '0'}"
+        if stamp is not None:
+            entry = size_cache.get(cache_key)
+            if isinstance(entry, dict) and entry.get("mtime_ns") == stamp and isinstance(entry.get("size_gib"), (int, float)):
+                return float(entry["size_gib"])
+        total = 0
+        seen_inodes = set()
+        try:
+            for root, _, files in os.walk(path, followlinks=False):
+                for f in files:
+                    if skip_engram and f.startswith("engram-") and f.endswith(".safetensors"):
+                        continue
+                    fp = os.path.join(root, f)
+                    try:
+                        st = os.stat(fp)
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_inodes:
+                            continue
+                        seen_inodes.add(key)
+                        total += st.st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        sz = round(total / (1024**3), 1)
+        if stamp is not None:
+            size_cache[cache_key] = {"mtime_ns": stamp, "size_gib": sz}
+            size_cache_dirty = True
+        return sz
+
+    def short_name(mid):
+        base = mid.split("/")[-1]
+        if "DeepSeek-V4.1" in base and "Abliterated" in base:
+            return "DeepSeek-V4.1 Unc."
+        if "DeepSeek-V4.1" in base:
+            return "DeepSeek-V4.1"
+        if "Qwen4-35B" in base:
+            return "Qwen4-35B oQ8"
+        if "inkling-2-small" in base.lower():
+            return "Inkling-2-Small"
+        if base == "gemma-4-26b-qat-4bit":
+            return "Gemma 4 26B"
+        if base == "gpt-oss-20b":
+            return "GPT-OSS 20B"
+        return base
+
+    def read_darkbloom_enabled():
+        try:
+            with open(db_cfg, "r", encoding="utf-8") as f:
+                raw = f.read()
+            m = re.search(r"^\s*enabled_models\s*=\s*\[([^\]]*)\]", raw, re.M)
+            if not m:
+                return []
+            return re.findall(r"['\"]([^'\"]+)['\"]", m.group(1))
+        except OSError:
+            return []
+
+    def discover_darkbloom():
+        enabled = read_darkbloom_enabled()
+        hub = os.path.join(home, ".cache/huggingface/hub")
+        items = {}
+        NON_LLM_HINTS = ("whisper", "audioset", "forcedaligner", "ast-finetuned")
+        if os.path.isdir(hub):
+            for entry in sorted(os.listdir(hub)):
+                if not entry.startswith("models--"):
+                    continue
+                mid = entry[len("models--"):].replace("--", "/")
+                low = mid.lower()
+                if any(h in low for h in NON_LLM_HINTS):
+                    continue
+                p = os.path.join(hub, entry)
+                sz = dir_size_gib(p)
+                if sz < 0.5 and mid not in enabled:
+                    continue
+                items[mid] = {"id": mid, "name": short_name(mid), "path": p, "size_gib": sz}
+        for mid in enabled:
+            if mid not in items:
+                items[mid] = {"id": mid, "name": short_name(mid), "path": "", "size_gib": 0.0}
+        return sorted(items.values(), key=lambda x: x["name"].lower()), enabled
+
+    def discover_flat(base_dir):
+        out = []
+        if not os.path.isdir(base_dir):
+            return out
+        for entry in sorted(os.listdir(base_dir)):
             if entry.startswith("."):
                 continue
-            p1 = os.path.join(splash_mdir, entry)
-            if os.path.isfile(p1) and entry.lower().endswith(".gguf"):
-                mid = entry[:-5]
-                if mid not in items:
-                    items[mid] = {"id": mid, "name": short_name(mid), "path": p1, "size_gib": round(os.path.getsize(p1) / (1024**3), 1)}
+            p = os.path.join(base_dir, entry)
+            if os.path.isdir(p) and os.path.isfile(os.path.join(p, "config.json")):
+                out.append({"id": entry, "name": short_name(entry), "path": p, "size_gib": dir_size_gib(p)})
+        return out
+
+    def discover_sushi(base_dir):
+        out = []
+        if not os.path.isdir(base_dir):
+            return out
+        for entry in sorted(os.listdir(base_dir)):
+            if entry.startswith("."):
                 continue
+            p1 = os.path.join(base_dir, entry)
             if not os.path.isdir(p1):
                 continue
-            if os.path.isfile(os.path.join(p1, "config.json")) or any(f.lower().endswith(".gguf") for f in os.listdir(p1)):
-                if entry not in items:
-                    items[entry] = {"id": entry, "name": short_name(entry), "path": p1, "size_gib": dir_size_gib(p1)}
+            if os.path.isfile(os.path.join(p1, "config.json")):
+                out.append({"id": entry, "name": short_name(entry), "path": p1, "size_gib": dir_size_gib(p1, skip_engram=True)})
                 continue
             for sub in sorted(os.listdir(p1)):
                 if sub.startswith("."):
                     continue
                 p2 = os.path.join(p1, sub)
-                if os.path.isdir(p2) and (os.path.isfile(os.path.join(p2, "config.json")) or any(f.lower().endswith(".gguf") for f in os.listdir(p2))):
+                if os.path.isdir(p2) and os.path.isfile(os.path.join(p2, "config.json")):
                     mid = f"{entry}/{sub}"
+                    out.append({"id": mid, "name": short_name(mid), "path": p2, "size_gib": dir_size_gib(p2, skip_engram=True)})
+        return out
+
+    def discover_splash(s_mdir, o_mdir):
+        items = {}
+        SPLASH_MODEL_TYPES = {
+            "qwen4_moe", "qwen4_exp", "qwen3_5", "qwen3_5_moe", "qwen3_6_moe",
+            "qwen3_8", "qwen3_8_moe", "flint", "inkling2", "inkling2_loop",
+        }
+        resolved_dir = os.path.join(home, "Library/Application Support/Splash/models/.resolved")
+        if os.path.isdir(resolved_dir):
+            for entry in sorted(os.listdir(resolved_dir)):
+                mj = os.path.join(resolved_dir, entry, "model.json")
+                if not os.path.isfile(mj):
+                    continue
+                try:
+                    with open(mj, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception:
+                    continue
+                model_ref = str(data.get("model") or "").strip()
+                if not model_ref or model_ref.startswith("omlx/"):
+                    continue
+                files = data.get("files") if isinstance(data.get("files"), dict) else {}
+                if model_ref.startswith("/"):
+                    if not os.path.exists(model_ref):
+                        continue
+                    mid = os.path.basename(model_ref.rstrip("/"))
+                    sz = dir_size_gib(model_ref) if os.path.isdir(model_ref) else round(os.path.getsize(model_ref) / (1024**3), 1)
+                    items[mid] = {"id": mid, "name": short_name(mid), "path": model_ref, "size_gib": sz}
+                else:
+                    total_bytes = sum(int(v.get("bytes") or 0) for v in files.values() if isinstance(v, dict))
+                    sz = round(total_bytes / (1024**3), 1)
+                    items[model_ref] = {"id": model_ref, "name": short_name(model_ref), "path": "", "size_gib": sz}
+
+        if s_mdir and os.path.isdir(s_mdir):
+            for entry in sorted(os.listdir(s_mdir)):
+                if entry.startswith("."):
+                    continue
+                p1 = os.path.join(s_mdir, entry)
+                if os.path.isfile(p1) and entry.lower().endswith(".gguf"):
+                    mid = entry[:-5]
                     if mid not in items:
-                        items[mid] = {"id": mid, "name": short_name(mid), "path": p2, "size_gib": dir_size_gib(p2)}
+                        items[mid] = {"id": mid, "name": short_name(mid), "path": p1, "size_gib": round(os.path.getsize(p1) / (1024**3), 1)}
+                    continue
+                if not os.path.isdir(p1):
+                    continue
+                if os.path.isfile(os.path.join(p1, "config.json")) or any(f.lower().endswith(".gguf") for f in os.listdir(p1)):
+                    if entry not in items:
+                        items[entry] = {"id": entry, "name": short_name(entry), "path": p1, "size_gib": dir_size_gib(p1)}
+                    continue
+                for sub in sorted(os.listdir(p1)):
+                    if sub.startswith("."):
+                        continue
+                    p2 = os.path.join(p1, sub)
+                    if os.path.isdir(p2) and (os.path.isfile(os.path.join(p2, "config.json")) or any(f.lower().endswith(".gguf") for f in os.listdir(p2))):
+                        mid = f"{entry}/{sub}"
+                        if mid not in items:
+                            items[mid] = {"id": mid, "name": short_name(mid), "path": p2, "size_gib": dir_size_gib(p2)}
 
-    # 3. Compatible local MLX models in oMLX's model dir (so Qwen4/Qwen3.8/Inkling-2-Mini are directly selectable in Splash)
-    if omlx_mdir and os.path.isdir(omlx_mdir):
-        for entry in sorted(os.listdir(omlx_mdir)):
-            if entry.startswith(".") or entry in items:
-                continue
-            p = os.path.join(omlx_mdir, entry)
-            cfg_path = os.path.join(p, "config.json")
-            if not os.path.isfile(cfg_path):
-                continue
-            try:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                mtype = str(cfg.get("model_type") or (cfg.get("text_config") or {}).get("model_type") or "").lower()
-            except Exception:
-                mtype = ""
-            if mtype in SPLASH_MODEL_TYPES:
-                items[entry] = {"id": entry, "name": short_name(entry), "path": p, "size_gib": dir_size_gib(p)}
+        if o_mdir and os.path.isdir(o_mdir):
+            for entry in sorted(os.listdir(o_mdir)):
+                if entry.startswith(".") or entry in items:
+                    continue
+                p = os.path.join(o_mdir, entry)
+                cfg_path = os.path.join(p, "config.json")
+                if not os.path.isfile(cfg_path):
+                    continue
+                try:
+                    with open(cfg_path, "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    mtype = str(cfg.get("model_type") or (cfg.get("text_config") or {}).get("model_type") or "").lower()
+                except Exception:
+                    mtype = ""
+                if mtype in SPLASH_MODEL_TYPES:
+                    items[entry] = {"id": entry, "name": short_name(entry), "path": p, "size_gib": dir_size_gib(p)}
 
-    return sorted(items.values(), key=lambda x: x["name"].lower())
+        return sorted(items.values(), key=lambda x: x["name"].lower())
 
-db_models, db_enabled = discover_darkbloom()
-omlx_dir = os.environ.get("OMLX_MDIR") or os.path.join(home, ".omlx/models")
-splash_dir = os.environ.get("SPLASH_MDIR") or os.path.join(home, ".splash/models")
-available = {
-    "darkbloom": db_models,
-    "omlx": discover_flat(omlx_dir),
-    "splash": discover_splash(splash_dir, omlx_dir),
-    "sushi": discover_sushi(os.path.join(home, ".sushi/models")),
-    "tensorfold": discover_flat(os.path.join(home, "models")),
-    "mlx": discover_flat(os.path.join(home, ".mlx-serve/models")),
-}
+    db_models, db_enabled = discover_darkbloom()
+    available = {
+        "darkbloom": db_models,
+        "omlx": discover_flat(omlx_dir),
+        "splash": discover_splash(splash_dir, omlx_dir),
+        "sushi": discover_sushi(os.path.join(home, ".sushi/models")),
+        "tensorfold": discover_flat(os.path.join(home, "models")),
+        "mlx": discover_flat(os.path.join(home, ".mlx-serve/models")),
+    }
 
-saved = {}
-try:
-    with open(sel_file, "r", encoding="utf-8") as f:
-        data = json.load(f)
-        if isinstance(data, dict):
-            saved = data
-except Exception:
-    pass
+    saved = {}
+    try:
+        with open(sel_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                saved = data
+    except Exception:
+        pass
 
-selected = {}
-for eng, list_items in available.items():
-    valid_ids = {m["id"] for m in list_items}
-    cur = saved.get(eng)
-    if isinstance(cur, list):
-        cur = [m for m in cur if m in valid_ids]
-    else:
-        cur = []
-    if not cur:
-        if eng == "darkbloom":
-            cur = [m for m in db_enabled if m in valid_ids] or [m["id"] for m in list_items]
-        elif list_items:
-            # Prefer abliterated DeepSeek for Sushi if present
-            pref = next((m["id"] for m in list_items if "Abliterated" in m["id"]), list_items[0]["id"])
-            cur = [pref]
-    selected[eng] = cur
+    selected = {}
+    for eng, list_items in available.items():
+        valid_ids = {m["id"] for m in list_items}
+        cur = saved.get(eng)
+        if isinstance(cur, list):
+            cur = [m for m in cur if m in valid_ids]
+        else:
+            cur = []
+        if not cur:
+            if eng == "darkbloom":
+                cur = [m for m in db_enabled if m in valid_ids] or [m["id"] for m in list_items]
+            elif list_items:
+                pref = next((m["id"] for m in list_items if "Abliterated" in m["id"]), list_items[0]["id"])
+                cur = [pref]
+        selected[eng] = cur
 
-print(json.dumps({"available": available, "selected": selected}))
+    if size_cache_dirty:
+        try:
+            os.makedirs(os.path.dirname(size_cache_file), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(size_cache_file), prefix=".model-sizes.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(size_cache, f)
+            os.replace(tmp, size_cache_file)
+        except Exception:
+            pass
+
+    return {"available": available, "selected": selected}
 PY
+
+# Discover local models per engine + current selections as JSON:
+# {available: {engine: [{id, name, path, size_gib}]}, selected: {engine: [id,...]}}
+models_catalog_json() {
+	init_ports
+	DARKBLOOM_CFG="$DARKBLOOM_CONFIG" SELECTED_FILE="$SELECTED_MODELS_FILE" \
+	SIZE_CACHE_FILE="$MODEL_SIZES_CACHE_FILE" OMLX_MDIR="$OMLX_MODEL_DIR" SPLASH_MDIR="$SPLASH_MODEL_DIR" \
+	/usr/bin/python3 -c "${_MODELS_CATALOG_PY}
+home = os.path.expanduser('~')
+print(json.dumps(discover_models_catalog(
+    home,
+    os.environ.get('DARKBLOOM_CFG', os.path.join(home, '.config/darkbloom/provider.toml')),
+    os.environ.get('SELECTED_FILE', os.path.join(home, '.local/state/serve-mode/selected-models.json')),
+    os.environ.get('SIZE_CACHE_FILE', os.path.join(home, '.local/state/serve-mode/model-sizes-cache.json')),
+    os.environ.get('OMLX_MDIR') or os.path.join(home, '.omlx/models'),
+    os.environ.get('SPLASH_MDIR') or os.path.join(home, '.splash/models'),
+)))"
 }
 
 # Save selected model IDs for an engine (comma-separated). Updates Darkbloom provider.toml too.
@@ -894,6 +1023,13 @@ selected_model_path_for() {
 		(.available[$e][] | select(.id == $id) | .path) // ""' 2>/dev/null | head -n 1
 }
 
+selected_model_paths_for() {
+	local eng=$1
+	models_catalog_json | jq -r --arg e "$eng" '
+		(.selected[$e] // []) as $ids |
+		.available[$e][] | select(.id as $id | $ids | index($id)) | .path // empty' 2>/dev/null
+}
+
 # Selected models for Darkbloom (from selected-models.json, falling back to provider.toml's enabled_models).
 configured_models() {
 	local sel=(${(f)"$(selected_models_for darkbloom)"}); sel=(${sel:#})
@@ -904,7 +1040,19 @@ configured_models() {
 	sed -nE "s/^enabled_models *= *\[(.*)\]/\1/p" "$DARKBLOOM_CONFIG" | grep -oE "'[^']+'|\"[^\"]+\"" | tr -d "'\""
 }
 
-darkbloom_running() { "$DARKBLOOM" status 2>/dev/null | grep -q '^Daemon: running'; }
+# Fast live daemon check (~1 ms via provider.pid + ps/pgrep instead of ~2,000 ms `darkbloom status`).
+darkbloom_running() {
+	local pid cmd
+	if [[ -r "$HOME/.darkbloom/provider.pid" ]]; then
+		pid=$(<"$HOME/.darkbloom/provider.pid")
+		pid=${pid//[[:space:]]/}
+		if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+			cmd=$(ps -o args= -p "$pid" 2>/dev/null)
+			[[ $cmd == *darkbloom*start* ]] && return 0
+		fi
+	fi
+	pgrep -u $UID -f '(^|/)darkbloom[[:space:]]+start([[:space:]]|$)' >/dev/null 2>&1
+}
 
 # Configured models that ~/.darkbloom/loaded-models.json doesn't list as loaded,
 # OR extra models loaded that are no longer selected.
@@ -1311,7 +1459,9 @@ PY
 }
 
 start_sushi() {
-	local model_path=$(selected_model_path_for sushi)
+	local model_paths=(${(f)"$(selected_model_paths_for sushi)"})
+	model_paths=(${model_paths:#})
+	local max_models=$(( ${#model_paths} > 3 ? ${#model_paths} : 3 ))
 	if sushi_answering; then
 		log "Sushi already answering at $SUSHI_URL"
 	else
@@ -1328,15 +1478,32 @@ start_sushi() {
 		local pmem=$(( total / 16 ))
 		(( pmem < 2 )) && pmem=2
 		(( pmem > 16 )) && pmem=16
-		local extra_args=(--port "$SUSHI_PORT")
-		[[ -n $model_path && -d $model_path ]] && extra_args+=(--model "$model_path")
+		local extra_args=(--port "$SUSHI_PORT" --max-resident-models "$max_models")
+		# Single selected model: pass --model for fast immediate preload;
+		# Multiple selected models: start over ~/.sushi/models and preload each via /v1/load-model.
+		if (( ${#model_paths} == 1 )) && [[ -d ${model_paths[1]} ]]; then
+			extra_args+=(--model "${model_paths[1]}")
+		fi
 		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB); log: $SUSHI_LOG"
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
 		local deadline=$((SECONDS + 30))
 		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
-		sushi_answering && log "Sushi answering at $SUSHI_URL" \
-			|| log "Sushi not answering at $SUSHI_URL after 30s (see $SUSHI_LOG)"
+		if sushi_answering; then
+			log "Sushi answering at $SUSHI_URL"
+			if (( ${#model_paths} > 1 )); then
+				local mp payload
+				for mp in "${model_paths[@]}"; do
+					[[ -d $mp ]] || continue
+					payload=$(jq -cn --arg m "$mp" '{model: $m}')
+					log "preloading Sushi model: $mp"
+					curl -fsS -m 120 -X POST -H 'Content-Type: application/json' -d "$payload" "http://127.0.0.1:${SUSHI_PORT}/v1/load-model" >/dev/null 2>>"$SUSHI_LOG" \
+						|| log "Sushi preload failed for $mp (see $SUSHI_LOG)"
+				done
+			fi
+		else
+			log "Sushi not answering at $SUSHI_URL after 30s (see $SUSHI_LOG)"
+		fi
 	fi
 	if ! pgrep -u $UID -x sushibar >/dev/null 2>&1; then
 		local bar=$SUSHIBAR_BIN
@@ -1623,45 +1790,29 @@ turn_off() {
 }
 
 show_status() {
-	[[ -s $MODE_FILE ]] && print "serve-mode: $(<$MODE_FILE) (\`serve-mode off\` reopens: $(tr '\n' ' ' < "$QUIT_LIST" 2>/dev/null))" \
-		|| print "serve-mode: off"
-	"$DARKBLOOM" status 2>/dev/null | grep -E '^Daemon:' | sed 's/^/Darkbloom /'
-	print "Darkbloom loaded models: $(<$HOME/.darkbloom/loaded-models.json 2>/dev/null)"
-	mlx_serve_answering && print "MLX-Serve: answering at $MLX_SERVE_URL" || print "MLX-Serve: not answering"
-	if tensorfold_answering; then
-		print "TensorFold: answering at $TENSORFOLD_URL"
-	elif pgrep -u $UID -f 'tensorfold-native.* serve ' >/dev/null 2>&1; then
-		print "TensorFold: starting (or GUI serving on non-default port)"
-	elif is_running $TENSORFOLD_APP; then
-		print "TensorFold: GUI open (not answering at $TENSORFOLD_URL)"
-	else
-		print "TensorFold: stopped"
+	local reopened=""
+	[[ -s $QUIT_LIST ]] && reopened=$(tr '\n' ' ' < "$QUIT_LIST" 2>/dev/null)
+	local db_pid=""
+	if [[ -r "$HOME/.darkbloom/provider.pid" ]]; then
+		db_pid=$(<"$HOME/.darkbloom/provider.pid")
+		db_pid=${db_pid//[[:space:]]/}
 	fi
-	if sushi_answering; then
-		print "Sushi: answering at $SUSHI_URL"
-	elif sushi_running; then
-		print "Sushi: starting"
-	else
-		print "Sushi: stopped"
-	fi
-	if omlx_answering; then
-		print "oMLX: answering at $OMLX_URL"
-	elif omlx_running; then
-		print "oMLX: starting"
-	else
-		print "oMLX: stopped"
-	fi
-	if splash_answering; then
-		print "Splash: answering at $SPLASH_URL"
-	elif splash_running; then
-		print "Splash: starting"
-	else
-		print "Splash: stopped"
-	fi
-	mem_in_use
-	local heavy=$(heavy_jobs)
-	[[ -n $heavy ]] && print "Jobs competing for RAM (>= ${HEAVY_GIB} GiB):\n$(print -r -- $heavy | awk -F'\t' '{printf "  pid %s  %s GiB  %s\n", $1, $2, $3}')"
-	return 0
+	status_json | jq -r --arg reopened "$reopened" --arg db_pid "$db_pid" '
+		(if .mode != "off" and .mode != "" then
+			"serve-mode: \(.mode)" + (if ($reopened | length) > 0 then " (`serve-mode off` reopens: \($reopened))" else "" end)
+		 else "serve-mode: off" end),
+		("Darkbloom Daemon: " + (if .darkbloom_running then "running" + (if ($db_pid | length) > 0 then " (pid \($db_pid))" else "" end) else "stopped" end)),
+		("Darkbloom loaded models: " + (.darkbloom_loaded_models | tojson)),
+		("MLX-Serve: " + (if .mlx_answering then "answering at http://127.0.0.1:\(.engine_ports.mlx)/v1/models" else "not answering" end)),
+		("TensorFold: " + (if .tensorfold_serving then "answering at http://127.0.0.1:\(.engine_ports.tensorfold)/v1/models" elif .tensorfold_running then "starting (or GUI open)" else "stopped" end)),
+		("Sushi: " + (if .sushi_answering then "answering at http://127.0.0.1:\(.engine_ports.sushi)/v1/models" elif .sushi_running then "starting" else "stopped" end)),
+		("oMLX: " + (if .omlx_answering then "answering at http://127.0.0.1:\(.engine_ports.omlx)/v1/models" elif .omlx_running then "starting" else "stopped" end)),
+		("Splash: " + (if .splash_answering then "answering at http://127.0.0.1:\(.engine_ports.splash)/v1/models" elif .splash_running then "starting" else "stopped" end)),
+		("\(.mem_used_gib) GiB in use (wired \(.mem_wired_gib), apps+system \(.mem_apps_gib), compressed \(.mem_compressed_gib)), \(.mem_free_gib) GiB free"),
+		(if (.heavy_jobs | length) > 0 then
+			"Jobs competing for RAM (>= \(.heavy_gib) GiB):",
+			(.heavy_jobs[] | "  pid \(.pid)  \(.gib) GiB  \(.command)")
+		 else empty end)'
 }
 
 stop_single_engine() {
@@ -1685,7 +1836,7 @@ stop_single_engine() {
 # Output: JSON object {memory: {...}, items: [...]} sorted by RSS descending.
 procs_json() {
 	KEEP_APPS_CSV="${(j:,:)KEEP_APPS}" HEAVY_GIB_VAL="$HEAVY_GIB" /usr/bin/python3 - <<'PY'
-import json, os, re, subprocess, sys
+import json, os, re, subprocess, sys, threading
 
 uid = os.getuid()
 keep_apps = set(x for x in os.environ.get("KEEP_APPS_CSV", "").split(",") if x)
@@ -1697,10 +1848,28 @@ def run_out(cmd):
     except Exception:
         return ""
 
+# Fetch sysctl (3-in-1), vm_stat, lsappinfo, and ps concurrently via lightweight threads.
+res = {}
+def _fetch(k, cmd):
+    res[k] = run_out(cmd)
+threads = [
+    threading.Thread(target=_fetch, args=("sys", ["sysctl", "-n", "hw.memsize", "kern.memorystatus_vm_pressure_level", "iogpu.wired_limit_mb"])),
+    threading.Thread(target=_fetch, args=("vm", ["vm_stat"])),
+    threading.Thread(target=_fetch, args=("ls", ["lsappinfo", "list"])),
+    threading.Thread(target=_fetch, args=("ps", ["ps", "-U", str(uid), "-o", "pid=,ppid=,rss=,pcpu=,etime=,args="])),
+]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+sys_lines = [x.strip() for x in res["sys"].splitlines()]
+vm = res["vm"]
+ls_out = res["ls"]
+ps_out = res["ps"]
+
 # 1. System memory breakdown
-total_bytes = int(run_out(["sysctl", "-n", "hw.memsize"]).strip() or "0")
+total_bytes = int(sys_lines[0]) if len(sys_lines) > 0 and sys_lines[0].isdigit() else 0
 total_gib = round(total_bytes / (1024**3), 1)
-vm = run_out(["vm_stat"])
 psize = 16384
 m_ps = re.search(r"page size of (\d+) bytes", vm)
 if m_ps:
@@ -1715,14 +1884,13 @@ comp = vm_pages("Pages occupied by compressor") * psize / (1024**3)
 free = vm_pages("Pages free") * psize / (1024**3)
 cached = (vm_pages("File-backed pages") + vm_pages("Pages purgeable")) * psize / (1024**3)
 used = wired + apps + comp
-lvl = run_out(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip()
+lvl = sys_lines[1] if len(sys_lines) > 1 else ""
 pressure = {"4": "critical", "2": "warn"}.get(lvl, "normal")
-metal_limit_mb = int(run_out(["sysctl", "-n", "iogpu.wired_limit_mb"]).strip() or "0")
+metal_limit_mb = int(sys_lines[2]) if len(sys_lines) > 2 and sys_lines[2].isdigit() else 0
 
 # 2. Running GUI/menu-bar apps from lsappinfo
 apps_by_path = {}
 apps_meta = {}
-ls_out = run_out(["lsappinfo", "list"])
 cur = {}
 def flush_app():
     bid = cur.get("bid", "")
@@ -1784,7 +1952,6 @@ def short_proc_name(args):
     return exe
 
 # 3. Inspect user processes (collect ppid table first so oMLX-spawned Splash children map to oMLX)
-ps_out = run_out(["ps", "-U", str(uid), "-o", "pid=,ppid=,rss=,pcpu=,etime=,args="])
 rows = []
 pp_map = {}
 cmd_map = {}
@@ -2034,15 +2201,27 @@ engines_catalog_json() {
 	TENSORFOLD_SERVE_ENV="$TENSORFOLD_SERVE" DARKBLOOM_BIN_ENV="$DARKBLOOM" \
 	SPLASH_SHOW_CLI_ENV="${SPLASH_SHOW_CLI:-0}" \
 	ENGINE_CACHE_FILE="$ENGINE_UPDATES_CACHE_FILE" \
+	VERSION_CACHE_FILE="$ENGINE_VERSIONS_CACHE_FILE" \
 	CHECK_UPDATES="$check_updates" FORCE_REFRESH="$force_refresh" /usr/bin/python3 - <<'PY'
-import concurrent.futures, json, os, plistlib, re, shutil, subprocess, time, urllib.request
+import json, os, plistlib, re, shutil, subprocess, tempfile, threading, time
 
 home = os.path.expanduser("~")
 brew_path = shutil.which("brew") or ("/opt/homebrew/bin/brew" if os.path.exists("/opt/homebrew/bin/brew") else None)
 cache_file = os.environ.get("ENGINE_CACHE_FILE", os.path.join(home, ".local/state/serve-mode/engine-updates.json"))
+ver_cache_file = os.environ.get("VERSION_CACHE_FILE", os.path.join(home, ".local/state/serve-mode/engine-versions-cache.json"))
 want_check = os.environ.get("CHECK_UPDATES") == "1"
 force_refresh = os.environ.get("FORCE_REFRESH") == "1"
 ttl = 6 * 3600
+
+ver_cache = {}
+ver_cache_dirty = False
+try:
+    with open(ver_cache_file, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+        if isinstance(loaded, dict):
+            ver_cache = loaded
+except Exception:
+    pass
 
 def find_app(*paths):
     for p in paths:
@@ -2062,9 +2241,22 @@ def app_version(app_path):
     except Exception:
         return None
 
-def cmd_version(cmd, args):
+def cmd_version_cached(cmd, args):
+    """Returns (cached_version, needs_probe_key) using (realpath, mtime_ns, size) invalidation."""
     if not cmd:
-        return None
+        return None, None
+    try:
+        real = os.path.realpath(cmd)
+        st = os.stat(real)
+        key = f"{real}|{' '.join(args)}"
+        ent = ver_cache.get(key)
+        if isinstance(ent, dict) and ent.get("mtime_ns") == st.st_mtime_ns and ent.get("size") == st.st_size:
+            return ent.get("version"), None
+        return None, (key, real, st.st_mtime_ns, st.st_size, cmd, args)
+    except OSError:
+        return None, None
+
+def probe_cmd_version(cmd, args):
     try:
         out = subprocess.check_output([cmd, *args], text=True, stderr=subprocess.STDOUT, timeout=3).strip()
         first = out.splitlines()[0] if out else ""
@@ -2120,13 +2312,11 @@ try:
 except Exception:
     pass
 
-# 1. Darkbloom
+# Discover installed apps & binaries first, then run any uncached CLI --version probes concurrently.
 db_app = find_app(os.path.join(home, ".darkbloom/Darkbloom.app"), "/Applications/Darkbloom.app", os.path.join(home, "Applications/Darkbloom.app"))
 db_bin = find_bin(os.environ.get("DARKBLOOM_BIN_ENV"), "darkbloom")
-db_ver = cmd_version(db_bin, ["--version"]) or app_version(db_app)
 db_inst = bool(db_app or db_bin)
 
-# 2. oMLX
 omlx_app = find_app("/Applications/oMLX.app", os.path.join(home, "Applications/oMLX.app"))
 omlx_bin = find_bin(os.environ.get("OMLX_BIN_ENV"), "omlx-cli")
 if not omlx_bin and omlx_app:
@@ -2136,35 +2326,75 @@ if not omlx_bin and omlx_app:
 omlx_ver = app_version(omlx_app)
 omlx_inst = bool(omlx_app or omlx_bin)
 
-# 3. Splash
 splash_app = find_app("/Applications/Splash.app", os.path.join(home, "Applications/Splash.app"))
 splash_bin = find_bin(os.environ.get("SPLASH_BIN_ENV"), "splash")
-splash_ver = app_version(splash_app) or cmd_version(splash_bin, ["--version"])
+splash_app_ver = app_version(splash_app)
 splash_show_cli = os.environ.get("SPLASH_SHOW_CLI_ENV") == "1"
 splash_inst = bool(splash_app or splash_show_cli)
-splash_note = None
-if not splash_app and splash_bin:
-    vtag = f" v{splash_ver}" if splash_ver else ""
-    splash_note = f"CLI{vtag} active inside oMLX" if omlx_uses_splash else f"CLI{vtag} installed (install app to show in tray)"
 
-# 4. Sushi
 sushi_bin = find_bin(os.environ.get("SUSHI_BIN_ENV"), "sushi")
-sushi_ver = cmd_version(sushi_bin, ["--version"])
 sushi_inst = bool(sushi_bin)
 
-# 5. TensorFold
 tf_app = find_app("/Applications/TensorFold.app", os.path.join(home, "Applications/TensorFold.app"))
 tf_native = find_bin(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native"), "tensorfold-native", "tensorfold")
 tf_serve = os.environ.get("TENSORFOLD_SERVE_ENV")
 tf_has_serve = bool(tf_serve and os.path.isfile(tf_serve) and os.access(tf_serve, os.X_OK))
-tf_ver = cmd_version(tf_native, ["--version"]) or app_version(tf_app)
 tf_inst = bool(tf_app or tf_native or tf_has_serve)
 
-# 6. MLX-Serve
 mlx_app = find_app("/Applications/MLX-Serve.app", os.path.join(home, "Applications/MLX-Serve.app"))
 mlx_bin = find_bin(None, "mlx-serve")
-mlx_ver = app_version(mlx_app) or cmd_version(mlx_bin, ["--version"])
+mlx_app_ver = app_version(mlx_app)
 mlx_inst = bool(mlx_app or mlx_bin)
+
+probe_specs = {}
+cli_versions = {}
+for name, bin_path, skip in (
+    ("darkbloom", db_bin, False),
+    ("splash", splash_bin, bool(splash_app_ver)),
+    ("sushi", sushi_bin, False),
+    ("tensorfold", tf_native, False),
+    ("mlx", mlx_bin, bool(mlx_app_ver)),
+):
+    if skip or not bin_path:
+        continue
+    cached_v, miss = cmd_version_cached(bin_path, ["--version"])
+    if miss is None:
+        cli_versions[name] = cached_v
+    else:
+        probe_specs[name] = miss
+
+if probe_specs:
+    def _probe(n, spec):
+        v = probe_cmd_version(spec[4], spec[5])
+        cli_versions[n] = v
+        key, _, mtime_ns, size, _, _ = spec
+        ver_cache[key] = {"mtime_ns": mtime_ns, "size": size, "version": v}
+    pthreads = [threading.Thread(target=_probe, args=(n, sp)) for n, sp in probe_specs.items()]
+    for t in pthreads:
+        t.start()
+    for t in pthreads:
+        t.join()
+    ver_cache_dirty = True
+
+if ver_cache_dirty:
+    try:
+        os.makedirs(os.path.dirname(ver_cache_file), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(ver_cache_file), prefix=".engine-vers.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ver_cache, f)
+        os.replace(tmp, ver_cache_file)
+    except Exception:
+        pass
+
+db_ver = cli_versions.get("darkbloom") or app_version(db_app)
+splash_ver = splash_app_ver or cli_versions.get("splash")
+splash_note = None
+if not splash_app and splash_bin:
+    vtag = f" v{splash_ver}" if splash_ver else ""
+    splash_note = f"CLI{vtag} active inside oMLX" if omlx_uses_splash else f"CLI{vtag} installed (install app to show in tray)"
+sushi_ver = cli_versions.get("sushi")
+tf_ver = cli_versions.get("tensorfold") or app_version(tf_app)
+mlx_ver = mlx_app_ver or cli_versions.get("mlx")
 
 # Load cached upstream versions
 now = int(time.time())
@@ -2217,6 +2447,7 @@ def check_darkbloom_latest():
 
 need_network = want_check and (force_refresh or not checked_at or (now - checked_at) >= ttl)
 if need_network:
+    import concurrent.futures, urllib.request
     repos = {
         "omlx": "jundot/omlx",
         "splash": "incoai/splash",
@@ -2925,77 +3156,519 @@ perform_update() {
 	return 0
 }
 
+# Unified concurrent status_json (~85 ms vs ~2,550 ms): one Python pass running vm_stat,
+# combined sysctl, one ps, one lsappinfo, parallel localhost socket probes, and cached model discovery.
+IFS= read -r -d '' _STATUS_JSON_PY <<'PY' || true
+import glob, os, shutil, socket, subprocess, threading
+
+home = os.path.expanduser("~")
+uid = os.getuid()
+env = os.environ
+
+def int_or(val, default):
+    try:
+        s = str(val).strip()
+        if s.isdigit():
+            return int(s)
+    except Exception:
+        pass
+    return default
+
+def run_out(cmd):
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return ""
+
+def probe_http(port, path="/v1/models", timeout=0.6):
+    s = None
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        s.settimeout(timeout)
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        chunks = []
+        while True:
+            chunk = s.recv(8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        head, _, body = raw.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0]
+        parts = status_line.split(b" ", 2)
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if b"transfer-encoding: chunked" in head.lower():
+            decoded = bytearray()
+            pos = 0
+            while pos < len(body):
+                end = body.find(b"\r\n", pos)
+                if end < 0:
+                    break
+                sz_hex = body[pos:end].split(b";", 1)[0].strip()
+                if not sz_hex:
+                    break
+                sz = int(sz_hex, 16)
+                if sz == 0:
+                    break
+                pos = end + 2
+                decoded.extend(body[pos:pos + sz])
+                pos += sz + 2
+            body = bytes(decoded)
+        return (200 <= code < 300), body
+    except Exception:
+        return False, b""
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+# 1. Fast local config reads (~0.5 ms) so HTTP probes can launch concurrently with ps & lsappinfo.
+omlx_cfg = {}
+try:
+    with open(os.path.join(home, ".omlx/settings.json"), "r", encoding="utf-8") as f:
+        d = json.load(f)
+        if isinstance(d, dict):
+            omlx_cfg = d
+except Exception:
+    pass
+omlx_port = int_or(env.get("_ENV_OMLX_PORT") or (omlx_cfg.get("server") or {}).get("port"), 8000)
+omlx_mdir = env.get("_ENV_OMLX_MODEL_DIR") or (omlx_cfg.get("model") or {}).get("model_dir") or os.path.join(home, ".omlx/models")
+
+mlx_port = int_or(env.get("_ENV_MLX_SERVE_PORT"), 0)
+if not mlx_port:
+    mlx_port = 11234
+    mlx_plist = os.path.join(home, "Library/Preferences/com.dalcu.mlx-core.plist")
+    if os.path.isfile(mlx_plist):
+        try:
+            # Extract "port":NNN directly from serverOptions bytes (avoids ~11 ms plistlib import).
+            with open(mlx_plist, "rb") as f:
+                raw_pl = f.read()
+            m_port = re.search(rb'"port"\s*:\s*(\d+)', raw_pl)
+            if m_port:
+                mlx_port = int(m_port.group(1))
+        except Exception:
+            pass
+
+db_cfg = env.get("DARKBLOOM_CONFIG", os.path.join(home, ".config/darkbloom/provider.toml"))
+db_port = int_or(env.get("_ENV_DARKBLOOM_PORT"), 0)
+if not db_port:
+    db_port = 8001
+    try:
+        in_local = False
+        with open(db_cfg, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("["):
+                    in_local = (s == "[local]")
+                elif in_local and re.match(r"^port\s*=", s):
+                    m = re.search(r"(\d+)", s)
+                    if m:
+                        db_port = int(m.group(1))
+                        break
+    except Exception:
+        pass
+
+sushi_port = int_or(env.get("_ENV_SUSHI_PORT"), 0)
+if not sushi_port:
+    sushi_port = 12345
+    try:
+        with open(os.path.join(home, ".sushi/model-settings.json"), "r", encoding="utf-8") as f:
+            sd = json.load(f)
+        sushi_port = int_or((sd.get("server") or {}).get("port"), 12345)
+    except Exception:
+        pass
+
+tf_port = int_or(env.get("_ENV_TENSORFOLD_PORT"), 11235)
+router_port = int_or(env.get("ROUTER_PORT"), 11230)
+
+splash_port_fixed = int_or(env.get("_ENV_SPLASH_PORT"), 0)
+if not splash_port_fixed:
+    splash_plist = os.path.join(home, "Library/Preferences/ai.inco.splash.plist")
+    if os.path.isfile(splash_plist):
+        try:
+            import plistlib
+            with open(splash_plist, "rb") as f:
+                sp = plistlib.load(f)
+            splash_port_fixed = int_or(sp.get("serverPort") or sp.get("port"), 0)
+        except Exception:
+            pass
+splash_port_default = splash_port_fixed or (11237 if omlx_port == 8000 else 8000)
+
+splash_mdir = env.get("SPLASH_MODEL_DIR") or os.path.join(home, ".splash/models")
+sel_file = env.get("SELECTED_MODELS_FILE", os.path.join(home, ".local/state/serve-mode/selected-models.json"))
+size_cache_file = env.get("MODEL_SIZES_CACHE_FILE", os.path.join(home, ".local/state/serve-mode/model-sizes-cache.json"))
+
+# 2. Launch all OS probes, model catalog scan, and localhost HTTP checks concurrently.
+res = {}
+def _run(k, fn, *args):
+    res[k] = fn(*args)
+
+tasks = [
+    ("vm", run_out, ["vm_stat"]),
+    ("sys", run_out, ["sysctl", "-n", "kern.memorystatus_vm_pressure_level", "iogpu.wired_limit_mb"]),
+    ("ps", run_out, ["ps", "-U", str(uid), "-o", "pid=,ppid=,rss=,args="]),
+    ("ls", run_out, ["lsappinfo", "list"]),
+    ("models", discover_models_catalog, home, db_cfg, sel_file, size_cache_file, omlx_mdir, splash_mdir),
+    ("router", probe_http, router_port, "/router/status", 0.8),
+    ("mlx", probe_http, mlx_port, "/v1/models", 0.6),
+    ("tf", probe_http, tf_port, "/v1/models", 0.6),
+    ("sushi", probe_http, sushi_port, "/v1/models", 0.6),
+    ("omlx", probe_http, omlx_port, "/v1/models", 0.6),
+]
+if splash_port_default != omlx_port:
+    tasks.append(("splash", probe_http, splash_port_default, "/v1/models", 0.6))
+
+threads = [threading.Thread(target=_run, args=t) for t in tasks]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+
+vm = res["vm"]
+sys_lines = [x.strip() for x in res["sys"].splitlines()]
+ps_out = res["ps"]
+ls_out = res["ls"]
+catalog = res["models"]
+router_ok, router_body = res["router"]
+mlx_ans, _ = res["mlx"]
+tf_srv, _ = res["tf"]
+sushi_ans, _ = res["sushi"]
+omlx_ans, _ = res["omlx"]
+splash_default_ans = res["splash"][0] if "splash" in res else omlx_ans
+
+# 3. Parse memory breakdown & pressure
+psize = 16384
+m_ps = re.search(r"page size of (\d+) bytes", vm)
+if m_ps:
+    psize = int(m_ps.group(1))
+def vm_pages(label):
+    m = re.search(rf"{re.escape(label)}:\s+(\d+)", vm)
+    return int(m.group(1)) if m else 0
+
+wired = round(vm_pages("Pages wired down") * psize / (1024**3), 1)
+apps = round(vm_pages("Anonymous pages") * psize / (1024**3), 1)
+comp = round(vm_pages("Pages occupied by compressor") * psize / (1024**3), 1)
+free = round(vm_pages("Pages free") * psize / (1024**3), 1)
+cached = round((vm_pages("File-backed pages") + vm_pages("Pages purgeable")) * psize / (1024**3), 1)
+used = round((vm_pages("Pages wired down") + vm_pages("Anonymous pages") + vm_pages("Pages occupied by compressor")) * psize / (1024**3), 1)
+lvl = sys_lines[0] if len(sys_lines) > 0 else ""
+pressure = {"4": "critical", "2": "warn"}.get(lvl, "normal")
+metal_mb = int(sys_lines[1]) if len(sys_lines) > 1 and sys_lines[1].isdigit() else 0
+
+# 4. Parse lsappinfo once (running app bundle IDs + GUI app bundle paths for heavy_jobs)
+running_bids = set()
+gui_bundle_paths = set()
+cur_bid = cur_path = cur_type = ""
+def flush_ls():
+    if cur_bid:
+        running_bids.add(cur_bid)
+        if cur_type in ("Foreground", "UIElement") and cur_path:
+            gui_bundle_paths.add(cur_path)
+for line in ls_out.splitlines():
+    if re.match(r'^\s*\d+\)\s+"', line):
+        flush_ls()
+        cur_bid = cur_path = cur_type = ""
+        continue
+    m = re.search(r'bundleID="([^"]+)"', line)
+    if m:
+        cur_bid = m.group(1)
+    m = re.search(r'bundle path="([^"]+)"', line)
+    if m:
+        cur_path = m.group(1)
+    m = re.search(r'type="([^"]+)"', line)
+    if m:
+        cur_type = m.group(1)
+flush_ls()
+
+# 5. Parse ps once -> engine_mem_gib, splash ownership, running flags, heavy_jobs
+pp_map = {}
+rss_map = {}
+cmd_map = {}
+pids_order = []
+for line in ps_out.splitlines():
+    m = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$", line)
+    if not m:
+        continue
+    pid = int(m.group(1))
+    pp_map[pid] = int(m.group(2))
+    rss_map[pid] = int(m.group(3))
+    cmd_map[pid] = m.group(4)
+    pids_order.append(pid)
+
+OMLX_NODE_RX = re.compile(r"(/oMLX\.app/|omlx\.cli\s+serve|(^|/)omlx-server(\s|$)|omlx-cli\s+serve|splash-watchdog|splash-omlx\s+serve|--model\s+omlx/)")
+SPLASH_NODE_RX = re.compile(r"(/Splash\.app/|/libexec/engine/splash\s+serve-native|/splash/[^/\s]+/libexec/python.*-m\s+server\.server|(^|/)splash\s+serve(\s|$)|install/launcher\.py\s+serve)")
+DB_MEM_RX = re.compile(r"(/\.darkbloom/|/darkbloom(\s|$))")
+DB_START_RX = re.compile(r"(^|/)darkbloom\s+start(\s|$)")
+SUSHI_MEM_RX = re.compile(r"((^|/)sushi (serve|--serve|run)|(^|/)sushibar)")
+SUSHI_RUN_RX = re.compile(r"(^|/)sushi(\s+serve|\s+--serve|\s+run)(\s|$)")
+TF_MEM_RX = re.compile(r"(/TensorFold\.app/|tensorfold-native)")
+TF_RUN_RX = re.compile(r"tensorfold-native.* serve ")
+OMLX_RUN_RX = re.compile(r"((^|/)omlx-server(\s|$)|omlx\.cli serve|/Applications/oMLX\.app/Contents/MacOS/oMLX)")
+MLX_MEM_RX = re.compile(r"(/MLX-Serve\.app/|MLXCore|(^|/)mlx-serve)")
+HEAVY_SKIP_RX = re.compile(
+    r"(/darkbloom|/MLX-Serve\.app/|MLXCore|mlx-serve|/TensorFold\.app/|tensorfold-native"
+    r"|(^|/)sushi (serve|--serve|run)|(^|/)sushibar|/oMLX\.app/|omlx\.cli|(^|/)omlx-server"
+    r"|/splash/[^/\s]+/libexec/|splash serve-native|splash serve|splash-omlx|splash-watchdog"
+    r"|/Splash\.app/|/Orca\.app/|^(?:.*/)?omp(?:\s|$))"
+)
+
+def has_omlx_ancestor(p):
+    cur = p
+    for _ in range(12):
+        c = cmd_map.get(cur)
+        if c is None:
+            return False
+        if OMLX_NODE_RX.search(c):
+            return True
+        nxt = pp_map.get(cur, 0)
+        if nxt <= 1 or nxt == cur:
+            return False
+        cur = nxt
+    return False
+
+mem_eng = {"darkbloom": 0.0, "omlx": 0.0, "splash": 0.0, "sushi": 0.0, "tensorfold": 0.0, "mlx": 0.0}
+splash_standalone_pids = []
+db_proc = tf_proc = sushi_proc = omlx_proc = False
+
+heavy_str = str(env.get("HEAVY_GIB", "4")).strip()
+heavy_val = int(heavy_str) if heavy_str.isdigit() else float(heavy_str)
+min_heavy_kib = float(heavy_val) * 1048576.0
+bundle_prefixes = tuple(b + "/" for b in gui_bundle_paths)
+heavy_jobs = []
+
+for p in pids_order:
+    a = cmd_map[p]
+    rk = rss_map[p]
+    r_gib = rk / 1048576.0
+
+    if DB_MEM_RX.search(a):
+        mem_eng["darkbloom"] += r_gib
+        if DB_START_RX.search(a):
+            db_proc = True
+    elif OMLX_NODE_RX.search(a) or (SPLASH_NODE_RX.search(a) and has_omlx_ancestor(p)):
+        mem_eng["omlx"] += r_gib
+        if OMLX_RUN_RX.search(a):
+            omlx_proc = True
+    elif SPLASH_NODE_RX.search(a):
+        mem_eng["splash"] += r_gib
+        splash_standalone_pids.append(p)
+    elif SUSHI_MEM_RX.search(a):
+        mem_eng["sushi"] += r_gib
+        if SUSHI_RUN_RX.search(a):
+            sushi_proc = True
+    elif TF_MEM_RX.search(a):
+        mem_eng["tensorfold"] += r_gib
+        if TF_RUN_RX.search(a):
+            tf_proc = True
+    elif MLX_MEM_RX.search(a):
+        mem_eng["mlx"] += r_gib
+
+    if rk >= min_heavy_kib and not HEAVY_SKIP_RX.search(a):
+        if not any(a.startswith(bp) for bp in bundle_prefixes):
+            heavy_jobs.append({"pid": p, "gib": round(r_gib, 1), "command": a[:160]})
+
+eng_mem_json = {k: round(v, 1) for k, v in mem_eng.items()}
+
+# Resolve live standalone Splash port from runtime files using our already-collected ps map
+splash_port = splash_port_default
+if not splash_port_fixed:
+    rdir = os.path.join(home, "Library/Application Support/Splash/runtime")
+    if os.path.isdir(rdir):
+        for path in sorted(glob.glob(os.path.join(rdir, "serve-*.json")), key=os.path.getmtime, reverse=True):
+            m = re.search(r"serve-(\d+)\.json$", path)
+            if not m:
+                continue
+            try:
+                data = json.load(open(path, "r", encoding="utf-8"))
+                pid_c = int(data.get("pid") or 0)
+            except Exception:
+                continue
+            if pid_c in cmd_map and not has_omlx_ancestor(pid_c):
+                splash_port = int(m.group(1))
+                break
+
+splash_app_running = "ai.inco.splash" in running_bids
+if splash_port == omlx_port and not splash_app_running and not splash_standalone_pids:
+    splash_ans = False
+elif splash_port != splash_port_default:
+    splash_ans, _ = probe_http(splash_port, "/v1/models", 0.6)
+else:
+    splash_ans = splash_default_ans
+splash_run = bool(splash_ans or splash_app_running or splash_standalone_pids)
+
+# Darkbloom running check: provider.pid verified against ps map, or darkbloom start in ps map
+db_run = db_proc
+if not db_run:
+    try:
+        with open(os.path.join(home, ".darkbloom/provider.pid"), "r", encoding="utf-8") as f:
+            dpid = int(f.read().strip())
+        if dpid in cmd_map and "darkbloom" in cmd_map[dpid] and "start" in cmd_map[dpid]:
+            db_run = True
+    except Exception:
+        pass
+
+db_loaded = []
+if db_run:
+    try:
+        with open(os.path.join(home, ".darkbloom/loaded-models.json"), "r", encoding="utf-8") as f:
+            ld = json.load(f)
+        if isinstance(ld, dict) and isinstance(ld.get("models"), list):
+            db_loaded = ld["models"]
+    except Exception:
+        pass
+
+tf_run = bool(tf_srv or ("dev.tensorfold.studio" in running_bids) or tf_proc)
+sushi_run = bool(sushi_ans or sushi_proc)
+omlx_run = bool(omlx_ans or omlx_proc)
+dual_active = bool(db_run and omlx_ans)
+
+# 6. Installed engines (same exact criteria & order as installed_engines_json)
+def is_exec(p):
+    return bool(p and os.path.isfile(p) and os.access(p, os.X_OK))
+
+installed = []
+if is_exec(env.get("DARKBLOOM")) or shutil.which("darkbloom") or os.path.isdir(os.path.join(home, ".darkbloom/Darkbloom.app")) or os.path.isdir("/Applications/Darkbloom.app"):
+    installed.append("darkbloom")
+if is_exec(env.get("OMLX_BIN")) or is_exec(os.path.join(home, "Applications/oMLX.app/Contents/MacOS/omlx-cli")) or shutil.which("omlx-cli") or os.path.isdir("/Applications/oMLX.app") or os.path.isdir(os.path.join(home, "Applications/oMLX.app")):
+    installed.append("omlx")
+if os.path.isdir("/Applications/Splash.app") or os.path.isdir(os.path.join(home, "Applications/Splash.app")) or env.get("SPLASH_SHOW_CLI") == "1":
+    installed.append("splash")
+if is_exec(env.get("SUSHI_BIN")) or shutil.which("sushi"):
+    installed.append("sushi")
+if is_exec(env.get("TENSORFOLD_SERVE")) or os.path.isdir("/Applications/TensorFold.app") or os.path.isdir(os.path.join(home, "Applications/TensorFold.app")) or is_exec(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native")) or shutil.which("tensorfold-native") or shutil.which("tensorfold"):
+    installed.append("tensorfold")
+if os.path.isdir("/Applications/MLX-Serve.app") or os.path.isdir(os.path.join(home, "Applications/MLX-Serve.app")) or shutil.which("mlx-serve"):
+    installed.append("mlx")
+
+# 7. Router metadata
+r_run = False
+r_swap = False
+r_to = None
+r_flight = 0
+active_models = []
+backend_models = {}
+if router_ok and router_body:
+    try:
+        rj = json.loads(router_body.decode("utf-8", errors="replace"))
+        if isinstance(rj, dict):
+            r_run = True
+            r_swap = bool(rj.get("auto_swap", False))
+            r_to = rj.get("swapping_to", None)
+            r_flight = int(rj.get("in_flight") or 0)
+            am = set()
+            for b in (rj.get("active_backends") or []):
+                if not isinstance(b, dict):
+                    continue
+                bname = b.get("name")
+                bmods = b.get("models") or []
+                if bname:
+                    backend_models["mlx" if bname == "mlx-serve" else bname] = bmods
+                for bm in bmods:
+                    am.add(bm)
+            active_models = sorted(am)
+    except Exception:
+        pass
+
+# 8. Mode, version, auto_update, quit_apps_count
+mode = "off"
+try:
+    with open(env.get("MODE_FILE", ""), "r", encoding="utf-8") as f:
+        mval = f.read().strip()
+        if mval:
+            mode = mval
+except Exception:
+    pass
+
+quit_cnt = 0
+try:
+    with open(env.get("QUIT_LIST", ""), "r", encoding="utf-8") as f:
+        quit_cnt = sum(1 for ln in f if ln.strip())
+except Exception:
+    pass
+
+sm_ver = "0.2.1"
+try:
+    vpath = os.path.join(env.get("SCRIPT_DIR", ""), "..", "VERSION")
+    with open(vpath, "r", encoding="utf-8") as f:
+        v = f.read().strip()
+        if v:
+            sm_ver = v
+except Exception:
+    pass
+
+auto_upd = True
+try:
+    with open(env.get("AUTO_UPDATE_FILE", ""), "r", encoding="utf-8") as f:
+        if f.read().strip() in ("off", "0", "false"):
+            auto_upd = False
+except Exception:
+    pass
+
+print(json.dumps({
+    "version": sm_ver,
+    "auto_update": auto_upd,
+    "mode": mode,
+    "darkbloom_running": db_run,
+    "darkbloom_loaded_models": db_loaded,
+    "mlx_answering": bool(mlx_ans),
+    "tensorfold_running": tf_run,
+    "tensorfold_serving": bool(tf_srv),
+    "sushi_running": sushi_run,
+    "sushi_answering": bool(sushi_ans),
+    "omlx_running": omlx_run,
+    "omlx_answering": bool(omlx_ans),
+    "splash_running": splash_run,
+    "splash_answering": bool(splash_ans),
+    "dual_active": dual_active,
+    "quit_apps_count": quit_cnt,
+    "installed_engines": installed,
+    "engine_ports": {
+        "darkbloom": db_port,
+        "omlx": omlx_port,
+        "splash": splash_port,
+        "sushi": sushi_port,
+        "tensorfold": tf_port,
+        "mlx": mlx_port,
+    },
+    "router_running": r_run,
+    "router_port": router_port,
+    "router_auto_swap": r_swap,
+    "router_swapping_to": r_to,
+    "router_in_flight": r_flight,
+    "active_models": active_models,
+    "backend_models": backend_models,
+    "engine_mem_gib": eng_mem_json,
+    "available_models": catalog["available"],
+    "selected_models": catalog["selected"],
+    "mem_used_gib": used,
+    "mem_free_gib": free,
+    "mem_wired_gib": wired,
+    "mem_apps_gib": apps,
+    "mem_compressed_gib": comp,
+    "mem_cached_gib": cached,
+    "mem_pressure": pressure,
+    "metal_wired_limit_mb": metal_mb,
+    "heavy_gib": heavy_val,
+    "heavy_jobs": heavy_jobs,
+}))
+PY
+
 # show_status as one JSON object; heavy_jobs as [{pid, gib, command}].
 status_json() {
-	local mode=off db=false loaded='[]' mlx=false tf_run=false tf_srv=false sushi_run=false sushi_ans=false omlx_run=false omlx_ans=false splash_run=false splash_ans=false dual_active=false
-	local mb=($(mem_breakdown)) pressure=$(mem_pressure_level) eng_mem=$(engine_mem_json) metal_mb=$(metal_limit_mb) empty_obj='{}'
-	local installed_eng=$(installed_engines_json) eng_ports=$(engine_ports_json)
-	local sm_ver=$(serve_mode_version) auto_upd=$(auto_update_enabled)
-	local catalog_json=$(models_catalog_json)
-	local avail_models=$(jq -c '.available // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
-	local sel_models=$(jq -c '.selected // {}' <<< "$catalog_json" 2>/dev/null || print '{}')
-	local quit_cnt=0
-	[[ -s $QUIT_LIST ]] && quit_cnt=$(awk 'NF{c++} END{print c+0}' "$QUIT_LIST" 2>/dev/null)
-	[[ -s $MODE_FILE ]] && mode=$(<$MODE_FILE)
-	if darkbloom_running; then
-		db=true
-		loaded=$(jq -c '.models // []' $HOME/.darkbloom/loaded-models.json 2>/dev/null) || loaded='[]'
-	fi
-	mlx_serve_answering && mlx=true
-	tensorfold_serving && tf_srv=true
-	(tensorfold_running || [[ $tf_srv == true ]]) && tf_run=true
-	sushi_answering && sushi_ans=true
-	(sushi_running || [[ $sushi_ans == true ]]) && sushi_run=true
-	omlx_answering && omlx_ans=true
-	(omlx_running || [[ $omlx_ans == true ]]) && omlx_run=true
-	splash_answering && splash_ans=true
-	(splash_running || [[ $splash_ans == true ]]) && splash_run=true
-	[[ $db == true && $omlx_ans == true ]] && dual_active=true
-	local r_run=false r_swap=false r_to=null r_flight=0 active_models='[]' backend_models='{}' r_json
-	r_json=$(curl -fsS -m 1 "$ROUTER_URL" 2>/dev/null || true)
-	if [[ -n $r_json ]] && jq -e . >/dev/null 2>&1 <<< "$r_json"; then
-		r_run=true
-		r_swap=$(jq -r '.auto_swap // false' <<< "$r_json")
-		r_to=$(jq -c '.swapping_to // null' <<< "$r_json")
-		r_flight=$(jq -r '.in_flight // 0' <<< "$r_json")
-		active_models=$(jq -c '[.active_backends[]?.models[]?] | unique' <<< "$r_json" 2>/dev/null || print '[]')
-		backend_models=$(jq -c 'reduce (.active_backends // [])[] as $b ({}; .[(if $b.name == "mlx-serve" then "mlx" else $b.name end)] = ($b.models // []))' <<< "$r_json" 2>/dev/null || print '{}')
-	fi
-	heavy_jobs | jq -Rn --arg mode "$mode" --argjson db $db --argjson loaded "${loaded:-[]}" --argjson mlx $mlx \
-		--argjson tf_run $tf_run --argjson tf_srv $tf_srv \
-		--argjson sushi_run $sushi_run --argjson sushi_ans $sushi_ans \
-		--argjson omlx_run $omlx_run --argjson omlx_ans $omlx_ans \
-		--argjson splash_run $splash_run --argjson splash_ans $splash_ans \
-		--argjson dual_active $dual_active --argjson quit_cnt "${quit_cnt:-0}" \
-		--argjson r_run $r_run --argjson r_swap $r_swap --argjson r_to "${r_to:-null}" \
-		--argjson r_flight "${r_flight:-0}" --argjson r_port "$ROUTER_PORT" \
-		--argjson active_models "${active_models:-[]}" \
-		--argjson backend_models "${backend_models:-$empty_obj}" --argjson eng_mem "${eng_mem:-$empty_obj}" \
-		--argjson installed_eng "${installed_eng:-[]}" --argjson eng_ports "${eng_ports:-$empty_obj}" \
-		--argjson avail_models "${avail_models:-$empty_obj}" --argjson sel_models "${sel_models:-$empty_obj}" \
-		--argjson used "${mb[1]:-0}" --argjson free "${mb[2]:-0}" \
-		--argjson wired "${mb[3]:-0}" --argjson apps "${mb[4]:-0}" \
-		--argjson comp "${mb[5]:-0}" --argjson cached "${mb[6]:-0}" \
-		--argjson metal_mb "${metal_mb:-0}" \
-		--arg sm_ver "$sm_ver" --argjson auto_upd "$auto_upd" \
-		--arg pressure "$pressure" --argjson heavy $HEAVY_GIB '
-		{version: $sm_ver, auto_update: $auto_upd, mode: $mode, darkbloom_running: $db, darkbloom_loaded_models: $loaded, mlx_answering: $mlx,
-		 tensorfold_running: $tf_run, tensorfold_serving: $tf_srv,
-		 sushi_running: $sushi_run, sushi_answering: $sushi_ans,
-		 omlx_running: $omlx_run, omlx_answering: $omlx_ans,
-		 splash_running: $splash_run, splash_answering: $splash_ans,
-		 dual_active: $dual_active, quit_apps_count: $quit_cnt,
-		 installed_engines: $installed_eng, engine_ports: $eng_ports,
-		 router_running: $r_run, router_port: $r_port, router_auto_swap: $r_swap, router_swapping_to: $r_to,
-		 router_in_flight: $r_flight, active_models: $active_models,
-		 backend_models: $backend_models, engine_mem_gib: $eng_mem,
-		 available_models: $avail_models, selected_models: $sel_models,
-		 mem_used_gib: $used, mem_free_gib: $free,
-		 mem_wired_gib: $wired, mem_apps_gib: $apps,
-		 mem_compressed_gib: $comp, mem_cached_gib: $cached,
-		 mem_pressure: $pressure, metal_wired_limit_mb: $metal_mb, heavy_gib: $heavy,
-		 heavy_jobs: [inputs | select(length > 0) | split("\t")
-			| {pid: (.[0] | tonumber), gib: (.[1] | tonumber), command: (.[2:] | join("\t"))}]}'
+	SCRIPT_DIR="$SCRIPT_DIR" MODE_FILE="$MODE_FILE" QUIT_LIST="$QUIT_LIST" \
+	AUTO_UPDATE_FILE="$AUTO_UPDATE_FILE" SELECTED_MODELS_FILE="$SELECTED_MODELS_FILE" \
+	MODEL_SIZES_CACHE_FILE="$MODEL_SIZES_CACHE_FILE" DARKBLOOM="$DARKBLOOM" \
+	DARKBLOOM_CONFIG="$DARKBLOOM_CONFIG" OMLX_BIN="$OMLX_BIN" SPLASH_BIN="$SPLASH_BIN" \
+	SPLASH_MODEL_DIR="$SPLASH_MODEL_DIR" SPLASH_SHOW_CLI="${SPLASH_SHOW_CLI:-0}" \
+	SUSHI_BIN="$SUSHI_BIN" TENSORFOLD_SERVE="$TENSORFOLD_SERVE" \
+	ROUTER_PORT="$ROUTER_PORT" HEAVY_GIB="$HEAVY_GIB" \
+	_ENV_MLX_SERVE_PORT="$_ENV_MLX_SERVE_PORT" _ENV_TENSORFOLD_PORT="$_ENV_TENSORFOLD_PORT" \
+	_ENV_SUSHI_PORT="$_ENV_SUSHI_PORT" _ENV_OMLX_PORT="$_ENV_OMLX_PORT" \
+	_ENV_OMLX_MODEL_DIR="$_ENV_OMLX_MODEL_DIR" _ENV_SPLASH_PORT="$_ENV_SPLASH_PORT" \
+	_ENV_DARKBLOOM_PORT="$_ENV_DARKBLOOM_PORT" \
+	/usr/bin/python3 -c "${_MODELS_CATALOG_PY}"$'\n'"${_STATUS_JSON_PY}"
 }
 
 LOCK_DIR="$STATE_DIR/engine.lock"
@@ -3064,7 +3737,7 @@ case ${1:-} in
 			print "serve-mode $target_mode: closing apps and starting $target_mode in the background; log: $LOG"
 		fi
 		;;
-	_serve) trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
+	_serve) init_ports; trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
 	engines)
 		shift
 		eng_json=0; eng_check=0; eng_force=0
@@ -3088,7 +3761,7 @@ case ${1:-} in
 		;;
 	uninstall)
 		[[ -n ${2:-} ]] || usage
-		trim_log; acquire_engine_lock; uninstall_engine "$2"
+		init_ports; trim_log; acquire_engine_lock; uninstall_engine "$2"
 		;;
 	models)
 		case ${2:-} in
@@ -3102,6 +3775,7 @@ case ${1:-} in
 		trim_log; set_engine_models "$2" "${3:-}"
 		;;
 	router)
+		init_ports
 		case ${2:-status} in
 			start) trim_log; start_router ;;
 			stop) trim_log; stop_router ;;
@@ -3118,6 +3792,7 @@ case ${1:-} in
 		;;
 	restore)
 		[[ -z ${2:-} || $2 == --force ]] || usage
+		init_ports
 		mkdir -p "${LOG:h}" "$STATE_DIR"
 		boot_id=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
 		if [[ ${2:-} != --force && -n $boot_id && -f $BOOT_RESTORED_FILE && $(<$BOOT_RESTORED_FILE) == $boot_id ]]; then
@@ -3139,11 +3814,11 @@ case ${1:-} in
 			"$SCRIPT_PATH" _restore "$saved_mode" </dev/null >/dev/null 2>&1 &!
 		print "serve-mode restore $saved_mode: starting in background/tray; log: $LOG"
 		;;
-	_restore) trim_log; acquire_engine_lock; restore_mode "$2" ;;
-	stop) trim_log; acquire_engine_lock; stop_all_servers ;;
-	stop-engine) [[ -n ${2:-} ]] || usage; trim_log; acquire_engine_lock; stop_single_engine "$2" ;;
-	off) trim_log; acquire_engine_lock; turn_off ;;
-	quit-apps) trim_log; quit_non_essential_apps ;;
+	_restore) init_ports; trim_log; acquire_engine_lock; restore_mode "$2" ;;
+	stop) init_ports; trim_log; acquire_engine_lock; stop_all_servers ;;
+	stop-engine) [[ -n ${2:-} ]] || usage; init_ports; trim_log; acquire_engine_lock; stop_single_engine "$2" ;;
+	off) init_ports; trim_log; acquire_engine_lock; turn_off ;;
+	quit-apps) init_ports; trim_log; quit_non_essential_apps ;;
 	quit-app)
 		[[ -n ${2:-} ]] || usage
 		force_flag=0; [[ ${3:-} == --force ]] && force_flag=1
@@ -3202,7 +3877,7 @@ case ${1:-} in
 	clean)
 		deep_flag=0; [[ ${2:-} == --deep ]] && deep_flag=1
 		[[ -z ${2:-} || ${2:-} == --deep ]] || usage
-		trim_log; clean_ram "$deep_flag"
+		init_ports; trim_log; clean_ram "$deep_flag"
 		;;
 	*) usage ;;
 esac
