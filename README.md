@@ -22,6 +22,11 @@
   </tr>
   <tr>
     <td colspan="2" align="center">
+      <img src="docs/models.png" alt="Local Models window" width="76%">
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
       <img src="docs/procs.png" alt="Memory & Processes window" width="76%">
     </td>
   </tr>
@@ -33,7 +38,7 @@
 - **Auto-detection:** Automatically detects installed engines (hiding uninstalled apps until you install them), reads their configured ports, and scales cache/memory limits to your Mac's RAM.
 - **Built-in OpenAI router:** Zero-dependency local router on `http://127.0.0.1:11230/v1` with dynamic co-serve and auto-swap. Start it in one click from the menu bar or via `serve-mode router start`.
 - **Multi-select co-serve:** Run one engine or co-serve multiple together with live RAM estimates, red over-budget blocking, and per-engine startup spinners.
-- **Model picker:** Choose which local model(s) each runner loads directly from the popover.
+- **Models browser & multi-model picker:** Search (`⌘F`), filter by engine, sort by status/name/size, inspect disk footprint, copy model IDs, or reveal weights in Finder from the **Models** window—or pick models inline from the popover's searchable drawer. Enable per-engine **Multi-model** mode on Darkbloom, oMLX, and Sushi with live Metal-limit budget checks.
 - **Metal memory limit:** Live slider for `sysctl iogpu.wired_limit_mb` with **Apply** / **Auto** presets and reboot persistence.
 - **Memory & Processes:** Grouped view of GUI apps, LLM servers, and heavy jobs (`≥ 4 GB`) with one-click Quit/Stop, **Clean RAM**, and **Deep Clean**.
 
@@ -65,7 +70,7 @@ serve-mode omlx | splash | darkbloom | sushi | tensorfold | mlx
 serve-mode router start | stop | status       # unified OpenAI router on :11230/v1
 serve-mode engines [--json] [--check-updates] # list engines, versions & check upstream updates
 serve-mode install | uninstall <engine>       # download/install or remove an engine (keeps models)
-serve-mode models                             # list local models & selections
+serve-mode models [--json]                    # list local models & selections
 serve-mode set-models <engine> <m1,m2>        # set models for a runner
 serve-mode metal-limit [GB | auto]            # show or set Metal wired limit
 serve-mode clean [--deep]                     # free idle daemons, volatile caches & file cache
