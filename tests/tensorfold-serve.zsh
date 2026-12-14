@@ -34,8 +34,8 @@ run_case() {
   HOME="$home" INKLING_MODEL="$model" "$serve" >/dev/null 2>&1 || { print "FAIL: $label: serve.sh exited nonzero"; return 1; }
   [[ -f "$tmpdir/args" ]] || { print "FAIL: $label: engine never ran"; return 1; }
   local args=$(<"$tmpdir/args")
-  [[ $args == *"--context"*"524288"* && $args == *"--parallel"*"1"* && $args == *"--prompt-cache-gib"*"18"* ]] \
-    || { print "FAIL: $label: missing inkling2 tuning flags: $args"; return 1; }
+  [[ $args == *"--context"*"589824"* && $args == *"--parallel"*"1"* && $args == *"--prompt-cache-gib"*"18"* ]] \
+    || { print "FAIL: $label: missing inkling2 tuning flags (context headroom): $args"; return 1; }
   if [[ $expect_flag == 1 ]]; then
     [[ $args == *"--load-limit-gb"*"236"* ]] || { print "FAIL: $label: legacy engine should get --load-limit-gb"; return 1; }
   else

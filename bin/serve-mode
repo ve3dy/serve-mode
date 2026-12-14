@@ -1724,6 +1724,13 @@ start_tensorfold_tray() {
 			log "TensorFold: no model selected or discovered under ~/models; set one with: serve-mode set-models tensorfold <id>"
 			return 1
 		fi
+		# TensorFold Studio is a separate app: it shows "Engine idle / Choose a model to begin" and
+		# would fight the CLI for :11235 if you pressed its Start server. Quit it so the tray's
+		# TensorFold state is the real server and no idle window misleads you.
+		if is_running "$TENSORFOLD_APP"; then
+			log "quitting TensorFold Studio (the CLI serves $TENSORFOLD_URL)"
+			quit_single_app "$TENSORFOLD_APP"
+		fi
 		mkdir -p "${TENSORFOLD_LOG:h}"
 		local tf_pid='' elapsed
 		if ! pgrep -u $UID -f 'tensorfold-native.*--port[= ]11235' >/dev/null 2>&1; then

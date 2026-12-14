@@ -193,6 +193,29 @@ configured_models() { print -l -- gemma-4-26b-qat-4bit; }
 	(( match_calls == 2 )) || { print "FAIL: expected wait_loaded to break immediately on match (calls=$match_calls)"; exit 1; }
 ) || exit 1
 HOME="$orig_home"
+# 8d. start_tensorfold_tray quits the idle TensorFold Studio app (it is not the CLI server)
+(
+	source <(sed '/^case \${1:-} in/,$d' "$script")
+	TENSORFOLD_SERVE="$tmpdir/fake-tf-serve"
+	print -r -- '#!/bin/zsh\nexit 0' > "$TENSORFOLD_SERVE"
+	chmod +x "$TENSORFOLD_SERVE"
+	TENSORFOLD_LOG="$tmpdir/tf.log"
+	TENSORFOLD_URL="http://127.0.0.1:11235/v1/models"
+	TENSORFOLD_APP="dev.tensorfold.studio"
+	actions=()
+	log() { :; }
+	is_running() { return 0; }
+	quit_single_app() { actions+=(quit:$1); }
+	pgrep() { return 0; }
+	selected_model_path_for() { print "$tmpdir/model"; }
+	mkdir -p "$tmpdir/model"
+	sleep() { :; }
+	tensorfold_answering() { actions+=(probe); (( ${#actions} > 1 )); }
+	start_tensorfold_tray || { print "FAIL: start_tensorfold_tray returned nonzero"; exit 1; }
+	[[ " ${actions[*]} " == *" quit:dev.tensorfold.studio "* ]] \
+		|| { print "FAIL: idle TensorFold Studio app not quit: ${actions[*]}"; exit 1; }
+) || exit 1
+
 # 9. acquire_engine_lock persists after function returns and cleans up on real shell exit
 lock_check=$(zsh -c '
 	set -u
