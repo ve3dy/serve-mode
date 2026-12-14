@@ -2693,7 +2693,7 @@ engines = [
     ),
     make_entry(
         "sushi", "Sushi",
-        "High-throughput MoE server (DeepSeek-V4.1 STQ) with OpenAI and Anthropic APIs.",
+        "Sub-4-bit STQ/EXL3 quant server for Apple Silicon (fork of MLX-Serve) with OpenAI, Anthropic, and Gemini APIs.",
         "https://github.com/beamivalice/sushi", "Homebrew / GitHub Release",
         sushi_inst, False, bool(sushi_bin), sushi_ver, None, None, False,
     ),
