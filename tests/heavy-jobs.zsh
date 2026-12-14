@@ -128,13 +128,83 @@ apply_engines "darkbloom" 0
 	|| { print "FAIL: apply_engines already-ready actions='${actions[*]}'"; exit 1; }
 
 # 6. apply_engines with reload_csv restarts only the reloaded engine without stopping kept peers
-darkbloom_running() { return 0; }
-darkbloom_models_match() { return 0; }
-engine_ready() { [[ $1 == darkbloom || $1 == sushi ]]; }
-actions=()
-apply_engines "darkbloom,sushi" 0 "sushi"
-[[ "${(j: :)actions}" == "stop_omlx stop_splash stop_tensorfold stop_mlx stop_sushi free_memory start_darkbloom start_sushi" ]] \
-	|| { print "FAIL: apply_engines reload sushi actions='${actions[*]}'"; exit 1; }
+(
+	darkbloom_running() { return 0; }
+	darkbloom_models_match() { return 0; }
+	engine_ready() { [[ $1 == darkbloom || $1 == sushi ]]; }
+	actions=()
+	apply_engines "darkbloom,sushi" 0 "sushi"
+	[[ "${(j: :)actions}" == "stop_omlx stop_splash stop_tensorfold stop_mlx stop_sushi free_memory start_darkbloom start_sushi" ]] \
+		|| { print "FAIL: apply_engines reload sushi actions='${actions[*]}'"; exit 1; }
+) || exit 1
 
-print "PASS: heavy_jobs, Splash ownership, selective stop-engine, no-restart apply, and selective reload"
+# 7. darkbloom_models_match sorts multi-model sets independent of order & rejects stale/pending preloads
+orig_home="$HOME"
+HOME="$tmpdir/home"
+mkdir -p "$HOME/.darkbloom"
+configured_models() { print -l -- gpt-oss-20b qwen4-35b-a3b gemma-4-26b-qat-4bit; }
+darkbloom_pid() { print 99999; }
+# 7a. Same 3 models in different order + fresh updated_at + empty pending -> MATCH
+print -r -- '{"models":["gemma-4-26b-qat-4bit","gpt-oss-20b","qwen4-35b-a3b"],"updated_at":2000.0}' > "$HOME/.darkbloom/loaded-models.json"
+print -r -- '{"process_start_micros":1950000000}' > "$HOME/.darkbloom/provider-run.json"
+print -r -- '{"pid":99999,"startup_preload_pending_models":[]}' > "$HOME/.darkbloom/daemon-state.json"
+darkbloom_models_match || { print "FAIL: darkbloom_models_match should match out-of-order multi-model set"; exit 1; }
+
+# 7b. Stale loaded-models.json from before daemon process_start_micros -> NO MATCH
+print -r -- '{"models":["gemma-4-26b-qat-4bit","gpt-oss-20b","qwen4-35b-a3b"],"updated_at":1900.0}' > "$HOME/.darkbloom/loaded-models.json"
+! darkbloom_models_match || { print "FAIL: darkbloom_models_match should reject stale pre-boot loaded-models.json"; exit 1; }
+
+# 7c. Fresh updated_at but startup_preload_pending_models non-empty -> NO MATCH
+print -r -- '{"models":["gemma-4-26b-qat-4bit","gpt-oss-20b","qwen4-35b-a3b"],"updated_at":2000.0}' > "$HOME/.darkbloom/loaded-models.json"
+print -r -- '{"pid":99999,"startup_preload_pending_models":["qwen4-35b-a3b"]}' > "$HOME/.darkbloom/daemon-state.json"
+! darkbloom_models_match || { print "FAIL: darkbloom_models_match should wait while startup_preload_pending_models non-empty"; exit 1; }
+
+# 8. darkbloom_starting_models_match detects cold-starting Darkbloom LaunchAgent with matching --model args
+ps() {
+	if [[ $* == *etime=* ]]; then
+		print "00:12"
+	else
+		print "/Users/veedy/.darkbloom/Darkbloom.app/Contents/MacOS/darkbloom start --foreground --model gemma-4-26b-qat-4bit --model gpt-oss-20b --model qwen4-35b-a3b"
+	fi
+}
+darkbloom_starting_models_match || { print "FAIL: darkbloom_starting_models_match should detect booting daemon with matching models"; exit 1; }
+
+# 8b. Different configured models -> must NOT skip switch
+configured_models() { print -l -- gemma-4-26b-qat-4bit; }
+! darkbloom_starting_models_match || { print "FAIL: darkbloom_starting_models_match must reject mismatched models"; exit 1; }
+
+# 8c. Boot restore: when Darkbloom LaunchAgent is already preloading matching models, start_darkbloom_loaded waits cleanly without switch/restart
+(
+	source <(sed '/^case \${1:-} in/,$d' "$script")
+	HOME="$tmpdir/home"
+	LOG="$tmpdir/serve-mode.log"
+	DARKBLOOM="$tmpdir/fake-darkbloom"
+	print -r -- '#!/bin/zsh\nprint "CALLED_DARKBLOOM $*" >> "'"$tmpdir"'/db-calls"' > "$DARKBLOOM"
+	chmod +x "$DARKBLOOM"
+	log() { :; }
+	configured_models() { print -l -- gpt-oss-20b qwen4-35b-a3b gemma-4-26b-qat-4bit; }
+	darkbloom_running() { return 0; }
+	darkbloom_starting_models_match() { return 0; }
+	local match_calls=0
+	darkbloom_models_match() { (( ++match_calls >= 2 )); }
+	sleep() { :; }
+	start_darkbloom_loaded 1
+	[[ ! -e "$tmpdir/db-calls" ]] || { print "FAIL: start_darkbloom_loaded invoked darkbloom during boot preload: $(<"$tmpdir/db-calls")"; exit 1; }
+	(( match_calls == 2 )) || { print "FAIL: expected wait_loaded to break immediately on match (calls=$match_calls)"; exit 1; }
+) || exit 1
+HOME="$orig_home"
+# 9. acquire_engine_lock persists after function returns and cleans up on real shell exit
+lock_check=$(zsh -c '
+	set -u
+	source <(sed "/^case \${1:-} in/,\$d" "$1")
+	STATE_DIR="$2"
+	LOCK_DIR="$2/test-engine.lock"
+	LOCK_HELD=0
+	acquire_engine_lock
+	[[ -d "$LOCK_DIR" && "$(<"$LOCK_DIR/pid")" == "$$" ]] && print "HELD" || print "DROPPED"
+' _ "$script" "$tmpdir/state")
+[[ $lock_check == HELD ]] || { print "FAIL: acquire_engine_lock dropped lock on function return ($lock_check)"; exit 1; }
+[[ ! -d "$tmpdir/state/test-engine.lock" ]] || { print "FAIL: zshexit did not release engine lock on exit"; exit 1; }
+
+print "PASS: heavy_jobs, Splash ownership, selective stop-engine, no-restart apply, selective reload, darkbloom match/preload, and engine lock"
 exit 0

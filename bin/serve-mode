@@ -1040,18 +1040,42 @@ configured_models() {
 	sed -nE "s/^enabled_models *= *\[(.*)\]/\1/p" "$DARKBLOOM_CONFIG" | grep -oE "'[^']+'|\"[^\"]+\"" | tr -d "'\""
 }
 
-# Fast live daemon check (~1 ms via provider.pid + ps/pgrep instead of ~2,000 ms `darkbloom status`).
-darkbloom_running() {
+darkbloom_pid() {
 	local pid cmd
 	if [[ -r "$HOME/.darkbloom/provider.pid" ]]; then
 		pid=$(<"$HOME/.darkbloom/provider.pid")
 		pid=${pid//[[:space:]]/}
 		if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
 			cmd=$(ps -o args= -p "$pid" 2>/dev/null)
-			[[ $cmd == *darkbloom*start* ]] && return 0
+			if [[ $cmd == *darkbloom*start* ]]; then
+				print -r -- "$pid"
+				return 0
+			fi
 		fi
 	fi
-	pgrep -u $UID -f '(^|/)darkbloom[[:space:]]+start([[:space:]]|$)' >/dev/null 2>&1
+	pid=$(pgrep -u $UID -f '(^|/)darkbloom[[:space:]]+start([[:space:]]|$)' 2>/dev/null | head -n 1)
+	[[ -n $pid ]] || return 1
+	print -r -- "$pid"
+}
+
+# Fast live daemon check (~1 ms via provider.pid + ps/pgrep instead of ~2,000 ms `darkbloom status`).
+darkbloom_running() {
+	darkbloom_pid >/dev/null 2>&1
+}
+
+# Elapsed uptime in seconds for a PID (parses macOS `ps -o etime=`: MM:SS, HH:MM:SS, D-HH:MM:SS).
+pid_uptime_secs() {
+	local pid=$1 etime
+	etime=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+	[[ -n $etime ]] || return 1
+	awk -v s="$etime" 'BEGIN {
+		d = 0
+		if (index(s, "-") > 0) { split(s, a, "-"); d = a[1] + 0; s = a[2] }
+		n = split(s, t, ":")
+		if (n == 3) print d*86400 + t[1]*3600 + t[2]*60 + t[3]
+		else if (n == 2) print d*86400 + t[1]*60 + t[2]
+		else print d*86400 + t[1]
+	}'
 }
 
 # Configured models that ~/.darkbloom/loaded-models.json doesn't list as loaded,
@@ -1064,7 +1088,63 @@ missing_models() {
 darkbloom_models_match() {
 	local want=(${(f)"$(configured_models)"}); want=(${want:#})
 	local loaded=(${(f)"$(jq -r '.models[]?' "$HOME/.darkbloom/loaded-models.json" 2>/dev/null)"}); loaded=(${loaded:#})
-	[[ "${(j:,:)${(o)want}}" == "${(j:,:)${(o)loaded}}" ]]
+	(( ${#want} > 0 && ${#loaded} > 0 )) || return 1
+	want=(${(ou)want})
+	loaded=(${(ou)loaded})
+	[[ "${(j:,:)want}" == "${(j:,:)loaded}" ]] || return 1
+	# Reject stale loaded-models.json from a previous boot/process before this daemon finished preloading.
+	if [[ -r "$HOME/.darkbloom/provider-run.json" ]]; then
+		local updated_at start_us
+		updated_at=$(jq -r '.updated_at // empty' "$HOME/.darkbloom/loaded-models.json" 2>/dev/null)
+		start_us=$(jq -r '.process_start_micros // empty' "$HOME/.darkbloom/provider-run.json" 2>/dev/null)
+		if [[ -n $updated_at && -n $start_us ]]; then
+			awk -v u="$updated_at" -v s="$start_us" 'BEGIN { exit !(u + 1.0 >= s / 1000000.0) }' || return 1
+		fi
+	fi
+	# If daemon-state.json belongs to the live daemon and still lists pending startup preloads, not warm yet.
+	local pid
+	pid=$(darkbloom_pid 2>/dev/null || true)
+	if [[ -n $pid && -r "$HOME/.darkbloom/daemon-state.json" ]]; then
+		local pending
+		pending=$(jq -r --argjson p "$pid" 'if .pid == $p then ((.startup_preload_pending_models // []) | length) else 0 end' \
+			"$HOME/.darkbloom/daemon-state.json" 2>/dev/null || print 0)
+		(( ${pending:-0} == 0 )) || return 1
+	fi
+	return 0
+}
+
+# True when the live Darkbloom daemon was launched with the exact target models and is still in
+# its cold-start preload window (so boot restore / co-serve waits instead of calling switch/restart).
+darkbloom_starting_models_match() {
+	local pid cmd uptime
+	pid=$(darkbloom_pid 2>/dev/null) || return 1
+	local want=(${(f)"$(configured_models)"}); want=(${want:#})
+	(( ${#want} > 0 )) || return 1
+	want=(${(ou)want})
+
+	cmd=$(ps -o args= -p "$pid" 2>/dev/null)
+	local launch_models=(${(f)"$(print -r -- "$cmd" | awk '{ for (i=1; i<NF; i++) if ($i == "--model") print $(i+1) }')"})
+	launch_models=(${launch_models:#})
+	if (( ${#launch_models} == 0 )) && [[ -r "$HOME/.darkbloom/daemon-state.json" ]]; then
+		launch_models=(${(f)"$(jq -r --argjson p "$pid" 'if .pid == $p then ((.serving_selection // .enabled_models_at_start // [])[]) else empty end' \
+			"$HOME/.darkbloom/daemon-state.json" 2>/dev/null)"})
+		launch_models=(${launch_models:#})
+	fi
+	(( ${#launch_models} > 0 )) || return 1
+	launch_models=(${(ou)launch_models})
+	[[ "${(j:,:)want}" == "${(j:,:)launch_models}" ]] || return 1
+
+	uptime=$(pid_uptime_secs "$pid" 2>/dev/null || print 9999)
+	if (( uptime < 180 )); then
+		return 0
+	fi
+	if [[ -r "$HOME/.darkbloom/daemon-state.json" ]]; then
+		local active
+		active=$(jq -r --argjson p "$pid" 'if .pid == $p and (((.startup_preload_pending_models // []) | length) > 0 or .load_transition_active == true) then 1 else 0 end' \
+			"$HOME/.darkbloom/daemon-state.json" 2>/dev/null || print 0)
+		(( ${active:-0} == 1 )) && return 0
+	fi
+	return 1
 }
 
 mlx_serve_answering() { curl -fsS -m 3 -o /dev/null "$MLX_SERVE_URL" 2>/dev/null; }
@@ -1525,11 +1605,18 @@ start_darkbloom_loaded() {
 	fi
 	if darkbloom_running && darkbloom_models_match; then
 		log "darkbloom already running with selected models: ${models[*]}"
+		return 0
+	elif darkbloom_running && darkbloom_starting_models_match; then
+		log "darkbloom already starting/preloading selected models: ${models[*]}"
 	elif darkbloom_running; then
 		log "darkbloom switching models to: ${models[*]}"
-		"$DARKBLOOM" switch "${args[@]}" --timeout 30 </dev/null >>"$LOG" 2>&1 \
-			|| "$DARKBLOOM" restart </dev/null >>"$LOG" 2>&1 \
-			|| log "darkbloom switch/restart failed (see $LOG)"
+		if ! "$DARKBLOOM" switch "${args[@]}" --timeout 30 </dev/null >>"$LOG" 2>&1; then
+			log "darkbloom switch failed; restarting with selected models: ${models[*]}"
+			stop_darkbloom
+			launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
+			launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
+			"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
+		fi
 	else
 		launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
 		launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
@@ -1537,7 +1624,7 @@ start_darkbloom_loaded() {
 		"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
 	fi
 	if (( wait_loaded )); then
-		local deadline=$((SECONDS + 90))
+		local deadline=$((SECONDS + 120))
 		while (( SECONDS < deadline )); do
 			if darkbloom_running && darkbloom_models_match; then
 				log "darkbloom models loaded and warm: ${models[*]}"
@@ -3735,9 +3822,14 @@ LOCK_DIR="$STATE_DIR/engine.lock"
 LOCK_HELD=0
 
 release_engine_lock() {
-	(( LOCK_HELD )) && rm -rf "$LOCK_DIR" 2>/dev/null
+	if (( LOCK_HELD )) && [[ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" == "$$" ]]; then
+		rm -rf "$LOCK_DIR" 2>/dev/null
+	fi
 	LOCK_HELD=0
 }
+
+# Zsh runs function-local `trap ... EXIT` on function return; `zshexit` runs only when the shell exits.
+zshexit() { release_engine_lock; }
 
 # Serialize engine start/stop/swap operations across concurrent callers (router, tray, CLI).
 acquire_engine_lock() {
@@ -3758,7 +3850,9 @@ acquire_engine_lock() {
 	done
 	print -r -- "$$" > "$LOCK_DIR/pid"
 	LOCK_HELD=1
-	trap release_engine_lock EXIT INT TERM HUP
+	trap 'release_engine_lock; exit 130' INT
+	trap 'release_engine_lock; exit 143' TERM
+	trap 'release_engine_lock; exit 129' HUP
 }
 
 usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] [--check-updates] [--force] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <e1[,e2,...]> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }

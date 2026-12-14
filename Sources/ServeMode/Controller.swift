@@ -215,9 +215,37 @@ final class Controller: ObservableObject {
 		}
 	}
 
+	private static func parseRestoringEngines(from output: String) -> Set<EngineID> {
+		let prefix = "serve-mode restore "
+		for rawLine in output.split(separator: "\n") {
+			let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+			guard line.hasPrefix(prefix),
+			      let colon = line.firstIndex(of: ":"),
+			      line[colon...].contains("starting") else { continue }
+			let mode = String(line[line.index(line.startIndex, offsetBy: prefix.count)..<colon])
+			let normalized = mode == "dual" ? "darkbloom,omlx" : mode
+			let ids = normalized.split(separator: ",").compactMap { EngineID(rawValue: String($0)) }
+			if !ids.isEmpty { return Set(ids) }
+		}
+		return []
+	}
+
 	func restoreOnBoot() {
-		ServeModeScript.run(["restore"]) { [weak self] _ in
-			self?.refresh()
+		ServeModeScript.run(["restore"]) { [weak self] result in
+			guard let self else { return }
+			if result.status == 0 {
+				let restoring = Self.parseRestoringEngines(from: result.stdout)
+				if !restoring.isEmpty && !self.isTransitioning {
+					let pending = restoring.filter { self.status?.isAnswering($0) != true }
+					if !pending.isEmpty {
+						if !self.selectionDirty {
+							self.selectedEngines.formUnion(restoring)
+						}
+						self.beginTransition(starting: pending, stopping: [], timeoutSecs: 180)
+					}
+				}
+			}
+			self.refresh()
 		}
 	}
 
