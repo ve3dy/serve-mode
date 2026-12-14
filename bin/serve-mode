@@ -2675,37 +2675,37 @@ def make_entry(eid, name, summary, homepage, source, installed, app_installed, c
 engines = [
     make_entry(
         "omlx", "oMLX",
-        "Fast MLX server with DFlash2 speculative decoding and Splash backend support.",
+        "MLX inference server with continuous batching, SSD caching, and Splash/GGUF support.",
         "https://github.com/jundot/omlx", "GitHub Release · .dmg",
         omlx_inst, bool(omlx_app), bool(omlx_bin), omlx_ver, omlx_app, None, True,
     ),
     make_entry(
         "darkbloom", "Darkbloom",
-        "Multi-model local daemon for Gemma, GPT-OSS, and Qwen with one-step pulls.",
+        "Multi-model MLX daemon serving several local models over one endpoint.",
         "https://darkbloom.dev", "Official installer",
         db_inst, bool(db_app), bool(db_bin), db_ver, db_app, None, True,
     ),
     make_entry(
         "splash", "Splash",
-        "Standalone Apple Silicon Metal engine with native DFlash2 drafting and BF16 KV.",
+        "Standalone Apple Silicon inference engine with native DFlash2 drafting and BF16 KV.",
         "https://github.com/incoai/splash", "GitHub Release · .dmg",
         splash_inst, bool(splash_app), bool(splash_bin), splash_ver, splash_app, splash_note, True,
     ),
     make_entry(
         "sushi", "Sushi",
-        "Sub-4-bit STQ/EXL3 quant server for Apple Silicon (fork of MLX-Serve) with OpenAI, Anthropic, and Gemini APIs.",
+        "Low-bit STQ/EXL3 quant server on Sushi Cooler with SSD streaming and MTP/DSpark/DFlash2 drafts.",
         "https://github.com/beamivalice/sushi", "Homebrew / GitHub Release",
         sushi_inst, False, bool(sushi_bin), sushi_ver, None, None, False,
     ),
     make_entry(
         "tensorfold", "TensorFold",
-        "Native Zig + Metal EXL3 engine built for ultra-low-bit large models.",
+        "Native Zig inference engine with Metal, CUDA, and Vulkan kernels; no Python or MLX needed.",
         "https://github.com/ashhart/TensorFold", "GitHub Release · .tar.gz",
         tf_inst, bool(tf_app), bool(tf_native or tf_has_serve), tf_ver, tf_app, None, False,
     ),
     make_entry(
         "mlx", "MLX-Serve",
-        "Native macOS menu-bar server and Zig backend for MLX model packs.",
+        "Native macOS menu-bar server and Zig backend for MLX model packs and media generation.",
         "https://github.com/ddalcu/mlx-serve", "GitHub Release · .dmg",
         mlx_inst, bool(mlx_app), bool(mlx_bin), mlx_ver, mlx_app, None, False,
     ),
