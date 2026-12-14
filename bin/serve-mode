@@ -772,6 +772,48 @@ def discover_models_catalog(home, db_cfg, sel_file, size_cache_file, omlx_dir, s
         except OSError:
             return []
 
+    def darkbloom_servable(path, mid, enabled):
+        # The HF hub also caches ASR/audio models (parakeet-tdt, whisper); Darkbloom only loads
+        # generative LLMs, so require a Darkbloom manifest or a causal/conditional LM config.
+        if mid in enabled:
+            return True
+        snaps_root = os.path.join(path, "snapshots")
+        snaps = []
+        if os.path.isdir(snaps_root):
+            try:
+                snaps = [os.path.join(snaps_root, s) for s in os.listdir(snaps_root)]
+            except OSError:
+                snaps = []
+        cfg_path = None
+        for s in snaps:
+            if os.path.isfile(os.path.join(s, ".darkbloom-manifest.json")):
+                return True
+            if cfg_path is None and os.path.isfile(os.path.join(s, "config.json")):
+                cfg_path = os.path.join(s, "config.json")
+        if cfg_path is None and not snaps and os.path.isfile(os.path.join(path, "config.json")):
+            cfg_path = os.path.join(path, "config.json")
+        if cfg_path is None:
+            return False
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception:
+            return False
+        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+        mtype = str(cfg.get("model_type") or text_cfg.get("model_type") or "").lower()
+        archs = [str(a).lower() for a in (cfg.get("architectures") or [])]
+        if not mtype and not archs:
+            return False
+        NON_LLM_MARKERS = ("whisper", "asr", "audio", "speech", "tts", "vocoder", "music", "parakeet", "nemo", "wav2vec", "hubert", "encodec")
+        if any(m in mtype for m in NON_LLM_MARKERS):
+            return False
+        if any(any(m in a for m in NON_LLM_MARKERS) for a in archs):
+            return False
+        return bool(text_cfg) or any(
+            a.endswith("forcausallm") or a.endswith("forconditionalgeneration") or a.endswith("lmheadmodel")
+            for a in archs
+        )
+
     def discover_darkbloom():
         enabled = read_darkbloom_enabled()
         hub = os.path.join(home, ".cache/huggingface/hub")
@@ -786,6 +828,8 @@ def discover_models_catalog(home, db_cfg, sel_file, size_cache_file, omlx_dir, s
                 if any(h in low for h in NON_LLM_HINTS):
                     continue
                 p = os.path.join(hub, entry)
+                if not darkbloom_servable(p, mid, enabled):
+                    continue
                 sz = dir_size_gib(p)
                 if sz < 0.5 and mid not in enabled:
                     continue

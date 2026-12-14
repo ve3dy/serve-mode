@@ -65,6 +65,7 @@ test:
 	python3 -m py_compile bin/serve-mode-router
 	bash -n install.sh
 	tests/heavy-jobs.zsh
+	tests/darkbloom-models.zsh
 	tests/tensorfold-serve.zsh
 
 clean:
