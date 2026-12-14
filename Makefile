@@ -24,6 +24,7 @@ $(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Resources/$
 	mkdir -p $(BUILD_APP)/Contents/MacOS $(BUILD_APP)/Contents/Resources/bin
 	sed 's|@VERSION@|$(VERSION)|g' Resources/Info.plist > $(BUILD_APP)/Contents/Info.plist
 	cp Resources/AppIcon.icns $(BUILD_APP)/Contents/Resources/AppIcon.icns
+	cp Resources/TensorFoldIcon.png $(BUILD_APP)/Contents/Resources/TensorFoldIcon.png
 	cp Resources/$(LABEL).plist $(BUILD_APP)/Contents/Resources/$(LABEL).plist
 	cp VERSION $(BUILD_APP)/Contents/Resources/VERSION
 	cp bin/serve-mode $(BUILD_APP)/Contents/Resources/bin/serve-mode

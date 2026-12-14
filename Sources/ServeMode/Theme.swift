@@ -73,7 +73,7 @@ struct EngineBadgeIcon: View {
 		case .omlx: AppIconView(bundleID: "app.omlx", fallbackSymbol: "cpu")
 		case .splash: SplashIcon()
 		case .sushi: SushiIcon()
-		case .tensorfold: AppIconView(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")
+		case .tensorfold: TensorFoldIcon()
 		case .mlx: AppIconView(bundleID: "com.dalcu.mlx-core", fallbackSymbol: "server.rack")
 		}
 	}
@@ -115,6 +115,26 @@ private struct IncoMark: Shape {
 		}
 		return path
 	}
+}
+
+/// Official TensorFold Studio icon (ashhart/TensorFold, Apache-2.0, `app/build/icon.png`), bundled as
+/// a resource so the badge stays intact when TensorFold.app is not installed.
+struct TensorFoldIcon: View {
+	var body: some View {
+		if let img = Self.image {
+			Image(nsImage: img)
+				.resizable()
+				.interpolation(.high)
+				.aspectRatio(contentMode: .fit)
+		} else {
+			AppIconView(bundleID: "dev.tensorfold.studio", fallbackSymbol: "cube.transparent")
+		}
+	}
+
+	@MainActor private static let image: NSImage? = {
+		guard let url = Bundle.main.url(forResource: "TensorFoldIcon", withExtension: "png") else { return nil }
+		return NSImage(contentsOf: url)
+	}()
 }
 
 struct SushiIcon: View {
