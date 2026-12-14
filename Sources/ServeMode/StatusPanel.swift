@@ -100,6 +100,8 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 		switch action {
 		case .applySelection:
 			controller.applySelection()
+		case .stopEngine(let engine):
+			controller.stopEngines([engine])
 		case .stopServers:
 			controller.stopServers()
 		case .cleanRAM:
@@ -129,7 +131,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case applySelection, stopServers, cleanRAM, openProcessManager, openModels(EngineID?, Bool), openEngines, openLog, openAbout, quit
+	case applySelection, stopEngine(EngineID), stopServers, cleanRAM, openProcessManager, openModels(EngineID?, Bool), openEngines, openLog, openAbout, quit
 }
 
 struct PanelView: View {
@@ -204,12 +206,15 @@ struct PanelView: View {
 							status: status,
 							selected: controller.selectedEngines.contains(engine),
 							isStarting: controller.startingEngines.contains(engine),
+							isReloading: controller.reloadingEngines.contains(engine),
 							isStopping: controller.stoppingEngines.contains(engine),
-							selectedModels: controller.selectedModels[engine] ?? status?.selectedModels(for: engine) ?? [],
+							willReload: controller.selectedEngines.contains(engine) && controller.hasPendingModelChange(for: engine),
+							selectedModels: controller.selectedModels[engine] ?? status.map { controller.baselineModels(for: engine, in: $0) } ?? [],
 							multiModelActive: controller.isMultiModelActive(for: engine),
 							expanded: expandedEngine == engine,
 							enabled: idle && status != nil,
 							onToggleEngine: { controller.toggleEngine(engine) },
+							onStopEngine: { perform(.stopEngine(engine)) },
 							onToggleExpand: {
 								expandedEngine = (expandedEngine == engine) ? nil : engine
 							},
@@ -450,12 +455,15 @@ private struct RunnerRow: View {
 	let status: Status?
 	let selected: Bool
 	let isStarting: Bool
+	let isReloading: Bool
 	let isStopping: Bool
+	let willReload: Bool
 	let selectedModels: [String]
 	let multiModelActive: Bool
 	let expanded: Bool
 	let enabled: Bool
 	let onToggleEngine: () -> Void
+	let onStopEngine: () -> Void
 	let onToggleExpand: () -> Void
 	let onToggleModel: (String) -> Void
 	let onToggleMultiModel: (Bool) -> Void
@@ -469,8 +477,9 @@ private struct RunnerRow: View {
 	private var running: Bool { status?.isRunning(engine) == true }
 	private var answering: Bool { status?.isAnswering(engine) == true }
 	private var avail: [ModelInfo] { status?.availableModels(for: engine) ?? [] }
-	private var busyRow: Bool { isStarting || isStopping }
-
+	private var busyRow: Bool { isStarting || isReloading || isStopping }
+	private var willStop: Bool { running && !selected && !busyRow }
+	private var willStart: Bool { !running && selected && !busyRow }
 	var body: some View {
 		VStack(alignment: .leading, spacing: 0) {
 			HStack(spacing: 8) {
@@ -492,12 +501,21 @@ private struct RunnerRow: View {
 										.frame(width: 10, height: 10)
 								} else if running {
 									Circle()
-										.fill(answering ? UI.ok : UI.warn)
+										.fill(willStop ? UI.danger : (willReload ? UI.warn : (answering ? UI.ok : UI.warn)))
+										.frame(width: 5.5, height: 5.5)
+								} else if willStart {
+									Circle()
+										.fill(Color.accentColor)
 										.frame(width: 5.5, height: 5.5)
 								}
 								Text(subtitleText)
 									.font(.system(size: 11))
-									.foregroundStyle((running || busyRow) ? Color.primary.opacity(0.78) : Color.secondary)
+									.foregroundStyle(
+										willStop ? UI.danger.opacity(0.9) :
+										(willReload ? UI.warn :
+										(willStart ? Color.accentColor :
+										((running || busyRow) ? Color.primary.opacity(0.78) : Color.secondary)))
+									)
 									.lineLimit(1)
 									.monospacedDigit()
 							}
@@ -549,7 +567,11 @@ private struct RunnerRow: View {
 			)
 			.opacity((enabled || busyRow) ? 1 : 0.55)
 			.onHover { hovered = $0 }
-
+			.contextMenu {
+				if running && enabled && !busyRow {
+					Button("Stop \(engine.displayName)") { onStopEngine() }
+				}
+			}
 			if expanded && !avail.isEmpty {
 				ModelDrawerView(
 					engineName: engine.displayName,
@@ -570,10 +592,21 @@ private struct RunnerRow: View {
 
 	private var subtitleText: String {
 		if isStarting { return "Starting…" }
+		if isReloading { return "Reloading…" }
 		if isStopping { return "Stopping…" }
 		guard let s = status else { return "–" }
 		let mem = s.memGiB(for: engine)
 		let memStr = mem >= 1 ? " · \(formatGiB(mem))" : ""
+		if willStop { return "Will stop\(memStr)" }
+		if willReload {
+			if selectedModels.count == 1 { return "Will reload · \(shortModelName(selectedModels[0]))" }
+			return "Will reload · \(plural(selectedModels.count, "model"))"
+		}
+		if willStart {
+			if selectedModels.count == 1 { return "Will start · \(shortModelName(selectedModels[0]))" }
+			if selectedModels.count > 1 { return "Will start · \(plural(selectedModels.count, "model"))" }
+			return "Will start"
+		}
 		if answering {
 			let live = s.models(for: engine)
 			if live.count == 1 { return "\(shortModelName(live[0]))\(memStr)" }
@@ -849,20 +882,25 @@ private struct ApplySelectionBar: View {
 	let onReset: () -> Void
 
 	var body: some View {
-		let count = controller.selectedEngines.count
+		let plan = controller.pendingChangePlan
+		let isStopOnly = plan.isStopOnly
 		let est = controller.estimatedSelectedGiB
 		let limit = controller.effectiveMetalGiB
-		let overBudget = count > 0 && est > limit
-		let tightBudget = count > 0 && !overBudget && est > limit * 0.88
-		let actionTitle: String = {
-			if count == 0 { return "Stop All" }
-			if count == 1, let only = controller.selectedEngines.first { return "Start \(only.displayName)" }
-			return "Co-serve \(count)"
-		}()
+		let overBudget = !isStopOnly && !plan.target.isEmpty && est > limit
+		let tightBudget = !isStopOnly && !plan.target.isEmpty && !overBudget && est > limit * 0.88
+		let actionTitle = plan.actionTitle
 
 		VStack(alignment: .leading, spacing: 7) {
 			HStack(spacing: 6) {
-				if count > 0 {
+				if isStopOnly {
+					Image(systemName: "stop.circle.fill")
+						.font(.system(size: 10.5))
+						.foregroundStyle(UI.danger.opacity(0.85))
+					Text(plan.stopSummary)
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+						.lineLimit(1)
+				} else {
 					Image(systemName: overBudget ? "exclamationmark.octagon.fill" : (tightBudget ? "exclamationmark.triangle.fill" : "memorychip"))
 						.font(.system(size: 10.5))
 						.foregroundStyle(overBudget ? UI.danger : (tightBudget ? UI.warn : .secondary))
@@ -872,16 +910,12 @@ private struct ApplySelectionBar: View {
 						.font(.system(size: 11, weight: (overBudget || tightBudget) ? .semibold : .regular))
 						.foregroundStyle(overBudget ? UI.danger : (tightBudget ? UI.warn : .secondary))
 						.monospacedDigit()
-				} else {
-					Text("Stops all running engines")
-						.font(.system(size: 11))
-						.foregroundStyle(.secondary)
 				}
 				Spacer(minLength: 4)
 			}
 
 			HStack(spacing: 8) {
-				if count > 0 {
+				if !isStopOnly && !plan.target.isEmpty {
 					Toggle("Keep apps", isOn: Binding(
 						get: { controller.keepAppsOnApply },
 						set: { controller.setKeepApps($0) }
@@ -904,6 +938,11 @@ private struct ApplySelectionBar: View {
 						.help(overBudget
 							? "Estimated ~\(Int(est.rounded())) GB exceeds the \(Int(limit.rounded())) GB Metal limit. Unselect an engine or pick smaller models."
 							: "")
+				} else if isStopOnly {
+					Button(actionTitle, action: onApply)
+						.controlSize(.small)
+						.buttonStyle(.borderedProminent)
+						.tint(UI.danger)
 				} else {
 					Button(actionTitle, action: onApply)
 						.controlSize(.small)
@@ -915,7 +954,7 @@ private struct ApplySelectionBar: View {
 		.padding(.vertical, 8)
 		.background(
 			RoundedRectangle(cornerRadius: UI.cardRadius, style: .continuous)
-				.fill(overBudget ? UI.danger.opacity(0.13) : (tightBudget ? UI.warn.opacity(0.10) : Color.accentColor.opacity(0.09)))
+				.fill(overBudget ? UI.danger.opacity(0.13) : (isStopOnly ? UI.danger.opacity(0.08) : (tightBudget ? UI.warn.opacity(0.10) : Color.accentColor.opacity(0.09))))
 				.overlay(
 					RoundedRectangle(cornerRadius: UI.cardRadius, style: .continuous)
 						.stroke(overBudget ? UI.danger.opacity(0.45) : Color.clear, lineWidth: 1)

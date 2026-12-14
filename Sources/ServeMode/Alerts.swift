@@ -21,7 +21,7 @@ enum Alerts {
 		let alert = NSAlert()
 		alert.alertStyle = .warning
 		alert.messageText = "Quit all non-essential apps?"
-		alert.informativeText = "Quits open GUI apps (keeping Finder, BetterDisplay, Cua Driver, Orca, Ghostty, Serve Mode and running LLM servers) and purges file cache. Apps still open after 30 s are force-quit.\n\nReopen Apps brings them back."
+		alert.informativeText = "Quits open GUI apps (keeping Finder, BetterDisplay, Cua Driver, Orca, Ghostty, OpenBot, Serve Mode and running LLM servers) and purges file cache. Apps still open after 30 s are force-quit.\n\nReopen Apps brings them back."
 		alert.addButton(withTitle: "Quit Apps")
 		alert.addButton(withTitle: "Cancel")
 		return alert.runModal() == .alertFirstButtonReturn

@@ -75,7 +75,7 @@ struct ModelsView: View {
 		guard let status = controller.status else { return [] }
 		var out: [ModelCatalogEntry] = []
 		for eng in visibleEngines {
-			let sel = Set(controller.selectedModels[eng] ?? status.selectedModels(for: eng))
+			let sel = Set(controller.selectedModels[eng] ?? controller.baselineModels(for: eng, in: status))
 			let live = Set(status.isAnswering(eng) ? status.models(for: eng) : [])
 			for m in status.availableModels(for: eng) {
 				out.append(ModelCatalogEntry(
@@ -233,9 +233,10 @@ struct ModelsView: View {
 			Spacer(minLength: 10)
 
 			if controller.hasPendingRunnerChanges {
+				let plan = controller.pendingChangePlan
 				let est = controller.estimatedSelectedGiB
 				let limit = controller.effectiveMetalGiB
-				let overBudget = !controller.selectedEngines.isEmpty && est > limit
+				let overBudget = !plan.isStopOnly && !plan.target.isEmpty && est > limit
 
 				if overBudget {
 					Text("Est. ~\(Int(est.rounded())) / \(Int(limit.rounded())) GB")
@@ -249,13 +250,14 @@ struct ModelsView: View {
 					.buttonStyle(.bordered)
 					.disabled(controller.busy != nil)
 
-				Button("Apply Changes") { controller.applySelection() }
+				Button(plan.actionTitle) { controller.applySelection() }
 					.controlSize(.small)
 					.buttonStyle(.borderedProminent)
+					.tint(plan.isStopOnly ? UI.danger : nil)
 					.disabled(controller.busy != nil || overBudget)
 					.help(overBudget
 						? "Estimated ~\(Int(est.rounded())) GB exceeds the \(Int(limit.rounded())) GB Metal limit. Unselect a model or engine."
-						: "Restart affected running engines with your updated model selection")
+						: (plan.isStopOnly ? plan.stopSummary : "Apply runner and model changes"))
 			} else if let busy = controller.busy {
 				HStack(spacing: 5) {
 					ProgressView().controlSize(.mini)

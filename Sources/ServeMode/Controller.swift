@@ -1,6 +1,48 @@
 // App state and actions, shared by the popover and the Memory & Processes window.
 import AppKit
 import Combine
+struct RunnerChangePlan: Equatable {
+	let target: [EngineID]
+	let toStart: [EngineID]
+	let toStop: [EngineID]
+	let toReload: [EngineID]
+
+	var isEmpty: Bool { toStart.isEmpty && toStop.isEmpty && toReload.isEmpty }
+	var isStopOnly: Bool { toStart.isEmpty && toReload.isEmpty && !toStop.isEmpty }
+	var isStoppingAll: Bool { isStopOnly && target.isEmpty }
+
+	var actionTitle: String {
+		if isStoppingAll {
+			return toStop.count == 1 ? "Stop \(toStop[0].displayName)" : "Stop All"
+		}
+		if isStopOnly {
+			return toStop.count == 1 ? "Stop \(toStop[0].displayName)" : "Stop \(toStop.count) Engines"
+		}
+		if toStop.isEmpty && toReload.isEmpty {
+			if toStart.count == 1 { return "Start \(toStart[0].displayName)" }
+			return target.count == toStart.count ? "Co-serve \(toStart.count)" : "Start \(toStart.count) Engines"
+		}
+		if toStart.isEmpty && toStop.isEmpty {
+			if toReload.count == 1 { return "Reload \(toReload[0].displayName)" }
+			return "Reload \(toReload.count) Engines"
+		}
+		if !toStart.isEmpty && !toStop.isEmpty && toReload.isEmpty && toStart.count == 1 && target.count == 1 {
+			return "Switch to \(toStart[0].displayName)"
+		}
+		return "Apply Changes"
+	}
+
+	var stopSummary: String {
+		if isStoppingAll {
+			return toStop.count == 1 ? "Stops \(toStop[0].displayName)" : "Stops all running engines"
+		}
+		let names = toStop.map(\.displayName).joined(separator: ", ")
+		if target.count == 1 {
+			return "Stops \(names) · \(target[0].displayName) stays running"
+		}
+		return "Stops \(names) · \(target.count) stay running"
+	}
+}
 
 @MainActor
 final class Controller: ObservableObject {
@@ -15,8 +57,8 @@ final class Controller: ObservableObject {
 	@Published var autoUpdateEnabled = true
 	/// Engines currently transitioning so rows & header show live spinners until ready/stopped.
 	@Published private(set) var startingEngines: Set<EngineID> = []
+	@Published private(set) var reloadingEngines: Set<EngineID> = []
 	@Published private(set) var stoppingEngines: Set<EngineID> = []
-	/// Engine catalog & live installer state (shared by the popover onboarding and Engines window).
 	@Published private(set) var engineCatalog: EngineCatalog?
 	@Published private(set) var loadingCatalog = false
 	@Published private(set) var checkingEngineUpdates = false
@@ -33,12 +75,16 @@ final class Controller: ObservableObject {
 	private var lastNotifiedUpdateVersion: String?
 	private var transitionTimer: Timer?
 	private var transitionDeadline: Date?
-
+	private var reloadingTargetModels: [EngineID: Set<String>] = [:]
+	private var reloadingAwaitingBounce: [EngineID: Date] = [:]
 	// Multi-select engine & model draft state (never clobbered by 10 s background polls while dirty).
 	@Published private(set) var selectedEngines: Set<EngineID> = []
 	@Published private(set) var selectionDirty = false
 	@Published private(set) var selectedModels: [EngineID: [String]] = [:]
-	@Published private(set) var modelsDirty = false
+	/// Running engines with active in-memory model edits not yet written to disk or applied.
+	private var draftModelEngines: Set<EngineID> = []
+	/// Pre-trim multi-model drafts so toggling Multi-model OFF then back ON restores the previous selection.
+	private var preSingleModelDraft: [EngineID: [String]] = [:]
 	/// Supported engines with multi-model serving toggled on (OFF by default; persisted per engine).
 	@Published private(set) var multiModelEngines: Set<EngineID> = {
 		let raw = UserDefaults.standard.stringArray(forKey: "ServeModeMultiModelEngines") ?? []
@@ -50,7 +96,6 @@ final class Controller: ObservableObject {
 	private var modelSaveInFlight: Set<EngineID> = []
 	private var modelSaveQueued: [EngineID: [String]] = [:]
 	private var lastModelMutationAt: [EngineID: Date] = [:]
-
 	// Metal limit draft state (explicit Apply / Auto; zero snap-back on poll).
 	@Published private(set) var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
 	@Published private(set) var metalDraftDirty = false
@@ -78,14 +123,41 @@ final class Controller: ObservableObject {
 	}
 
 	var isTransitioning: Bool {
-		!startingEngines.isEmpty || !stoppingEngines.isEmpty
+		!startingEngines.isEmpty || !reloadingEngines.isEmpty || !stoppingEngines.isEmpty
+	}
+
+	/// Canonical live/committed models for `engine` (Darkbloom uses live loaded models when running).
+	func baselineModels(for engine: EngineID, in status: Status) -> [String] {
+		if engine == .darkbloom, status.darkbloom_running, !status.darkbloom_loaded_models.isEmpty {
+			return status.darkbloom_loaded_models
+		}
+		return status.selectedModels(for: engine)
+	}
+
+	/// True only when a running engine's draft model set actually differs from what it is serving.
+	func hasPendingModelChange(for engine: EngineID) -> Bool {
+		guard let status, status.isRunning(engine) else { return false }
+		guard let draft = selectedModels[engine] else { return false }
+		let baseline = baselineModels(for: engine, in: status)
+		return Set(draft) != Set(baseline)
+	}
+
+	var pendingChangePlan: RunnerChangePlan {
+		guard let status else {
+			return RunnerChangePlan(target: [], toStart: [], toStop: [], toReload: [])
+		}
+		let running = status.runningEngines
+		let target = EngineID.allCases.filter { selectedEngines.contains($0) }
+		let toStart = target.filter { !running.contains($0) }
+		let toStop = EngineID.allCases.filter { running.contains($0) && !selectedEngines.contains($0) }
+		let toReload = target.filter { running.contains($0) && hasPendingModelChange(for: $0) }
+		return RunnerChangePlan(target: target, toStart: toStart, toStop: toStop, toReload: toReload)
 	}
 
 	var hasPendingRunnerChanges: Bool {
-		guard let status, !isTransitioning else { return false }
-		return selectedEngines != status.runningEngines || modelsDirty
+		guard status != nil, !isTransitioning else { return false }
+		return !pendingChangePlan.isEmpty
 	}
-
 	var estimatedSelectedGiB: Double {
 		guard let status else { return 0 }
 		return status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
@@ -122,25 +194,24 @@ final class Controller: ObservableObject {
 			keepAppsOnApply = est < 185
 		}
 		updateTransitionState(from: status)
-		if !modelsDirty {
-			var map = selectedModels
-			var multi = multiModelEngines
-			for eng in EngineID.allCases {
-				// Never clobber an engine whose model selection was mutated after this poll began
-				// or still has a write in flight / queued.
-				if modelSaveInFlight.contains(eng) || modelSaveQueued[eng] != nil { continue }
-				if let mutatedAt = lastModelMutationAt[eng], fetchedAt <= mutatedAt { continue }
-				let sel = status.selectedModels(for: eng)
-				map[eng] = sel
-				// Preserve existing multi-model setups automatically (e.g., Darkbloom serving 2 models).
-				if eng.supportsMultiModel && sel.count > 1 {
-					multi.insert(eng)
-				}
+		var map = selectedModels
+		var multi = multiModelEngines
+		for eng in EngineID.allCases {
+			// Never clobber an engine with an active draft, in-flight write, or active start/reload transition.
+			if draftModelEngines.contains(eng) { continue }
+			if startingEngines.contains(eng) || reloadingEngines.contains(eng) { continue }
+			if modelSaveInFlight.contains(eng) || modelSaveQueued[eng] != nil { continue }
+			if let mutatedAt = lastModelMutationAt[eng], fetchedAt <= mutatedAt { continue }
+			let sel = baselineModels(for: eng, in: status)
+			map[eng] = sel
+			// Preserve existing multi-model setups automatically (e.g., Darkbloom serving 2+ models).
+			if eng.supportsMultiModel && sel.count > 1 {
+				multi.insert(eng)
 			}
-			selectedModels = map
-			if multi != multiModelEngines {
-				multiModelEngines = multi
-			}
+		}
+		selectedModels = map
+		if multi != multiModelEngines {
+			multiModelEngines = multi
 		}
 	}
 
@@ -162,15 +233,20 @@ final class Controller: ObservableObject {
 			selectedEngines.remove(engine)
 		} else {
 			selectedEngines.insert(engine)
-			// If the user previously unchecked all models on this engine, re-enable its default model(s).
+			// If the user previously unchecked all models on this engine, restore its live/default model(s).
 			if (selectedModels[engine] ?? []).isEmpty, let s = status {
-				let defaults = s.selectedModels(for: engine).isEmpty
+				let base = baselineModels(for: engine, in: s)
+				let defaults = base.isEmpty
 					? s.availableModels(for: engine).prefix(1).map(\.id)
-					: s.selectedModels(for: engine)
+					: base
 				if !defaults.isEmpty {
 					selectedModels[engine] = defaults
 					lastModelMutationAt[engine] = Date()
-					enqueueModelSave(engine: engine, models: defaults)
+					if s.isRunning(engine) {
+						updateDraftModelTracking(for: engine, models: defaults)
+					} else {
+						enqueueModelSave(engine: engine, models: defaults)
+					}
 				}
 			}
 		}
@@ -188,30 +264,61 @@ final class Controller: ObservableObject {
 	func isMultiModelActive(for engine: EngineID) -> Bool {
 		guard engine.supportsMultiModel else { return false }
 		if multiModelEngines.contains(engine) { return true }
-		let count = (selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []).count
+		let fallback = status.map { baselineModels(for: engine, in: $0) } ?? []
+		let count = (selectedModels[engine] ?? fallback).count
 		return count > 1
 	}
 
 	func setMultiModel(_ enabled: Bool, for engine: EngineID) {
 		guard engine.supportsMultiModel else { return }
+		let isRunning = status?.isRunning(engine) == true
 		if enabled {
 			multiModelEngines.insert(engine)
+			// Restore the pre-trim multi-model selection if the user toggled OFF then right back ON.
+			if let restored = preSingleModelDraft.removeValue(forKey: engine), restored.count > 1 {
+				selectedModels[engine] = restored
+				lastModelMutationAt[engine] = Date()
+				if isRunning {
+					updateDraftModelTracking(for: engine, models: restored)
+				} else {
+					enqueueModelSave(engine: engine, models: restored)
+				}
+			}
 		} else {
 			multiModelEngines.remove(engine)
 			// Switching back to single-model mode trims any multi-selection down to its primary model.
-			let current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
+			let fallback = status.map { baselineModels(for: engine, in: $0) } ?? []
+			let current = selectedModels[engine] ?? fallback
 			if current.count > 1, let first = current.first {
+				preSingleModelDraft[engine] = current
 				let trimmed = [first]
 				selectedModels[engine] = trimmed
 				lastModelMutationAt[engine] = Date()
-				enqueueModelSave(engine: engine, models: trimmed)
-				if status?.isRunning(engine) == true {
-					modelsDirty = true
+				if isRunning {
+					updateDraftModelTracking(for: engine, models: trimmed)
+				} else {
+					enqueueModelSave(engine: engine, models: trimmed)
 				}
 			}
 		}
-		persistMultiModelEngines()
+		// Persist toggle preference immediately unless a running engine now has an unapplied model trim.
+		if !isRunning || !hasPendingModelChange(for: engine) {
+			persistMultiModelEngines()
+		}
 		onDraftChange()
+	}
+
+	private func updateDraftModelTracking(for engine: EngineID, models: [String]) {
+		guard let status, status.isRunning(engine) else {
+			draftModelEngines.remove(engine)
+			return
+		}
+		let baseline = baselineModels(for: engine, in: status)
+		if Set(models) == Set(baseline) {
+			draftModelEngines.remove(engine)
+		} else {
+			draftModelEngines.insert(engine)
+		}
 	}
 
 	private func persistMultiModelEngines() {
@@ -219,10 +326,21 @@ final class Controller: ObservableObject {
 		UserDefaults.standard.set(ids, forKey: "ServeModeMultiModelEngines")
 	}
 
+	private func restorePersistedMultiModelEngines(for status: Status) {
+		let raw = UserDefaults.standard.stringArray(forKey: "ServeModeMultiModelEngines") ?? []
+		var multi = Set(raw.compactMap(EngineID.init(rawValue:)).filter(\.supportsMultiModel))
+		for eng in EngineID.allCases where eng.supportsMultiModel {
+			if baselineModels(for: eng, in: status).count > 1 {
+				multi.insert(eng)
+			}
+		}
+		multiModelEngines = multi
+	}
+
 	/// Projects total RAM footprint if `modelID` were added to `engine` (respects active co-serve set).
 	func projectedBudgetIfAdding(_ modelID: String, to engine: EngineID) -> Double {
 		guard let status else { return 0 }
-		var current = selectedModels[engine] ?? status.selectedModels(for: engine)
+		var current = selectedModels[engine] ?? baselineModels(for: engine, in: status)
 		if !current.contains(modelID) {
 			current.append(modelID)
 		}
@@ -236,18 +354,24 @@ final class Controller: ObservableObject {
 	/// Single-model radio swaps are never blocked here because they replace the previous model.
 	func canAddModel(_ modelID: String, to engine: EngineID) -> Bool {
 		guard isMultiModelActive(for: engine) else { return true }
-		let current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
+		let fallback = status.map { baselineModels(for: engine, in: $0) } ?? []
+		let current = selectedModels[engine] ?? fallback
 		if current.contains(modelID) { return true }
 		return projectedBudgetIfAdding(modelID, to: engine) <= effectiveMetalGiB
 	}
 
 	func toggleModel(_ modelID: String, for engine: EngineID) {
-		var current = selectedModels[engine] ?? status?.selectedModels(for: engine) ?? []
+		let fallback = status.map { baselineModels(for: engine, in: $0) } ?? []
+		var current = selectedModels[engine] ?? fallback
+		let wasEmpty = current.isEmpty
+		let isRunning = status?.isRunning(engine) == true
+		preSingleModelDraft.removeValue(forKey: engine)
+
 		if isMultiModelActive(for: engine) {
 			// Keep multi-model active even while unchecking down from 2 -> 1 to pick another model.
 			if !multiModelEngines.contains(engine) {
 				multiModelEngines.insert(engine)
-				persistMultiModelEngines()
+				if !isRunning { persistMultiModelEngines() }
 			}
 			if let idx = current.firstIndex(of: modelID) {
 				current.remove(at: idx)
@@ -256,29 +380,37 @@ final class Controller: ObservableObject {
 				current.append(modelID)
 			}
 		} else {
+			// Clicking the already-selected single model is a true no-op.
+			if current == [modelID] {
+				updateDraftModelTracking(for: engine, models: current)
+				onDraftChange()
+				return
+			}
 			current = [modelID]
 		}
 		selectedModels[engine] = current
 		lastModelMutationAt[engine] = Date()
 
-		// If all models were unchecked on a multi-model engine, unselect that engine too.
+		// If all models were unchecked on a multi-model engine, unselect that engine too;
+		// if the user re-checks a model on that running engine before applying, re-select it.
 		if current.isEmpty && selectedEngines.contains(engine) {
 			selectedEngines.remove(engine)
 			selectionDirty = (selectedEngines != (status?.runningEngines ?? []))
+		} else if wasEmpty && !current.isEmpty && isRunning && !selectedEngines.contains(engine) {
+			selectedEngines.insert(engine)
+			selectionDirty = (selectedEngines != (status?.runningEngines ?? []))
 		}
 
-		// Serialize writes per engine so rapid multi-clicks never race on selected-models.json
-		// and background `status` polls can never revert an in-flight checkbox click.
-		if !current.isEmpty {
+		if isRunning {
+			// Keep running-engine edits purely in draft until Apply so Cancel & re-selecting
+			// the exact same models never leave stale disk writes or ghost Start buttons.
+			updateDraftModelTracking(for: engine, models: current)
+		} else if !current.isEmpty {
+			// Stopped engine: persist default model preference immediately.
 			enqueueModelSave(engine: engine, models: current)
-		}
-
-		if status?.isRunning(engine) == true {
-			modelsDirty = true
 		}
 		onDraftChange()
 	}
-
 	private func enqueueModelSave(engine: EngineID, models: [String]) {
 		let gen = (modelSaveGeneration[engine] ?? 0) + 1
 		modelSaveGeneration[engine] = gen
@@ -310,23 +442,67 @@ final class Controller: ObservableObject {
 
 	func resetSelection() {
 		selectionDirty = false
-		modelsDirty = false
-		if let s = status { syncFromStatus(s, fetchedAt: Date()) }
+		draftModelEngines = []
+		preSingleModelDraft = [:]
+		if let s = status {
+			selectedEngines = s.runningEngines
+			restorePersistedMultiModelEngines(for: s)
+			for eng in EngineID.allCases where s.isRunning(eng) {
+				selectedModels[eng] = baselineModels(for: eng, in: s)
+				lastModelMutationAt.removeValue(forKey: eng)
+			}
+			let est = s.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
+			keepAppsOnApply = est < 185
+		}
 		onChange()
 	}
 
+	private func persistModelsSequentially(_ items: [(EngineID, [String])], done: @escaping @MainActor () -> Void) {
+		guard let first = items.first else { done(); return }
+		let rest = Array(items.dropFirst())
+		let (eng, models) = first
+		modelSaveInFlight.insert(eng)
+		ServeModeScript.setModels(engine: eng, models: models) { [weak self] _ in
+			guard let self else { return }
+			self.lastModelMutationAt[eng] = Date()
+			self.modelSaveInFlight.remove(eng)
+			self.persistModelsSequentially(rest, done: done)
+		}
+	}
+
 	func applySelection() {
-		let targets = EngineID.allCases.filter { selectedEngines.contains($0) }
-		if targets.isEmpty {
+		let plan = pendingChangePlan
+		guard !plan.isEmpty else { return }
+
+		if plan.target.isEmpty {
 			selectionDirty = false
-			modelsDirty = false
+			draftModelEngines = []
+			preSingleModelDraft = [:]
 			stopServers()
 			return
 		}
+		if plan.isStopOnly {
+			selectionDirty = false
+			draftModelEngines = []
+			preSingleModelDraft = [:]
+			stopEngines(plan.toStop)
+			return
+		}
+
+		let targets = plan.target
 		let targetSet = Set(targets)
+		let reloadSet = Set(plan.toReload)
 		let csv = targets.map(\.rawValue).joined(separator: ",")
+		let reloadCSV = plan.toReload.map(\.rawValue).joined(separator: ",")
 		let label = targets.map(\.displayName).joined(separator: " + ")
 		let keepApps = keepAppsOnApply
+
+		// Snapshot any pending running-engine model edits to persist right before `serve` runs.
+		let modelsToSave: [(EngineID, [String])] = targets.compactMap { eng in
+			guard let chosen = selectedModels[eng], !chosen.isEmpty else { return nil }
+			guard reloadSet.contains(eng) || draftModelEngines.contains(eng) else { return nil }
+			return (eng, chosen)
+		}
 
 		setBusy("Checking jobs…")
 		ServeModeScript.status { fresh, _ in
@@ -342,31 +518,70 @@ final class Controller: ObservableObject {
 			if keepApps {
 				args.append("--keep-apps")
 			}
+			if !reloadCSV.isEmpty {
+				args.append(contentsOf: ["--reload", reloadCSV])
+			}
 			self.selectionDirty = false
-			self.modelsDirty = false
+			self.draftModelEngines = []
+			self.preSingleModelDraft = [:]
+			self.persistMultiModelEngines()
 
-			let toStart = targetSet.filter { current?.isAnswering($0) != true }
+			let toStart = targetSet.filter { current?.isAnswering($0) != true && !reloadSet.contains($0) }
+			let toReload = targetSet.intersection(reloadSet)
 			let toStop = (current?.runningEngines ?? []).subtracting(targetSet)
-			self.beginTransition(starting: toStart.isEmpty ? targetSet : toStart, stopping: toStop)
+			var reloadTargets: [EngineID: Set<String>] = [:]
+			for (eng, models) in modelsToSave where toReload.contains(eng) {
+				reloadTargets[eng] = Set(models)
+			}
+			self.beginTransition(
+				starting: toStart,
+				reloading: toReload,
+				stopping: toStop,
+				reloadTargetModels: reloadTargets
+			)
 
-			ServeModeScript.run(args) { result in
-				if result.status != 0 {
-					self.endTransition()
-					Alerts.showFailure("serve-mode \(csv) failed", result)
+			self.persistModelsSequentially(modelsToSave) {
+				ServeModeScript.run(args) { result in
+					if result.status != 0 {
+						self.endTransition()
+						Alerts.showFailure("serve-mode \(csv) failed", result)
+					}
+					self.refresh()
 				}
-				self.refresh()
 			}
 		}
 	}
 
-	private func beginTransition(starting: Set<EngineID>, stopping: Set<EngineID>, timeoutSecs: TimeInterval = 150) {
-		startingEngines = starting
-		stoppingEngines = stopping
-		if !starting.isEmpty {
-			busy = starting.count == 1 ? "Starting \(starting.first!.displayName)…" : "Starting \(starting.count) engines…"
-		} else if !stopping.isEmpty {
-			busy = "Stopping servers…"
+	private func transitionBusyLabel() -> String? {
+		if !startingEngines.isEmpty {
+			return startingEngines.count == 1 ? "Starting \(startingEngines.first!.displayName)…" : "Starting \(startingEngines.count) engines…"
 		}
+		if !reloadingEngines.isEmpty {
+			return reloadingEngines.count == 1 ? "Reloading \(reloadingEngines.first!.displayName)…" : "Reloading \(reloadingEngines.count) engines…"
+		}
+		if !stoppingEngines.isEmpty {
+			return stoppingEngines.count == 1 ? "Stopping \(stoppingEngines.first!.displayName)…" : "Stopping \(stoppingEngines.count) engines…"
+		}
+		return nil
+	}
+
+	private func beginTransition(
+		starting: Set<EngineID>,
+		reloading: Set<EngineID> = [],
+		stopping: Set<EngineID>,
+		reloadTargetModels: [EngineID: Set<String>] = [:],
+		timeoutSecs: TimeInterval = 150
+	) {
+		startingEngines = starting
+		reloadingEngines = reloading
+		stoppingEngines = stopping
+		reloadingTargetModels = reloadTargetModels
+		reloadingAwaitingBounce = [:]
+		let graceUntil = Date().addingTimeInterval(4)
+		for eng in reloading where eng != .darkbloom {
+			reloadingAwaitingBounce[eng] = graceUntil
+		}
+		busy = transitionBusyLabel()
 		transitionDeadline = Date().addingTimeInterval(timeoutSecs)
 		transitionTimer?.invalidate()
 		let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -380,25 +595,41 @@ final class Controller: ObservableObject {
 	private func updateTransitionState(from status: Status) {
 		guard isTransitioning else { return }
 		startingEngines = startingEngines.filter { !status.isAnswering($0) }
+		let now = Date()
+		reloadingEngines = reloadingEngines.filter { eng in
+			if eng == .darkbloom, let want = reloadingTargetModels[.darkbloom], !want.isEmpty {
+				return !(status.darkbloom_running && Set(status.darkbloom_loaded_models) == want)
+			}
+			if let graceUntil = reloadingAwaitingBounce[eng] {
+				if !status.isAnswering(eng) {
+					reloadingAwaitingBounce.removeValue(forKey: eng)
+					return true
+				}
+				if now < graceUntil {
+					return true
+				}
+				reloadingAwaitingBounce.removeValue(forKey: eng)
+			}
+			return !status.isAnswering(eng)
+		}
 		stoppingEngines = stoppingEngines.filter { status.isRunning($0) }
-		if startingEngines.isEmpty && stoppingEngines.isEmpty {
+		if startingEngines.isEmpty && reloadingEngines.isEmpty && stoppingEngines.isEmpty {
 			endTransition()
 			return
 		}
-		if let deadline = transitionDeadline, Date() >= deadline {
+		if let deadline = transitionDeadline, now >= deadline {
 			endTransition()
 			return
 		}
-		if !startingEngines.isEmpty {
-			busy = startingEngines.count == 1 ? "Starting \(startingEngines.first!.displayName)…" : "Starting \(startingEngines.count) engines…"
-		} else if !stoppingEngines.isEmpty {
-			busy = "Stopping servers…"
-		}
+		busy = transitionBusyLabel()
 	}
 
 	private func endTransition() {
 		startingEngines = []
+		reloadingEngines = []
 		stoppingEngines = []
+		reloadingTargetModels = [:]
+		reloadingAwaitingBounce = [:]
 		transitionDeadline = nil
 		transitionTimer?.invalidate()
 		transitionTimer = nil
@@ -425,7 +656,7 @@ final class Controller: ObservableObject {
 		onDraftChange()
 	}
 
-	/// Resets any unsaved slider drags and unapplied engine toggles when the tray popover closes.
+	/// Resets any unsaved slider drags and unapplied engine/model drafts when the tray popover closes.
 	func discardUnsavedDrafts() {
 		var changed = false
 		if metalDraftDirty {
@@ -433,9 +664,20 @@ final class Controller: ObservableObject {
 			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
 			changed = true
 		}
-		if selectionDirty && !isTransitioning {
+		if (selectionDirty || !draftModelEngines.isEmpty || !preSingleModelDraft.isEmpty) && !isTransitioning {
 			selectionDirty = false
-			if let s = status { selectedEngines = s.runningEngines }
+			draftModelEngines = []
+			preSingleModelDraft = [:]
+			if let s = status {
+				selectedEngines = s.runningEngines
+				restorePersistedMultiModelEngines(for: s)
+				for eng in EngineID.allCases where s.isRunning(eng) {
+					selectedModels[eng] = baselineModels(for: eng, in: s)
+					lastModelMutationAt.removeValue(forKey: eng)
+				}
+				let est = s.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
+				keepAppsOnApply = est < 185
+			}
 			changed = true
 		}
 		if changed { onDraftChange() }
@@ -507,7 +749,32 @@ final class Controller: ObservableObject {
 		onFlash("Copied :\(port)/v1")
 	}
 
+	func stopEngines(_ engines: [EngineID], done: (() -> Void)? = nil) {
+		let list = EngineID.allCases.filter { engines.contains($0) }
+		guard !list.isEmpty else { done?(); return }
+		let stopSet = Set(list)
+		let csv = list.map(\.rawValue).joined(separator: ",")
+		let label = list.count == 1 ? list[0].displayName : "\(list.count) engines"
+		selectionDirty = false
+		selectedEngines.subtract(stopSet)
+		draftModelEngines.subtract(stopSet)
+		for eng in list { preSingleModelDraft.removeValue(forKey: eng) }
+		beginTransition(starting: [], stopping: stopSet, timeoutSecs: 45)
+		ServeModeScript.run(["stop-engine", csv]) { result in
+			if result.status != 0 {
+				self.endTransition()
+				Alerts.showFailure("Stop \(label) failed", result)
+			}
+			self.refresh()
+			done?()
+		}
+	}
+
 	func stopEngine(_ engine: String, done: (() -> Void)? = nil) {
+		if let id = EngineID(rawValue: engine) {
+			stopEngines([id], done: done)
+			return
+		}
 		setBusy("Stopping \(engine)…")
 		ServeModeScript.run(["stop-engine", engine]) { result in
 			self.setBusy(nil)

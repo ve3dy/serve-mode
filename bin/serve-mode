@@ -16,7 +16,7 @@
 #   serve-mode restore [--force]  on boot, restore saved Metal limit and selected engine(s) in background/tray
 #   serve-mode off         reopen the apps and services that serve mode closed; serving continues
 #   serve-mode stop        stop all LLM servers and purge file cache (free GPU/RAM for ComfyUI without quitting apps)
-#   serve-mode stop-engine <engine>   stop a single LLM engine without touching others
+#   serve-mode stop-engine <e1[,e2,...]>   stop one or more LLM engines without touching others
 #   serve-mode quit-apps   quit non-essential apps and purge cache without stopping running servers
 #   serve-mode quit-app <bundle-id> [--force]   quit one app (recorded for `off` / Reopen Apps)
 #   serve-mode kill-pid <pid> [--force]         stop one user process (SIGTERM, or SIGKILL with --force)
@@ -244,11 +244,11 @@ PY
 	SPLASH_URL="http://127.0.0.1:${SPLASH_PORT}/v1/models"
 }
 # Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
-# display firmware before); Cua Driver lets agents drive the Mac; Orca and Ghostty keep their terminals
-# and agent sessions running (force-quitting a terminal kills every job in it, and one is often the
-# terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
+# display firmware before); Cua Driver lets agents drive the Mac; Orca, Ghostty, and OpenBot keep
+# terminals and agent sessions running (force-quitting a terminal kills every job in it, and one is
+# often the terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
 KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.mitchellh.ghostty
-           com.veedy.serve-mode-tray)
+           app.openbot.desktop com.veedy.serve-mode-tray)
 KILL_DAEMONS=(
 	mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd
 	homed homeenergyd corespotlightd amsengagementd TGOnDeviceInferenceProviderService
@@ -414,7 +414,7 @@ heavy_jobs() {
 	bundles=(${bundles:#})
 	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
 		while read -r pid rss args; do
-			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/splash/*/libexec/*|*splash\ serve-native*|*splash\ serve*|*splash-omlx*|*splash-watchdog*|*/Splash.app/*|*/Orca.app/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
+			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/splash/*/libexec/*|*splash\ serve-native*|*splash\ serve*|*splash-omlx*|*splash-watchdog*|*/Splash.app/*|*/Orca.app/*|*/OpenBot.app/*|*/Application\ Support/OpenBot/provider-runtimes/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
 			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
 			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
 		done
@@ -1679,13 +1679,31 @@ parse_engines() {
 	print -l -- $out
 }
 
+# True when an engine is already serving with its current config/models (no restart needed).
+engine_ready() {
+	case $1 in
+		darkbloom) darkbloom_running && darkbloom_models_match ;;
+		omlx) omlx_answering && { [[ ${OMLX_HEADLESS:-1} != 0 || ! -d /Applications/oMLX.app ]] || is_running "$OMLX_APP"; } ;;
+		splash) splash_answering && { [[ ${SPLASH_USE_APP:-0} != 1 && ${SPLASH_HEADLESS:-1} != 0 ]] || is_running "$SPLASH_APP"; } ;;
+		sushi) sushi_answering ;;
+		tensorfold) tensorfold_answering ;;
+		mlx) mlx_serve_answering ;;
+		*) return 1 ;;
+	esac
+}
+
 # Start any combination of engines cleanly (stops unselected engines, frees RAM, starts Darkbloom
 # first when co-serving so its startup free-memory preload check sees full headroom).
 apply_engines() {
-	local mode_csv=$1 is_restore=${2:-0}
+	local mode_csv=$1 is_restore=${2:-0} reload_csv=${3:-}
 	local engines=(${(f)"$(parse_engines "$mode_csv")"})
 	engines=(${engines:#})
 	(( ${#engines} > 0 )) || { log "no valid engines in '$mode_csv'"; return 1; }
+	local reloads=()
+	if [[ -n $reload_csv ]]; then
+		reloads=(${(f)"$(parse_engines "$reload_csv" 2>/dev/null)"})
+		reloads=(${reloads:#})
+	fi
 	local is_multi=$(( ${#engines} > 1 ))
 	local all=(darkbloom omlx splash sushi tensorfold mlx) e keep_apps_args=()
 
@@ -1696,6 +1714,25 @@ apply_engines() {
 		fi
 	done
 
+	# Explicitly reloaded non-Darkbloom engines stop before restart (Darkbloom uses `darkbloom switch`).
+	for e in $reloads; do
+		if (( ${engines[(Ie)$e]} )) && [[ $e != darkbloom ]]; then
+			stop_$e
+		fi
+	done
+
+	# If every remaining selected engine is already running and ready, never quit apps or restart anything.
+	local need_start=0
+	for e in $engines; do
+		if (( ${reloads[(Ie)$e]} )) || ! engine_ready "$e"; then
+			need_start=1
+			break
+		fi
+	done
+	if (( ! need_start )); then
+		reclaim_for_restore
+		return 0
+	fi
 	# Build keep-apps list for selected GUI apps
 	(( ${engines[(Ie)darkbloom]} )) && keep_apps_args+=($DARKBLOOM_APP)
 	(( ${engines[(Ie)omlx]} )) && keep_apps_args+=($OMLX_APP)
@@ -1751,7 +1788,7 @@ serve() {
 	[[ -n $boot_id ]] && print -r -- "$boot_id" > "$BOOT_RESTORED_FILE"
 	log "serve-mode $canonical: before: $(mem_in_use)"
 	[[ ${STOP_JOBS:-} == --stop-jobs ]] && stop_jobs
-	apply_engines "$canonical" 0
+	apply_engines "$canonical" 0 "${RELOAD_ENGINES:-}"
 	log "serve-mode $canonical: after: $(mem_in_use)"
 }
 
@@ -1816,20 +1853,43 @@ show_status() {
 }
 
 stop_single_engine() {
-	local eng=$1
+	local raw=$1
+	local targets=(${(f)"$(parse_engines "$raw")"})
+	targets=(${targets:#})
+	if (( ${#targets} == 0 )); then
+		print -u2 "unknown engine: $raw"
+		return 2
+	fi
+	local csv="${(j:,:)targets}" e
 	mkdir -p "${LOG:h}"
-	log "serve-mode stop-engine $eng (before: $(mem_in_use))"
-	case $eng in
-		darkbloom) stop_darkbloom ;;
-		mlx) stop_mlx ;;
-		tensorfold) stop_tensorfold ;;
-		sushi) stop_sushi ;;
-		omlx) stop_omlx ;;
-		splash) stop_splash ;;
-		*) print -u2 "unknown engine: $eng"; return 2 ;;
-	esac
+	log "serve-mode stop-engine $csv (before: $(mem_in_use))"
+	for e in $targets; do
+		case $e in
+			darkbloom) stop_darkbloom ;;
+			mlx) stop_mlx ;;
+			tensorfold) stop_tensorfold ;;
+			sushi) stop_sushi ;;
+			omlx) stop_omlx ;;
+			splash) stop_splash ;;
+		esac
+	done
+	# Keep MODE_FILE aligned with the engines that remain active (so boot restore doesn't revive stopped ones).
+	if [[ -s $MODE_FILE ]]; then
+		local saved_raw=$(<"$MODE_FILE")
+		local saved=(${(f)"$(parse_engines "$saved_raw" 2>/dev/null)"})
+		saved=(${saved:#})
+		local kept=()
+		for e in $saved; do
+			(( ${targets[(Ie)$e]} )) || kept+=("$e")
+		done
+		if (( ${#kept} > 0 )); then
+			print -r -- "${(j:,:)kept}" > "$MODE_FILE"
+		else
+			rm -f "$MODE_FILE"
+		fi
+	fi
 	reclaim_for_restore
-	log "serve-mode stop-engine $eng: done (after: $(mem_in_use))"
+	log "serve-mode stop-engine $csv: done (after: $(mem_in_use))"
 }
 
 # Grouped memory snapshot of running GUI apps, LLM engines, heavy jobs and user processes.
@@ -2057,7 +2117,7 @@ for pid, rss_kib, cpu, etime, args in rows:
         args.startswith("/System/") or args.startswith("/usr/libexec/")
         or "local_llm_router.mjs" in args or "ServeMode.app" in args
     )
-    is_agent = bool(re.match(r"^(omp|.*/omp)(\s|$)", args))
+    is_agent = bool(re.match(r"^(omp|.*/omp)(\s|$)", args)) or "/Application Support/OpenBot/provider-runtimes/" in args
     is_heavy = (not is_protected) and (not is_agent) and (rss_gib >= heavy_gib)
     standalone.append({
         "id": f"pid:{pid}",
@@ -3411,7 +3471,7 @@ HEAVY_SKIP_RX = re.compile(
     r"(/darkbloom|/MLX-Serve\.app/|MLXCore|mlx-serve|/TensorFold\.app/|tensorfold-native"
     r"|(^|/)sushi (serve|--serve|run)|(^|/)sushibar|/oMLX\.app/|omlx\.cli|(^|/)omlx-server"
     r"|/splash/[^/\s]+/libexec/|splash serve-native|splash serve|splash-omlx|splash-watchdog"
-    r"|/Splash\.app/|/Orca\.app/|^(?:.*/)?omp(?:\s|$))"
+    r"|/Splash\.app/|/Orca\.app/|/OpenBot\.app/|/Application Support/OpenBot/provider-runtimes/|^(?:.*/)?omp(?:\s|$))"
 )
 
 def has_omlx_ancestor(p):
@@ -3701,7 +3761,7 @@ acquire_engine_lock() {
 	trap release_engine_lock EXIT INT TERM HUP
 }
 
-usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] [--check-updates] [--force] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <engine> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
+usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] [--check-updates] [--force] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <e1[,e2,...]> | off | quit-apps | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json] | clean [--deep]"; exit 2; }
 
 case ${1:-} in
 	serve|darkbloom|mlx|tensorfold|sushi|omlx|splash|dual|*,*)
@@ -3713,10 +3773,17 @@ case ${1:-} in
 		parse_engines "$target_mode" >/dev/null || usage
 		stop_jobs_flag=''
 		keep_apps_flag=0
-		for arg in "$@"; do
-			case $arg in
-				--stop-jobs) stop_jobs_flag=--stop-jobs ;;
-				--keep-apps) keep_apps_flag=1 ;;
+		reload_csv=''
+		while (( $# > 0 )); do
+			case $1 in
+				--stop-jobs) stop_jobs_flag=--stop-jobs; shift ;;
+				--keep-apps) keep_apps_flag=1; shift ;;
+				--reload)
+					[[ -n ${2:-} ]] || usage
+					parse_engines "$2" >/dev/null || usage
+					reload_csv=$2
+					shift 2
+					;;
 				*) usage ;;
 			esac
 		done
@@ -3730,14 +3797,14 @@ case ${1:-} in
 		fi
 		# New session: survives the terminal that started it being quit.
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$SCRIPT_PATH" _serve "$target_mode" "$keep_apps_flag" "$stop_jobs_flag" </dev/null >/dev/null 2>&1 &!
+			"$SCRIPT_PATH" _serve "$target_mode" "$keep_apps_flag" "$stop_jobs_flag" "$reload_csv" </dev/null >/dev/null 2>&1 &!
 		if (( keep_apps_flag )); then
 			print "serve-mode $target_mode: starting $target_mode in the background (keeping apps open); log: $LOG"
 		else
 			print "serve-mode $target_mode: closing apps and starting $target_mode in the background; log: $LOG"
 		fi
 		;;
-	_serve) init_ports; trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; serve ;;
+	_serve) init_ports; trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; RELOAD_ENGINES=${5:-}; serve ;;
 	engines)
 		shift
 		eng_json=0; eng_check=0; eng_force=0
