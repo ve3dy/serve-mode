@@ -19,7 +19,7 @@ SOURCES   := $(wildcard Sources/ServeMode/*.swift)
 
 build: $(BUILD_BIN)
 
-$(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Resources/$(LABEL).plist bin/serve-mode bin/serve-mode-router VERSION Makefile
+$(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Resources/TensorFoldIcon.png Resources/$(LABEL).plist bin/serve-mode bin/serve-mode-router VERSION Makefile
 	rm -rf $(BUILD_APP)
 	mkdir -p $(BUILD_APP)/Contents/MacOS $(BUILD_APP)/Contents/Resources/bin
 	sed 's|@VERSION@|$(VERSION)|g' Resources/Info.plist > $(BUILD_APP)/Contents/Info.plist
