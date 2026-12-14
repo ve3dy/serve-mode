@@ -5,7 +5,12 @@
 # exit with "unrecognized arguments" while serve-mode waits for a dead server.
 set -u
 serve=${TENSORFOLD_SERVE_TEST:-$HOME/Projects/Mac Studio Local LLM/llms/inkling/serve.sh}
-[[ -x $serve ]] || { print "FAIL: serve.sh not executable at $serve"; exit 1; }
+if [[ ! -x $serve ]]; then
+  # serve.sh is a per-Mac launch script, not part of this repo; other checkouts skip this harness.
+  print "SKIP: TensorFold serve.sh not found at $serve (set TENSORFOLD_SERVE_TEST to test one)"
+  exit 0
+fi
+bash -n "$serve" || { print "FAIL: $serve has a syntax error"; exit 1; }
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT

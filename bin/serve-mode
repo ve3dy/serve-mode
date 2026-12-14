@@ -1732,25 +1732,25 @@ start_tensorfold_tray() {
 			quit_single_app "$TENSORFOLD_APP"
 		fi
 		mkdir -p "${TENSORFOLD_LOG:h}"
-		local tf_pid='' elapsed
-		if ! pgrep -u $UID -f 'tensorfold-native.*--port[= ]11235' >/dev/null 2>&1; then
+		local tf_pid='' elapsed start=$SECONDS
+		if ! pgrep -u $UID -f "tensorfold-native.*--port[= ]${TENSORFOLD_PORT}" >/dev/null 2>&1; then
 			log "starting TensorFold server ($TENSORFOLD_SERVE INKLING_MODEL=$tf_model); log: $TENSORFOLD_LOG"
 			INKLING_MODEL="$tf_model" /usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 				"$TENSORFOLD_SERVE" </dev/null >>"$TENSORFOLD_LOG" 2>&1 &!
 			tf_pid=$!
 		else
-			log "TensorFold server already starting on :11235"
+			log "TensorFold server already starting on :${TENSORFOLD_PORT}"
 		fi
-		local deadline=$((SECONDS + 180))
+		local deadline=$((start + 180))
 		while (( SECONDS < deadline )); do
 			if tensorfold_answering; then
-				log "TensorFold answering at $TENSORFOLD_URL (after $((SECONDS - (deadline - 180)))s)"
+				log "TensorFold answering at $TENSORFOLD_URL (after $((SECONDS - start))s)"
 				return 0
 			fi
 			# The serve script exits at once on bad flags, a memory refusal, or a missing model;
 			# don't sit out the whole deadline waiting for a server that is already gone.
 			if [[ -n $tf_pid ]] && ! kill -0 $tf_pid 2>/dev/null; then
-				elapsed=$((SECONDS - (deadline - 180)))
+				elapsed=$((SECONDS - start))
 				log "TensorFold server exited after ${elapsed}s without answering; last log lines:"
 				tail -n 8 "$TENSORFOLD_LOG" 2>/dev/null | while IFS= read -r l; do log "  $l"; done
 				return 1
