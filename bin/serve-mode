@@ -1720,19 +1720,38 @@ start_tensorfold_tray() {
 	fi
 	if [[ -x $TENSORFOLD_SERVE ]]; then
 		local tf_model=$(selected_model_path_for tensorfold)
+		if [[ -z $tf_model || ! -d $tf_model ]]; then
+			log "TensorFold: no model selected or discovered under ~/models; set one with: serve-mode set-models tensorfold <id>"
+			return 1
+		fi
+		mkdir -p "${TENSORFOLD_LOG:h}"
+		local tf_pid='' elapsed
 		if ! pgrep -u $UID -f 'tensorfold-native.*--port[= ]11235' >/dev/null 2>&1; then
-			mkdir -p "${TENSORFOLD_LOG:h}"
-			log "starting TensorFold server ($TENSORFOLD_SERVE${tf_model:+ INKLING_MODEL=$tf_model}); log: $TENSORFOLD_LOG"
-			INKLING_MODEL="${tf_model:-}" /usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+			log "starting TensorFold server ($TENSORFOLD_SERVE INKLING_MODEL=$tf_model); log: $TENSORFOLD_LOG"
+			INKLING_MODEL="$tf_model" /usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 				"$TENSORFOLD_SERVE" </dev/null >>"$TENSORFOLD_LOG" 2>&1 &!
+			tf_pid=$!
 		else
 			log "TensorFold server already starting on :11235"
 		fi
-		local deadline=$((SECONDS + 120))
-		until tensorfold_answering || (( SECONDS >= deadline )); do sleep 2; done
-		tensorfold_answering && log "TensorFold answering at $TENSORFOLD_URL" \
-			|| log "TensorFold not answering at $TENSORFOLD_URL after 120s (see $TENSORFOLD_LOG)"
-		return 0
+		local deadline=$((SECONDS + 180))
+		while (( SECONDS < deadline )); do
+			if tensorfold_answering; then
+				log "TensorFold answering at $TENSORFOLD_URL (after $((SECONDS - (deadline - 180)))s)"
+				return 0
+			fi
+			# The serve script exits at once on bad flags, a memory refusal, or a missing model;
+			# don't sit out the whole deadline waiting for a server that is already gone.
+			if [[ -n $tf_pid ]] && ! kill -0 $tf_pid 2>/dev/null; then
+				elapsed=$((SECONDS - (deadline - 180)))
+				log "TensorFold server exited after ${elapsed}s without answering; last log lines:"
+				tail -n 8 "$TENSORFOLD_LOG" 2>/dev/null | while IFS= read -r l; do log "  $l"; done
+				return 1
+			fi
+			sleep 1
+		done
+		log "TensorFold not answering at $TENSORFOLD_URL after 180s (see $TENSORFOLD_LOG)"
+		return 1
 	fi
 	defaults write $TENSORFOLD_APP NSAppSleepDisabled -bool YES
 	if ! is_running $TENSORFOLD_APP; then
@@ -1852,7 +1871,7 @@ apply_engines() {
 			sushi) start_sushi ;;
 			tensorfold)
 				[[ -x $TENSORFOLD_SERVE ]] && { tensorfold_answering || stop_tensorfold; }
-				start_tensorfold_tray
+				start_tensorfold_tray || log "TensorFold failed to start (see $TENSORFOLD_LOG)"
 				;;
 			mlx) start_mlx_tray ;;
 		esac

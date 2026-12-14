@@ -63,7 +63,9 @@ test:
 	zsh -n bin/serve-mode
 	python3 -m py_compile bin/serve-mode-router
 	bash -n install.sh
+	bash -n "$(HOME)/Projects/Mac Studio Local LLM/llms/inkling/serve.sh"
 	tests/heavy-jobs.zsh
+	tests/tensorfold-serve.zsh
 
 clean:
 	rm -rf build $(DIST_DIR)
