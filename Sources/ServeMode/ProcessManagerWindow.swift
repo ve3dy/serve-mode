@@ -373,6 +373,7 @@ struct ProcessManagerView: View {
 			Spacer()
 			Text("CPU")
 				.frame(width: 58, alignment: .trailing)
+				.help("Percent of total system CPU across \(ProcessInfo.processInfo.activeProcessorCount) logical cores (100% = all cores busy).")
 			Text("MEMORY")
 				.frame(width: 82, alignment: .trailing)
 			Text("ACTION")
@@ -473,11 +474,12 @@ private struct ProcessRowView: View {
 
 			Spacer(minLength: 8)
 
-			Text(item.cpu_pct >= 0.5 ? String(format: "%.0f%%", item.cpu_pct) : "–")
+			Text(cpuText)
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
 				.monospacedDigit()
 				.frame(width: 58, alignment: .trailing)
+				.help(cpuHelp)
 
 			VStack(alignment: .trailing, spacing: 3) {
 				Text(formatGiB(item.rss_gib))
@@ -504,6 +506,28 @@ private struct ProcessRowView: View {
 		.background(hovered ? Color.primary.opacity(0.04) : Color.clear)
 		.onHover { hovered = $0 }
 		.help(item.command)
+	}
+
+	private var cpuCores: Double {
+		Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
+	}
+
+	/// `ps` reports %CPU per core; display the share of total system CPU like Activity Monitor.
+	private var cpuTotalPct: Double {
+		item.cpu_pct / cpuCores
+	}
+
+	private var cpuText: String {
+		guard item.cpu_pct >= 0.5 else { return "–" }
+		if cpuTotalPct >= 10 { return String(format: "%.0f%%", cpuTotalPct) }
+		if cpuTotalPct >= 0.1 { return String(format: "%.1f%%", cpuTotalPct) }
+		return "<0.1%"
+	}
+
+	private var cpuHelp: String {
+		guard item.cpu_pct >= 0.5 else { return "CPU: idle (<0.5% of one core)" }
+		return String(format: "%.2f cores of %.0f (%.0f%% of one core, %.1f%% of total CPU)",
+			item.cpu_pct / 100, cpuCores, item.cpu_pct, cpuTotalPct)
 	}
 
 	private var barColor: Color {
