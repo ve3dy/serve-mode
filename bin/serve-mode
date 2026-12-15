@@ -2396,7 +2396,12 @@ installed_engines_json() {
 	if [[ -x $SUSHI_BIN ]] || command -v sushi >/dev/null 2>&1; then
 		installed+=(sushi)
 	fi
-	if [[ -x $TENSORFOLD_SERVE ]] || [[ -d /Applications/TensorFold.app ]] || [[ -d "$HOME/Applications/TensorFold.app" ]] || [[ -x "$HOME/.local/tensorfold/current/bin/tensorfold-native" ]] || command -v tensorfold-native >/dev/null 2>&1 || command -v tensorfold >/dev/null 2>&1; then
+	local tf_bin
+	local tf_found=0
+	for tf_bin in "$HOME"/.local/tensorfold/*/bin/tensorfold-native(N); do
+		[[ -x $tf_bin ]] && { tf_found=1; break; }
+	done
+	if (( tf_found )) || [[ -d /Applications/TensorFold.app ]] || [[ -d "$HOME/Applications/TensorFold.app" ]] || command -v tensorfold-native >/dev/null 2>&1 || command -v tensorfold >/dev/null 2>&1; then
 		installed+=(tensorfold)
 	fi
 	if [[ -d /Applications/MLX-Serve.app ]] || [[ -d "$HOME/Applications/MLX-Serve.app" ]] || command -v mlx-serve >/dev/null 2>&1; then
@@ -2553,10 +2558,20 @@ sushi_bin = find_bin(os.environ.get("SUSHI_BIN_ENV"), "sushi")
 sushi_inst = bool(sushi_bin)
 
 tf_app = find_app("/Applications/TensorFold.app", os.path.join(home, "Applications/TensorFold.app"))
-tf_native = find_bin(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native"), "tensorfold-native", "tensorfold")
-tf_serve = os.environ.get("TENSORFOLD_SERVE_ENV")
-tf_has_serve = bool(tf_serve and os.path.isfile(tf_serve) and os.access(tf_serve, os.X_OK))
-tf_inst = bool(tf_app or tf_native or tf_has_serve)
+def find_tensorfold_native():
+    tf_root = os.path.join(home, ".local/tensorfold")
+    cands = [os.path.join(tf_root, "current/bin/tensorfold-native")]
+    try:
+        for name in sorted(os.listdir(tf_root)):
+            cands.append(os.path.join(tf_root, name, "bin/tensorfold-native"))
+    except OSError:
+        pass
+    for cand in cands:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return find_bin(None, "tensorfold-native", "tensorfold")
+tf_native = find_tensorfold_native()
+tf_inst = bool(tf_app or tf_native)
 
 mlx_app = find_app("/Applications/MLX-Serve.app", os.path.join(home, "Applications/MLX-Serve.app"))
 mlx_bin = find_bin(None, "mlx-serve")
@@ -2745,7 +2760,7 @@ engines = [
         "tensorfold", "TensorFold",
         "Native Zig inference engine with Metal, CUDA, and Vulkan kernels; no Python or MLX needed.",
         "https://github.com/ashhart/TensorFold", "GitHub Release · .tar.gz",
-        tf_inst, bool(tf_app), bool(tf_native or tf_has_serve), tf_ver, tf_app, None, False,
+        tf_inst, bool(tf_app), bool(tf_native), tf_ver, tf_app, None, False,
     ),
     make_entry(
         "mlx", "MLX-Serve",
@@ -3066,8 +3081,12 @@ uninstall_engine() {
 			print -r -- "STEP: Stopping TensorFold…"
 			stop_tensorfold
 			print -r -- "STEP: Removing TensorFold (keeping ~/models)…"
-			rm -rf /Applications/TensorFold.app "$HOME/Applications/TensorFold.app"
-			rm -f "$HOME/.local/tensorfold/current" "$HOME/.local/bin/tensorfold-native"
+			rm -rf /Applications/TensorFold.app "$HOME/Applications/TensorFold.app" "$HOME/.local/tensorfold"
+			rm -f "$HOME/.local/bin/tensorfold-native"
+			if [[ -d /Applications/TensorFold.app || -d "$HOME/Applications/TensorFold.app" || -e "$HOME/.local/tensorfold" || -e "$HOME/.local/bin/tensorfold-native" ]]; then
+				print -u2 "Failed to remove TensorFold completely (check permissions for /Applications/TensorFold.app)"
+				return 1
+			fi
 			print -r -- "STEP: Removed TensorFold"
 			;;
 		mlx)
@@ -3135,7 +3154,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.3.2"
+	print "0.3.3"
 }
 
 auto_update_enabled() {
@@ -3754,7 +3773,7 @@ if os.path.isdir("/Applications/Splash.app") or os.path.isdir(os.path.join(home,
     installed.append("splash")
 if is_exec(env.get("SUSHI_BIN")) or shutil.which("sushi"):
     installed.append("sushi")
-if is_exec(env.get("TENSORFOLD_SERVE")) or os.path.isdir("/Applications/TensorFold.app") or os.path.isdir(os.path.join(home, "Applications/TensorFold.app")) or is_exec(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native")) or shutil.which("tensorfold-native") or shutil.which("tensorfold"):
+if os.path.isdir("/Applications/TensorFold.app") or os.path.isdir(os.path.join(home, "Applications/TensorFold.app")) or any(is_exec(p) for p in glob.glob(os.path.join(home, ".local/tensorfold/*/bin/tensorfold-native"))) or is_exec(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native")) or shutil.which("tensorfold-native") or shutil.which("tensorfold"):
     installed.append("tensorfold")
 if os.path.isdir("/Applications/MLX-Serve.app") or os.path.isdir(os.path.join(home, "Applications/MLX-Serve.app")) or shutil.which("mlx-serve"):
     installed.append("mlx")
@@ -3805,7 +3824,7 @@ try:
 except Exception:
     pass
 
-sm_ver = "0.3.2"
+sm_ver = "0.3.3"
 try:
     vpath = os.path.join(env.get("SCRIPT_DIR", ""), "..", "VERSION")
     with open(vpath, "r", encoding="utf-8") as f:
