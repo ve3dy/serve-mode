@@ -246,9 +246,10 @@ PY
 # Never quit: Finder can't be; BetterDisplay holds the display mode (switching modes has crashed the
 # display firmware before); Cua Driver lets agents drive the Mac; Orca, Ghostty, and OpenBot keep
 # terminals and agent sessions running (force-quitting a terminal kills every job in it, and one is
-# often the terminal serve-mode is typed in); the Serve Mode menu-bar app is what runs serve-mode.
+# often the terminal serve-mode is typed in); Tinycast and Vorssaint are user apps that stay open
+# across model switches; the Serve Mode menu-bar app is what runs serve-mode.
 KEEP_APPS=(com.apple.finder pro.betterdisplay.BetterDisplay com.trycua.driver com.stablyai.orca com.mitchellh.ghostty
-           app.openbot.desktop com.veedy.serve-mode-tray)
+           app.openbot.desktop com.abueammar.tinycast com.vorssaint.utils com.veedy.serve-mode-tray)
 KILL_DAEMONS=(
 	mediaanalysisd photoanalysisd siriknowledged siriinferenced siriactionsd sirittsd
 	homed homeenergyd corespotlightd amsengagementd TGOnDeviceInferenceProviderService

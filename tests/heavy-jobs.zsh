@@ -11,6 +11,8 @@ running_apps() {
 	print -r -- $'org.blenderfoundation.blender\tForeground\t/Applications/Blender.app'
 	print -r -- $'com.blackmagic-design.DaVinciResolve\tForeground\t/Applications/DaVinci Resolve/DaVinci Resolve.app'
 	print -r -- $'app.openbot.desktop\tForeground\t/Applications/OpenBot.app'
+	print -r -- $'com.abueammar.tinycast\tForeground\t/Applications/Tinycast.app'
+	print -r -- $'com.vorssaint.utils\tForeground\t/Applications/Vorssaint.app'
 }
 ps() {
 	# pid rss(KiB) args; every row is above HEAVY_GIB (4 GiB = 4194304 KiB) except pid 6.
@@ -36,7 +38,7 @@ print -r -- "heavy_jobs pids: $got"
 heavy_jobs | sed 's/^/  /'
 [[ $got == $want ]] || { print "FAIL: heavy_jobs want $want"; exit 1; }
 
-# Verify KEEP_APPS protects OpenBot from apps_to_quit while still quitting unprotected apps.
+# Verify KEEP_APPS protects OpenBot, Tinycast and Vorssaint from apps_to_quit while still quitting unprotected apps.
 got_quit=$(apps_to_quit | cut -f1 | sort | tr '\n' ' ')
 want_quit='com.blackmagic-design.DaVinciResolve com.brave.Browser org.blenderfoundation.blender '
 [[ $got_quit == $want_quit ]] || { print "FAIL: apps_to_quit want '$want_quit', got '$got_quit'"; exit 1; }
