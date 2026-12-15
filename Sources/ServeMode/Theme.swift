@@ -137,25 +137,31 @@ struct TensorFoldIcon: View {
 	}()
 }
 
+/// Official Sushi logo (beamivalice/sushi, `docs/assets/sushi-logo.png`), cropped to the artwork
+/// and bundled so the badge works for Homebrew/CLI installs without an app bundle.
 struct SushiIcon: View {
 	var body: some View {
-		GeometryReader { geo in
-			let side = geo.size.width * 0.82
-			ZStack {
-				RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
-					.fill(Color(red: 0.11, green: 0.12, blue: 0.15))
+		if let img = Self.image {
+			GeometryReader { geo in
+				let side = geo.size.width * 0.82
+				Image(nsImage: img)
+					.resizable()
+					.interpolation(.high)
+					.aspectRatio(contentMode: .fit)
+					.frame(width: side, height: side)
+					.clipShape(RoundedRectangle(cornerRadius: side * 0.225, style: .continuous))
 					.shadow(color: .black.opacity(0.24), radius: 1, y: 0.5)
-				Circle()
-					.fill(Color.white)
-					.frame(width: side * 0.60, height: side * 0.60)
-				Circle()
-					.fill(Color(red: 0.96, green: 0.42, blue: 0.34))
-					.frame(width: side * 0.30, height: side * 0.30)
+					.position(x: geo.size.width / 2, y: geo.size.height / 2)
 			}
-			.frame(width: side, height: side)
-			.position(x: geo.size.width / 2, y: geo.size.height / 2)
+		} else {
+			AppIconView(bundleID: "com.beamivalice.sushi", fallbackSymbol: "fish")
 		}
 	}
+
+	@MainActor private static let image: NSImage? = {
+		guard let url = Bundle.main.url(forResource: "SushiIcon", withExtension: "png") else { return nil }
+		return NSImage(contentsOf: url)
+	}()
 }
 
 struct DarkbloomIcon: View {

@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ve3dy/serve-mode/main/install.sh | bash
 # Optional env:
-#   SERVE_MODE_VERSION=v0.3.4   install a specific release tag (default: latest)
+#   SERVE_MODE_VERSION=v0.3.5   install a specific release tag (default: latest)
 #   SERVE_MODE_REPO=ve3dy/serve-mode
 set -euo pipefail
 
