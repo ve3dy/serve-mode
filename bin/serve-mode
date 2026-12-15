@@ -3155,7 +3155,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.3.3"
+	print "0.3.4"
 }
 
 auto_update_enabled() {
@@ -3825,7 +3825,7 @@ try:
 except Exception:
     pass
 
-sm_ver = "0.3.3"
+sm_ver = "0.3.4"
 try:
     vpath = os.path.join(env.get("SCRIPT_DIR", ""), "..", "VERSION")
     with open(vpath, "r", encoding="utf-8") as f:
