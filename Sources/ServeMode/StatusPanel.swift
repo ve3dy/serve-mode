@@ -1401,10 +1401,15 @@ private func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 
 
 private func shortModelName(_ id: String) -> String {
 	let base = id.split(separator: "/").last.map(String.init) ?? id
-	if base.contains("DeepSeek-V4.1") && base.contains("Abliterated") { return "DeepSeek-V4.1 Unc." }
-	if base.contains("DeepSeek-V4.1") { return "DeepSeek-V4.1" }
+	let low = base.lowercased()
+	if low.contains("deepseek-v4.1") {
+		if low.contains("uncensored") || low.contains("abliterated") {
+			return "DeepSeek-V4.1 Uncensored"
+		}
+		return "DeepSeek-V4.1"
+	}
 	if base.contains("Qwen4-35B") { return "Qwen4-35B oQ8" }
-	if base.contains("inkling-2-small") || base.contains("Inkling-2-Small") { return "Inkling-2-Small" }
+	if low.contains("inkling-2-small") { return "Inkling-2-Small" }
 	if base.contains("gemma-4-26b") { return "Gemma 4 26B" }
 	if base.contains("gpt-oss-20b") { return "GPT-OSS 20B" }
 	return base.count > 22 ? String(base.prefix(21)) + "…" : base

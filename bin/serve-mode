@@ -748,13 +748,14 @@ def discover_models_catalog(home, db_cfg, sel_file, size_cache_file, omlx_dir, s
 
     def short_name(mid):
         base = mid.split("/")[-1]
-        if "DeepSeek-V4.1" in base and "Abliterated" in base:
-            return "DeepSeek-V4.1 Unc."
-        if "DeepSeek-V4.1" in base:
+        low = base.lower()
+        if "deepseek-v4.1" in low:
+            if "uncensored" in low or "abliterated" in low:
+                return "DeepSeek-V4.1 Uncensored"
             return "DeepSeek-V4.1"
         if "Qwen4-35B" in base:
             return "Qwen4-35B oQ8"
-        if "inkling-2-small" in base.lower():
+        if "inkling-2-small" in low:
             return "Inkling-2-Small"
         if base == "gemma-4-26b-qat-4bit":
             return "Gemma 4 26B"
