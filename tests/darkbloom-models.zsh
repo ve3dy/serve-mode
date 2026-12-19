@@ -2,8 +2,7 @@
 # Darkbloom model discovery: the HF hub also caches ASR/audio models (parakeet, whisper);
 # only generative LLMs must be offered in Darkbloom's available-models list.
 set -u
-script=${0:A:h:h}/bin/serve-mode
-source <(sed '/^case \${1:-} in/,$d' "$script") 2>/dev/null
+bin_dir=${0:A:h:h}/bin
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
@@ -28,7 +27,7 @@ mk_model asr "mlx-community/Qwen3-ForcedAligner-0.6B-8bit" '{"model_type":"qwen3
 mk_model gpt "gpt-oss-20b" '{"model_type":"gpt_oss","architectures":["GptOssForCausalLM"]}'
 mk_model gemma "gemma-4-26b-qat-4bit" '{"model_type":"gemma4","text_config":{"model_type":"gemma4"},"architectures":["Gemma4ForConditionalGeneration"]}'
 
-got=$(python3 -c "$_MODELS_CATALOG_PY"$'\n'"import sys; d = discover_models_catalog(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], '', ''); print(' '.join(sorted(m['id'] for m in d['available']['darkbloom'])))" \
+got=$(PYTHONPATH="$bin_dir" python3 -c "import sys, serve_mode_core as c; d = c.discover_models_catalog(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], '', '', catalog_cache_file=''); print(' '.join(sorted(m['id'] for m in d['available']['darkbloom'])))" \
 	"$home" "$home/provider.toml" "$home/selected.json" "$home/sizes.json")
 want="gemma-4-26b-qat-4bit gpt-oss-20b"
 [[ $got == $want ]] || { print "FAIL: darkbloom models want '$want', got '$got'"; exit 1; }

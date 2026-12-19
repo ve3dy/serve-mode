@@ -39,62 +39,79 @@ enum ServeModeScript {
 	}
 
 	/// Runs serve-mode and decodes JSON off the main thread before invoking `done` on `@MainActor`.
+	/// Surfaces JSON decode failures explicitly instead of silently swallowing them.
 	private static func runDecoded<T: Decodable>(
 		_ args: [String],
 		as type: T.Type,
-		done: @escaping @MainActor (Result, T?) -> Void
+		done: @escaping @MainActor (Result, T?, String?) -> Void
 	) {
 		DispatchQueue.global(qos: .userInitiated).async {
 			let result = runSync(args)
-			let decoded: T? = (result.status == 0)
-				? (try? JSONDecoder().decode(T.self, from: Data(result.stdout.utf8)))
-				: nil
-			DispatchQueue.main.async { MainActor.assumeIsolated { done(result, decoded) } }
+			var decoded: T? = nil
+			var decodeError: String? = nil
+			if result.status == 0 {
+				do {
+					decoded = try JSONDecoder().decode(T.self, from: Data(result.stdout.utf8))
+				} catch {
+					decodeError = "Invalid JSON from serve-mode \(args.joined(separator: " ")): \(error.localizedDescription)"
+				}
+			}
+			DispatchQueue.main.async { MainActor.assumeIsolated { done(result, decoded, decodeError) } }
 		}
 	}
 
-	/// `serve-mode status --json`; nil status plus an error text when it fails.
-	static func status(done: @escaping @MainActor (Status?, String?) -> Void) {
-		runDecoded(["status", "--json"], as: Status.self) { result, status in
+	/// `serve-mode status --json [--light]`; nil status plus an error text when it fails.
+	static func status(light: Bool = false, done: @escaping @MainActor (Status?, String?) -> Void) {
+		let args = light ? ["status", "--json", "--light"] : ["status", "--json"]
+		runDecoded(args, as: Status.self) { result, status, decodeError in
 			if let status {
 				done(status, nil)
+			} else if let decodeError {
+				done(nil, decodeError)
 			} else {
-				done(nil, result.stderr.isEmpty ? "serve-mode status --json failed (\(result.status))" : result.stderr)
+				done(nil, result.stderr.isEmpty ? "serve-mode \(args.joined(separator: " ")) failed (\(result.status))" : result.stderr)
 			}
 		}
 	}
 
 	/// `serve-mode procs --json`; nil snapshot plus an error text when it fails.
 	static func procs(done: @escaping @MainActor (ProcSnapshot?, String?) -> Void) {
-		runDecoded(["procs", "--json"], as: ProcSnapshot.self) { result, snap in
+		runDecoded(["procs", "--json"], as: ProcSnapshot.self) { result, snap, decodeError in
 			if let snap {
 				done(snap, nil)
+			} else if let decodeError {
+				done(nil, decodeError)
 			} else {
 				done(nil, result.stderr.isEmpty ? "serve-mode procs --json failed (\(result.status))" : result.stderr)
 			}
 		}
 	}
 
-	/// `serve-mode clean [--deep]`; parses honest active RAM freed and file cache purged separately.
+	/// `serve-mode clean [--deep] --json`; decodes structured RAM freed and file cache purged directly.
 	static func clean(deep: Bool = false, done: @escaping @MainActor (Result, CleanResult?) -> Void) {
-		let args = deep ? ["clean", "--deep"] : ["clean"]
-		run(args) { result in
+		let args = deep ? ["clean", "--deep", "--json"] : ["clean", "--json"]
+		runDecoded(args, as: CleanJSONPayload.self) { result, payload, _ in
+			guard result.status == 0, let payload else {
+				done(result, nil)
+				return
+			}
+			let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+			done(result, CleanResult(ramFreedGiB: payload.ram_freed_gib, cachePurgedGiB: payload.cache_purged_gib, timeString: time))
+		}
+	}
+
+	/// `serve-mode quit-apps --json`; decodes structured freed GiB directly.
+	static func quitApps(done: @escaping @MainActor (Result, String?) -> Void) {
+		runDecoded(["quit-apps", "--json"], as: QuitAppsJSONPayload.self) { result, payload, _ in
 			guard result.status == 0 else {
 				done(result, nil)
 				return
 			}
-			let ram = extractNumber(pattern: #"ram_freed ([0-9.]+) GiB"#, in: result.stdout) ?? 0
-			let cache = extractNumber(pattern: #"cache_purged ([0-9.]+) GiB"#, in: result.stdout) ?? 0
-			let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
-			done(result, CleanResult(ramFreedGiB: ram, cachePurgedGiB: cache, timeString: time))
-		}
-	}
-
-	/// `serve-mode quit-apps`; on success the "freed N GiB" part of its output.
-	static func quitApps(done: @escaping @MainActor (Result, String?) -> Void) {
-		run(["quit-apps"]) { result in
-			let freed = result.stdout.range(of: #"freed [0-9.]+ GiB"#, options: .regularExpression).map { String(result.stdout[$0]) }
-			done(result, result.status == 0 ? (freed ?? "done") : nil)
+			if let payload {
+				done(result, String(format: "freed %.1f GiB", payload.freed_gib))
+			} else {
+				done(result, "done")
+			}
 		}
 	}
 
@@ -106,11 +123,11 @@ enum ServeModeScript {
 	/// `serve-mode check-update --json [--force]`; decodes GitHub release check metadata off the main thread.
 	static func checkUpdate(force: Bool = false, done: @escaping @MainActor (UpdateInfo?, String?) -> Void) {
 		let args = force ? ["check-update", "--json", "--force"] : ["check-update", "--json"]
-		runDecoded(args, as: UpdateInfo.self) { result, info in
+		runDecoded(args, as: UpdateInfo.self) { result, info, decodeError in
 			if let info {
 				done(info, info.error)
 			} else {
-				done(nil, result.failureText)
+				done(nil, decodeError ?? result.failureText)
 			}
 		}
 	}
@@ -124,11 +141,11 @@ enum ServeModeScript {
 		var args = ["engines", "--json"]
 		if checkUpdates { args.append("--check-updates") }
 		if force { args.append("--force") }
-		runDecoded(args, as: EngineCatalog.self) { result, cat in
+		runDecoded(args, as: EngineCatalog.self) { result, cat, decodeError in
 			if let cat {
 				done(cat, cat.check_error)
 			} else {
-				done(nil, result.failureText)
+				done(nil, decodeError ?? result.failureText)
 			}
 		}
 	}
@@ -209,16 +226,6 @@ enum ServeModeScript {
 			DispatchQueue.main.async { MainActor.assumeIsolated { done(res) } }
 		}
 		return process
-	}
-
-	private static func extractNumber(pattern: String, in text: String) -> Double? {
-		guard let rx = try? NSRegularExpression(pattern: pattern),
-		      let match = rx.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-		      match.numberOfRanges > 1,
-		      let range = Range(match.range(at: 1), in: text) else {
-			return nil
-		}
-		return Double(text[range])
 	}
 
 	/// Blocking run; call off the main thread.

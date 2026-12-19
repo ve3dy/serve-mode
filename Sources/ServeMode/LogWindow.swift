@@ -4,74 +4,154 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class LogWindow: NSObject, NSWindowDelegate {
+final class LogWindow {
 	static let shared = LogWindow()
-	private var window: NSWindow?
+	private var managed: ManagedWindow<LogView>?
 	private let model = LogModel()
 
 	func show() {
-		if window == nil {
-			let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
-			                      styleMask: [.titled, .closable, .miniaturizable, .resizable],
-			                      backing: .buffered, defer: false)
-			window.title = "Serve Mode Log"
-			window.isReleasedWhenClosed = false
-			window.contentView = NSHostingView(rootView: LogView(model: model))
-			window.center()
-			window.setFrameAutosaveName("ServeModeLog")
-			window.delegate = self
-			self.window = window
+		if managed == nil {
+			managed = ManagedWindow(
+				title: "Serve Mode Log",
+				size: NSSize(width: 640, height: 420),
+				autosaveName: "ServeModeLog",
+				onShow: { [model] in model.start() },
+				onClose: { [model] in model.stop() }
+			) { [model] in
+				LogView(model: model)
+			}
 		}
-		model.start()
-		NSApp.activate(ignoringOtherApps: true)
-		window?.makeKeyAndOrderFront(nil)
+		managed?.show()
 	}
-
-	func windowWillClose(_ notification: Notification) { model.stop() }
 }
 
 @MainActor
 final class LogModel: ObservableObject {
 	/// Bytes shown: the tail of the file. SwiftUI text stays responsive at this size.
-	private static let shownBytes: UInt64 = 64 * 1024
+	private nonisolated static let shownBytes: UInt64 = 64 * 1024
 	@Published private(set) var text = ""
 	@Published private(set) var size: UInt64 = 0
 	let path = ServeModeScript.logPath
-	private var timer: Timer?
+	private let ioQueue = DispatchQueue(label: "com.veedy.serve-mode.log-tail", qos: .utility)
+	private var fileSource: DispatchSourceFileSystemObject?
+	private var retryTimer: Timer?
+	private var watching = false
 
 	func start() {
-		reload(force: true)
-		timer?.invalidate()
-		timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-			MainActor.assumeIsolated { self?.reload(force: false) }
-		}
+		watching = true
+		reloadAsync(force: true)
+		attachWatcher()
 	}
 
 	func stop() {
-		timer?.invalidate()
-		timer = nil
+		watching = false
+		retryTimer?.invalidate()
+		retryTimer = nil
+		detachWatcher()
 	}
 
-	private func reload(force: Bool) {
+	private func detachWatcher() {
+		fileSource?.cancel()
+		fileSource = nil
+	}
+
+	private func attachWatcher() {
+		detachWatcher()
+		retryTimer?.invalidate()
+		retryTimer = nil
+		guard watching else { return }
+
+		let fd = open(path, O_EVTONLY)
+		if fd < 0 {
+			// File does not exist yet: poll lightly until created, then switch to kqueue DispatchSource.
+			retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+				MainActor.assumeIsolated {
+					guard let self, self.watching else { return }
+					if FileManager.default.fileExists(atPath: self.path) {
+						self.reloadAsync(force: true)
+						self.attachWatcher()
+					}
+				}
+			}
+			return
+		}
+
+		let src = DispatchSource.makeFileSystemObjectSource(
+			fileDescriptor: fd,
+			eventMask: [.write, .extend, .delete, .rename, .attrib],
+			queue: ioQueue
+		)
+		src.setEventHandler { [weak self] in
+			let flags = src.data
+			let rotated = flags.contains(.delete) || flags.contains(.rename)
+			guard let self else { return }
+			let path = self.path
+			let result = Self.readTailOffMain(path: path)
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					guard self.watching else { return }
+					self.applyLoaded(result)
+					if rotated {
+						self.attachWatcher()
+					}
+				}
+			}
+		}
+		src.setCancelHandler {
+			close(fd)
+		}
+		fileSource = src
+		src.resume()
+	}
+
+	private func reloadAsync(force: Bool) {
+		let path = self.path
+		let prevSize = self.size
+		ioQueue.async { [weak self] in
+			let current = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? 0
+			guard force || current != prevSize else { return }
+			let result = Self.readTailOffMain(path: path)
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					self?.applyLoaded(result)
+				}
+			}
+		}
+	}
+
+	private nonisolated static func readTailOffMain(path: String) -> (size: UInt64, tail: String) {
 		let current = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? 0
-		guard force || current != size else { return }
-		size = current
-		guard let handle = FileHandle(forReadingAtPath: path) else { text = ""; return }
+		guard let handle = FileHandle(forReadingAtPath: path) else { return (0, "") }
 		defer { try? handle.close() }
-		let start = current > Self.shownBytes ? current - Self.shownBytes : 0
+		let start = current > shownBytes ? current - shownBytes : 0
 		try? handle.seek(toOffset: start)
 		var tail = String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
-		if start > 0, let newline = tail.firstIndex(of: "\n") { tail = String(tail[tail.index(after: newline)...]) }
-		text = tail
+		if start > 0, let newline = tail.firstIndex(of: "\n") {
+			tail = String(tail[tail.index(after: newline)...])
+		}
+		return (current, tail)
+	}
+
+	private func applyLoaded(_ result: (size: UInt64, tail: String)) {
+		if size != result.size { size = result.size }
+		if text != result.tail { text = result.tail }
 	}
 
 	/// Truncates in place, so serve-mode's open appends keep landing in the same file.
 	func clear() {
-		if let handle = FileHandle(forWritingAtPath: path) {
-			try? handle.truncate(atOffset: 0)
-			try? handle.close()
+		let path = self.path
+		ioQueue.async { [weak self] in
+			if let handle = FileHandle(forWritingAtPath: path) {
+				try? handle.truncate(atOffset: 0)
+				try? handle.close()
+			}
+			let result = Self.readTailOffMain(path: path)
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					self?.applyLoaded(result)
+				}
+			}
 		}
-		reload(force: true)
 	}
 
 	func revealInFinder() {

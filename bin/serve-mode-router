@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Zero-dependency OpenAI-compatible router with dynamic co-serve & auto-swap for Serve Mode.
 
-Uses only the Python 3 standard library (ships with Xcode CLT on macOS) so any Mac can
-point clients (Cursor, OpenCode, Cline, OpenWebUI, etc.) at http://127.0.0.1:11230/v1.
-
-Engine ports, available local models, and system RAM are discovered dynamically via `serve-mode`.
+Uses only the Python 3 standard library + shared `serve_mode_core` (no CLI recursion,
+decoupled fast port probing vs mtime-cached catalog refresh, and unbuffered SSE streaming).
 """
 
 import http.client
@@ -18,40 +16,31 @@ import threading
 import time
 import urllib.parse
 
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import serve_mode_core as core
+
 LISTEN_HOST = os.environ.get("SERVE_MODE_ROUTER_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("SERVE_MODE_ROUTER_PORT", "11230"))
 AUTO_SWAP_ENABLED = os.environ.get("SERVE_MODE_ROUTER_AUTO_SWAP", "1") != "0"
-PROBE_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_PROBE_TIMEOUT", "1.5"))
+PROBE_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_PROBE_TIMEOUT", "1.0"))
 SWAP_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_TIMEOUT", "150"))
 SWAP_IDLE_GRACE = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_IDLE_GRACE", "10"))
 SWAP_MAX_HOLD = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_MAX_HOLD", "45"))
 SWAP_DRAIN_TIMEOUT = float(os.environ.get("SERVE_MODE_ROUTER_SWAP_DRAIN_TIMEOUT", "30"))
-CACHE_TTL = 2.0
+CACHE_TTL = float(os.environ.get("SERVE_MODE_ROUTER_CACHE_TTL", "2.0"))
+CATALOG_TTL = float(os.environ.get("SERVE_MODE_ROUTER_CATALOG_TTL", "10.0"))
 
-SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 SERVE_MODE_BIN = os.environ.get("SERVE_MODE_BIN", os.path.join(SCRIPT_DIR, "serve-mode"))
 HOME = os.path.expanduser("~")
 DARKBLOOM_TOKEN_PATH = os.path.join(HOME, ".darkbloom", "local_token")
 STATE_DIR = os.path.join(HOME, ".local", "state", "serve-mode")
 MODE_FILE = os.path.join(STATE_DIR, "mode")
 
-ENGINE_ORDER = ["darkbloom", "omlx", "splash", "sushi", "tensorfold", "mlx"]
-DEFAULT_PORTS = {
-    "darkbloom": 8001,
-    "omlx": 8000,
-    "splash": 11237,
-    "sushi": 12345,
-    "tensorfold": 11235,
-    "mlx": 11234,
-}
-ENGINE_OVERHEAD_GIB = {
-    "darkbloom": 14.0,
-    "omlx": 20.0,
-    "splash": 18.0,
-    "sushi": 18.0,
-    "tensorfold": 20.0,
-    "mlx": 18.0,
-}
+ENGINE_ORDER = list(core.ENGINE_ORDER)
+DEFAULT_PORTS = dict(core.DEFAULT_PORTS)
 
 
 def get_total_ram_gib() -> float:
@@ -95,48 +84,44 @@ def run_serve_mode(args, timeout=15.0):
     )
 
 
-def fetch_serve_mode_meta():
-    """Reads live ports, installed engines, available models, and heavy jobs from serve-mode."""
-    try:
-        res = run_serve_mode(["status", "--json"], timeout=10.0)
-        if res.returncode == 0 and res.stdout.strip():
-            return json.loads(res.stdout)
-    except Exception:
-        pass
-    return {}
+def load_local_catalog(home=HOME, env=None):
+    """In-process ports, installed engines, and mtime-cached model catalog (zero CLI forks)."""
+    eff_env = dict(os.environ if env is None else env)
+    ports_info = core.discover_ports(home, eff_env)
+    installed = core.detect_installed_engines(home, eff_env)
+    db_cfg = eff_env.get("DARKBLOOM_CONFIG", os.path.join(home, ".config/darkbloom/provider.toml"))
+    sel_file = eff_env.get("SELECTED_MODELS_FILE", os.path.join(home, ".local/state/serve-mode/selected-models.json"))
+    size_cache = eff_env.get("MODEL_SIZES_CACHE_FILE", os.path.join(home, ".local/state/serve-mode/model-sizes-cache.json"))
+    splash_dir = eff_env.get("SPLASH_MODEL_DIR") or os.path.join(home, ".splash/models")
+    models = core.discover_models_catalog(
+        home, db_cfg, sel_file, size_cache, ports_info["omlx_model_dir"], splash_dir
+    )
+    return {
+        "engine_ports": {k: ports_info[k] for k in ENGINE_ORDER},
+        "installed_engines": installed,
+        "available_models": models["available"],
+        "selected_models": models["selected"],
+    }
 
 
-def probe_backend(engine: str, port: int):
+def probe_backend(engine: str, port: int, timeout: float = PROBE_TIMEOUT):
     headers = {"Accept": "application/json"}
     auth = get_auth_header(engine)
     if auth:
         headers["Authorization"] = auth
-    conn = None
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_TIMEOUT)
-        conn.request("GET", "/v1/models", headers=headers)
-        resp = conn.getresponse()
-        body = resp.read()
-        if 200 <= resp.status < 300:
-            try:
-                parsed = json.loads(body.decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
-                    models = parsed["data"]
-                elif isinstance(parsed, list):
-                    models = parsed
-                else:
-                    models = []
-            except Exception:
+    ok, body = core.probe_http(port, "/v1/models", timeout=timeout, headers=headers)
+    if ok:
+        try:
+            parsed = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+                models = parsed["data"]
+            elif isinstance(parsed, list):
+                models = parsed
+            else:
                 models = []
-            return {"engine": engine, "port": port, "up": True, "models": models}
-    except Exception:
-        pass
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        except Exception:
+            models = []
+        return {"engine": engine, "port": port, "up": True, "models": models}
     return {"engine": engine, "port": port, "up": False, "models": []}
 
 
@@ -148,12 +133,73 @@ def model_id_of(item):
     return None
 
 
+def _build_topology_from_results(results: list, catalog_meta: dict) -> dict:
+    model_to_backend = {}
+    merged_models = []
+    seen = set()
+    up_backends = []
+    for r in results:
+        if not r or not r["up"]:
+            continue
+        up_backends.append(r)
+        for m in r["models"]:
+            mid = model_id_of(m)
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            model_to_backend[mid] = r
+            merged_models.append(
+                m if isinstance(m, dict) else {"id": mid, "object": "model", "owned_by": r["engine"]}
+            )
+    return {
+        "results": [r for r in results if r],
+        "up_backends": up_backends,
+        "model_to_backend": model_to_backend,
+        "merged_models": merged_models,
+        "meta": catalog_meta,
+    }
+
+
 class RouterState:
-    def __init__(self):
+    """Deep router topology & swap coordinator.
+
+    Decouples two bands:
+      - Fast band (`get_topology` / `get_status_topology`): probes localhost engine ports only.
+        Never forks `serve-mode status --json` and never walks model directories on `/router/status`.
+      - Slow band (`get_catalog_meta`): reads ports + mtime-cached local catalog in-process.
+    """
+
+    def __init__(
+        self,
+        probe_fn=probe_backend,
+        catalog_fn=load_local_catalog,
+        heavy_jobs_fn=None,
+        restore_fn=None,
+        clock=time.monotonic,
+        sleep_fn=time.sleep,
+        total_ram_gib: float = TOTAL_RAM_GIB,
+        base_os_reserve_gib: float = BASE_OS_RESERVE_GIB,
+        safe_memory_ceiling_gib: float = SAFE_MEMORY_CEILING_GIB,
+        mode_file: str = MODE_FILE,
+        state_dir: str = STATE_DIR,
+    ):
+        self.probe_fn = probe_fn
+        self.catalog_fn = catalog_fn
+        self.heavy_jobs_fn = heavy_jobs_fn or (lambda: core.fetch_heavy_jobs_live())
+        self.restore_fn = restore_fn or (lambda mode_csv, timeout: run_serve_mode(["_restore", mode_csv], timeout=timeout))
+        self.clock = clock
+        self.sleep_fn = sleep_fn
+        self.total_ram_gib = total_ram_gib
+        self.base_os_reserve_gib = base_os_reserve_gib
+        self.safe_memory_ceiling_gib = safe_memory_ceiling_gib
+        self.mode_file = mode_file
+        self.state_dir = state_dir
+
         self.lock = threading.Lock()
         self.swap_lock = threading.Lock()
-        self.meta_lock = threading.Lock()
+        self.catalog_lock = threading.Lock()
         self.topo_lock = threading.Lock()
+
         self.in_flight = 0
         self.last_activity_at = 0.0
         self.drain_cond = threading.Condition(self.lock)
@@ -162,20 +208,21 @@ class RouterState:
         self.drain_barrier.set()
         self.swapping_to = None
         self.pending_swap = None
+
         self.cache_at = 0.0
         self.cached_topo = None
-        self.meta_at = 0.0
-        self.cached_meta = {}
+        self.catalog_at = 0.0
+        self.cached_catalog = {}
 
     def begin_flight(self):
         with self.lock:
             self.in_flight += 1
-            self.last_activity_at = time.monotonic()
+            self.last_activity_at = self.clock()
 
     def end_flight(self):
         with self.lock:
             self.in_flight = max(0, self.in_flight - 1)
-            self.last_activity_at = time.monotonic()
+            self.last_activity_at = self.clock()
             if self.in_flight == 0:
                 self.drain_cond.notify_all()
 
@@ -184,32 +231,33 @@ class RouterState:
             self.drain_barrier.wait(timeout=SWAP_TIMEOUT)
 
     def wait_drain(self, timeout=SWAP_DRAIN_TIMEOUT):
-        deadline = time.monotonic() + timeout
+        deadline = self.clock() + timeout
         with self.lock:
             while self.in_flight > 0:
-                rem = deadline - time.monotonic()
+                rem = deadline - self.clock()
                 if rem <= 0:
                     break
                 self.drain_cond.wait(timeout=rem)
 
-    def get_meta(self, force=False):
-        now = time.monotonic()
-        if not force and self.cached_meta and (now - self.meta_at) < 10.0:
-            return self.cached_meta
-        with self.meta_lock:
-            now = time.monotonic()
-            if not force and self.cached_meta and (now - self.meta_at) < 10.0:
-                return self.cached_meta
-            meta = fetch_serve_mode_meta()
+    def get_catalog_meta(self, force=False):
+        now = self.clock()
+        if not force and self.cached_catalog and (now - self.catalog_at) < CATALOG_TTL:
+            return self.cached_catalog
+        with self.catalog_lock:
+            now = self.clock()
+            if not force and self.cached_catalog and (now - self.catalog_at) < CATALOG_TTL:
+                return self.cached_catalog
+            meta = self.catalog_fn()
             if meta:
-                self.cached_meta = meta
-                self.meta_at = time.monotonic()
-            return self.cached_meta
+                self.cached_catalog = meta
+                self.catalog_at = self.clock()
+            return self.cached_catalog
 
     def get_ports(self, meta=None):
-        meta = meta if meta is not None else self.get_meta()
+        if meta is None:
+            meta = self.cached_catalog or self._static_ports_fallback()
         ports = dict(DEFAULT_PORTS)
-        ep = meta.get("engine_ports")
+        ep = meta.get("engine_ports") if isinstance(meta, dict) else None
         if isinstance(ep, dict):
             for k, v in ep.items():
                 try:
@@ -218,8 +266,15 @@ class RouterState:
                     pass
         return ports
 
+    def _static_ports_fallback(self):
+        try:
+            p = core.discover_static_ports(HOME, dict(os.environ))
+            return {"engine_ports": {k: p[k] for k in ENGINE_ORDER}}
+        except Exception:
+            return {"engine_ports": dict(DEFAULT_PORTS)}
+
     def get_catalog(self, meta=None):
-        meta = meta if meta is not None else self.get_meta()
+        meta = meta if meta is not None else self.get_catalog_meta()
         avail = meta.get("available_models") or {}
         catalog = {}
         sizes = {}
@@ -232,73 +287,89 @@ class RouterState:
                     sizes[(eng, mid)] = float(m.get("size_gib") or 0.0)
         return catalog, sizes
 
-    def estimate_engine_gib(self, engine: str, meta=None) -> float:
-        meta = meta if meta is not None else self.get_meta()
-        avail = {m.get("id"): float(m.get("size_gib") or 0.0) for m in (meta.get("available_models", {}).get(engine) or [])}
-        sel = meta.get("selected_models", {}).get(engine) or []
-        weights = sum(avail.get(mid, 0.0) for mid in sel)
-        if weights > 0:
-            return weights + ENGINE_OVERHEAD_GIB.get(engine, 18.0)
-        return min(TOTAL_RAM_GIB * 0.45, 65.0)
+    def estimate_engine_gib(self, engine: str, meta=None, co_serving: bool = False) -> float:
+        meta = meta if meta is not None else self.get_catalog_meta()
+        return core.estimate_engine_gib(
+            engine,
+            meta.get("available_models") or {},
+            meta.get("selected_models") or {},
+            co_serving=co_serving,
+            total_ram_gib=self.total_ram_gib,
+        )
 
-    def get_topology(self, force=False):
-        now = time.monotonic()
-        if not force and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
+    def _probe_engines(self, engines: list, ports: dict) -> list:
+        results = [None] * len(engines)
+        threads = []
+
+        def _worker(idx, eng):
+            if eng == "splash" and ports.get("splash") == ports.get("omlx"):
+                if not core.splash_pids_by_owner("standalone"):
+                    results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
+                    return
+            results[idx] = self.probe_fn(eng, ports[eng])
+
+        for i, eng in enumerate(engines):
+            t = threading.Thread(target=_worker, args=(i, eng), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+        return [r for r in results if r]
+
+    def get_topology(self, force=False, refresh_catalog=False):
+        now = self.clock()
+        if not force and not refresh_catalog and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
             return self.cached_topo
         with self.topo_lock:
-            now = time.monotonic()
-            if not force and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
+            now = self.clock()
+            if not force and not refresh_catalog and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
                 return self.cached_topo
-            meta = self.get_meta(force=force)
+            meta = self.get_catalog_meta(force=refresh_catalog) if (refresh_catalog or not self.cached_catalog) else self.cached_catalog
             ports = self.get_ports(meta)
             installed = meta.get("installed_engines")
             engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
             if not engines:
                 engines = list(ENGINE_ORDER)
-
-            results = [None] * len(engines)
-            threads = []
-
-            def _worker(idx, eng):
-                if eng == "splash" and ports.get("splash") == ports.get("omlx") and not meta.get("splash_running"):
-                    results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
-                    return
-                results[idx] = probe_backend(eng, ports[eng])
-
-            for i, eng in enumerate(engines):
-                t = threading.Thread(target=_worker, args=(i, eng), daemon=True)
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-
-            model_to_backend = {}
-            merged_models = []
-            seen = set()
-            up_backends = []
-            for r in results:
-                if not r or not r["up"]:
-                    continue
-                up_backends.append(r)
-                for m in r["models"]:
-                    mid = model_id_of(m)
-                    if not mid or mid in seen:
-                        continue
-                    seen.add(mid)
-                    model_to_backend[mid] = r
-                    merged_models.append(
-                        m if isinstance(m, dict) else {"id": mid, "object": "model", "owned_by": r["engine"]}
-                    )
-
-            topo = {
-                "results": [r for r in results if r],
-                "up_backends": up_backends,
-                "model_to_backend": model_to_backend,
-                "merged_models": merged_models,
-                "meta": meta,
-            }
+            results = self._probe_engines(engines, ports)
+            topo = _build_topology_from_results(results, meta)
             self.cached_topo = topo
-            self.cache_at = time.monotonic()
+            self.cache_at = self.clock()
+            return topo
+
+    def get_status_topology(self):
+        """Fast non-blocking topology for `/health` and `/router/status`.
+
+        Never refreshes the disk model catalog or forks CLI subprocesses; returns the cached
+        port snapshot if within CACHE_TTL, else runs fast port-only probes.
+        """
+        now = self.clock()
+        if self.cached_topo and (now - self.cache_at) < CACHE_TTL:
+            return self.cached_topo
+        with self.topo_lock:
+            now = self.clock()
+            if self.cached_topo and (now - self.cache_at) < CACHE_TTL:
+                return self.cached_topo
+            meta = self.cached_catalog or self._static_ports_fallback()
+            ports = self.get_ports(meta)
+            installed = meta.get("installed_engines")
+            engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
+            if not engines:
+                engines = list(ENGINE_ORDER)
+            results = self._probe_engines(engines, ports)
+            topo = _build_topology_from_results(results, meta)
+            self.cached_topo = topo
+            self.cache_at = self.clock()
+            return topo
+
+    def _merge_probed_into_cache(self, probed_map: dict, meta: dict) -> dict:
+        with self.topo_lock:
+            prev = self.cached_topo["results"] if self.cached_topo else []
+            by_eng = {r["engine"]: r for r in prev}
+            by_eng.update(probed_map)
+            ordered = [by_eng[e] for e in ENGINE_ORDER if e in by_eng]
+            topo = _build_topology_from_results(ordered, meta)
+            self.cached_topo = topo
+            self.cache_at = self.clock()
             return topo
 
     def resolve_catalog(self, requested: str, catalog: dict):
@@ -313,9 +384,9 @@ class RouterState:
         return None
 
     def swap_to_engines(self, target_engines: list, requested_model=None, force_immediate=False):
-        enqueued_at = time.monotonic()
+        enqueued_at = self.clock()
         with self.swap_lock:
-            topo = self.get_topology(force=True)
+            topo = self.get_topology(force=True, refresh_catalog=True)
             if requested_model and requested_model in topo["model_to_backend"]:
                 return topo
 
@@ -325,15 +396,19 @@ class RouterState:
             if not requested_model and all(e in running for e in desired):
                 return topo
 
-            heavy_jobs = meta.get("heavy_jobs") or []
+            heavy_jobs = self.heavy_jobs_fn() or []
             heavy_gib = sum(float(j.get("gib") or 0.0) for j in heavy_jobs)
 
-            # Dynamic memory-budget co-serve: keep running engines alive when combined fits safely
+            # Dynamic memory-budget co-serve: keep running engines alive when combined fits safely.
             will_co_serve = False
             if len(desired) == 1 and running and desired[0] not in running:
                 combined = list(dict.fromkeys(running + desired))
-                combined_gib = sum(self.estimate_engine_gib(e, meta) for e in combined) + heavy_gib + BASE_OS_RESERVE_GIB
-                if combined_gib <= SAFE_MEMORY_CEILING_GIB:
+                combined_gib = (
+                    sum(self.estimate_engine_gib(e, meta, co_serving=True) for e in combined)
+                    + heavy_gib
+                    + self.base_os_reserve_gib
+                )
+                if combined_gib <= self.safe_memory_ceiling_gib:
                     desired = combined
                     will_co_serve = True
 
@@ -348,25 +423,30 @@ class RouterState:
                         with self.lock:
                             flight = self.in_flight
                             last_act = self.last_activity_at
-                        idle_s = (time.monotonic() - last_act) if last_act > 0 else float("inf")
-                        waited_s = time.monotonic() - enqueued_at
+                        idle_s = (self.clock() - last_act) if last_act > 0 else float("inf")
+                        waited_s = self.clock() - enqueued_at
                         if flight == 0 and idle_s >= SWAP_IDLE_GRACE:
                             break
                         if waited_s >= SWAP_MAX_HOLD:
                             break
-                        time.sleep(0.5)
+                        self.sleep_fn(0.5)
                 finally:
                     self.pending_swap = None
 
-                topo = self.get_topology(force=True)
+                topo = self.get_topology(force=True, refresh_catalog=False)
                 if requested_model and requested_model in topo["model_to_backend"]:
                     return topo
 
-            total_est = sum(self.estimate_engine_gib(e, meta) for e in desired) + heavy_gib + BASE_OS_RESERVE_GIB
-            if (heavy_jobs or len(desired) > 1) and total_est > SAFE_MEMORY_CEILING_GIB:
+            co_serving = len(desired) > 1
+            total_est = (
+                sum(self.estimate_engine_gib(e, meta, co_serving=co_serving) for e in desired)
+                + heavy_gib
+                + self.base_os_reserve_gib
+            )
+            if (heavy_jobs or len(desired) > 1) and total_est > self.safe_memory_ceiling_gib:
                 raise RuntimeError(
                     f"Refused to start {mode_csv}: projected {total_est:.1f} GiB > "
-                    f"{SAFE_MEMORY_CEILING_GIB:.1f} GiB ceiling on {TOTAL_RAM_GIB:.0f} GiB Mac."
+                    f"{self.safe_memory_ceiling_gib:.1f} GiB ceiling on {self.total_ram_gib:.0f} GiB Mac."
                 )
 
             # Phase 2: Commit & drain — pause new incoming requests until swap completes.
@@ -377,28 +457,37 @@ class RouterState:
             try:
                 if will_evict:
                     self.wait_drain(timeout=SWAP_DRAIN_TIMEOUT)
-                os.makedirs(STATE_DIR, exist_ok=True)
-                with open(MODE_FILE, "w", encoding="utf-8") as f:
+                os.makedirs(self.state_dir, exist_ok=True)
+                with open(self.mode_file, "w", encoding="utf-8") as f:
                     f.write(mode_csv + "\n")
-                res = run_serve_mode(["_restore", mode_csv], timeout=SWAP_TIMEOUT)
+                res = self.restore_fn(mode_csv, SWAP_TIMEOUT)
                 if res.returncode != 0:
-                    raise RuntimeError(res.stderr.strip() or f"serve-mode _restore {mode_csv} failed")
+                    raise RuntimeError((res.stderr or "").strip() or f"serve-mode _restore {mode_csv} failed")
 
-                deadline = time.monotonic() + SWAP_TIMEOUT
-                while time.monotonic() < deadline:
-                    topo = self.get_topology(force=True)
+                # Target-only port polling: never run full OS/disk scans inside the wait loop.
+                ports = self.get_ports(meta)
+                deadline = self.clock() + SWAP_TIMEOUT
+                while self.clock() < deadline:
+                    probed = self._probe_engines(desired, ports)
+                    probed_map = {r["engine"]: r for r in probed}
+                    if will_evict:
+                        # Evicted engines are stopped by _restore; mark non-desired down immediately.
+                        for eng in running:
+                            if eng not in probed_map:
+                                probed_map[eng] = {"engine": eng, "port": ports.get(eng, 0), "up": False, "models": []}
+                    topo = self._merge_probed_into_cache(probed_map, meta)
                     if requested_model:
                         if requested_model in topo["model_to_backend"]:
                             with self.lock:
-                                self.last_activity_at = time.monotonic()
+                                self.last_activity_at = self.clock()
                             return topo
                     else:
                         up_set = {b["engine"] for b in topo["up_backends"]}
                         if all(e in up_set for e in desired):
                             with self.lock:
-                                self.last_activity_at = time.monotonic()
+                                self.last_activity_at = self.clock()
                             return topo
-                    time.sleep(1.0)
+                    self.sleep_fn(1.0)
                 raise RuntimeError(f"Timed out waiting for {requested_model or mode_csv}")
             finally:
                 self.swapping_to = None
@@ -438,7 +527,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
         if path in ("/health", "/router/status"):
-            topo = STATE.get_topology(force=True)
+            topo = STATE.get_status_topology()
             return self.send_json(200, {
                 "status": "ok" if topo["up_backends"] else "idle",
                 "listen": f"{LISTEN_HOST}:{LISTEN_PORT}",
@@ -466,8 +555,8 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             })
 
         if path in ("/v1/models", "/models"):
-            topo = STATE.get_topology(force=True)
-            catalog, _ = STATE.get_catalog(topo["meta"])
+            topo = STATE.get_topology(force=True, refresh_catalog=False)
+            catalog, _ = STATE.get_catalog(STATE.get_catalog_meta(force=False))
             seen = {model_id_of(m) for m in topo["merged_models"]}
             all_models = list(topo["merged_models"])
             if AUTO_SWAP_ENABLED:
@@ -493,7 +582,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 body = json.loads(raw.decode("utf-8")) if raw else {}
             except Exception:
                 return self.send_json(400, {"error": {"message": "Invalid JSON", "type": "invalid_request"}})
-            meta = STATE.get_meta(force=True)
+            meta = STATE.get_catalog_meta(force=True)
             catalog, _ = STATE.get_catalog(meta)
             target_model = body.get("model")
             engines = []
@@ -559,8 +648,11 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             backend, forward_body = self._pick_backend(topo, req_model, parsed, raw_body)
 
         if not backend and not no_swap and req_model:
-            catalog, _ = STATE.get_catalog(topo["meta"])
+            catalog, _ = STATE.get_catalog(STATE.get_catalog_meta(force=False))
             match = STATE.resolve_catalog(req_model, catalog)
+            if not match:
+                catalog, _ = STATE.get_catalog(STATE.get_catalog_meta(force=True))
+                match = STATE.resolve_catalog(req_model, catalog)
             if match:
                 canon_model, target_eng = match
                 if canon_model != req_model and isinstance(parsed, dict):
@@ -623,19 +715,17 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
             resp = conn.getresponse()
 
             self.send_response(resp.status, resp.reason)
-            is_chunked = False
             for k, v in resp.getheaders():
                 lk = k.lower()
                 if lk in ("connection", "keep-alive", "transfer-encoding"):
-                    if lk == "transfer-encoding" and "chunked" in v.lower():
-                        is_chunked = True
                     continue
                 self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
 
+            read_chunk = getattr(resp, "read1", resp.read)
             while True:
-                chunk = resp.read(4096)
+                chunk = read_chunk(4096)
                 if not chunk:
                     break
                 self.wfile.write(chunk)

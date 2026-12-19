@@ -4,28 +4,23 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class AboutWindow: NSObject, NSWindowDelegate {
+final class AboutWindow {
 	static let shared = AboutWindow()
-	private var window: NSWindow?
+	private var managed: ManagedWindow<AboutView>?
 
 	func show(controller: Controller) {
-		if window == nil {
-			let win = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: 344, height: 332),
+		if managed == nil {
+			managed = ManagedWindow(
+				title: "About Serve Mode",
+				size: NSSize(width: 344, height: 332),
 				styleMask: [.titled, .closable],
-				backing: .buffered,
-				defer: false
-			)
-			win.title = "About Serve Mode"
-			win.isReleasedWhenClosed = false
-			win.contentView = NSHostingView(rootView: AboutView(controller: controller))
-			win.center()
-			win.delegate = self
-			self.window = win
+				onShow: { controller.checkForUpdates(force: false, allowAutoInstall: false) },
+				onVisibilityChange: { controller.setSurfaceVisible("about", visible: $0) }
+			) {
+				AboutView(controller: controller)
+			}
 		}
-		controller.checkForUpdates(force: false, allowAutoInstall: false)
-		NSApp.activate(ignoringOtherApps: true)
-		window?.makeKeyAndOrderFront(nil)
+		managed?.show()
 	}
 }
 

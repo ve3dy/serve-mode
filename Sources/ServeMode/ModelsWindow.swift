@@ -9,121 +9,72 @@ final class ModelsWindowState: ObservableObject {
 	@Published var searchText = ""
 	@Published var sortOrder: ModelSortOrder = .selectedFirst
 	@Published var focusSearchNonce = 0
-}
 
-enum ModelSortOrder: String, CaseIterable, Identifiable {
-	case selectedFirst = "Selected first"
-	case nameAsc = "Name (A–Z)"
-	case sizeDesc = "Largest first"
-	case sizeAsc = "Smallest first"
+	// Memoized derived catalog snapshot (recomputed only when inputs change).
+	private(set) var cachedAllEntries: [ModelCatalogEntry] = []
+	private(set) var cachedFilteredEntries: [ModelCatalogEntry] = []
+	private(set) var cachedTotalDiskGiB: Double = 0
+	private(set) var cachedShownDiskGiB: Double = 0
+	private(set) var cachedSelectedCount: Int = 0
+	private var lastStatus: Status?
+	private var lastSelected: [EngineID: [String]] = [:]
+	private var lastFilter: EngineID?
+	private var lastSearch = ""
+	private var lastSort: ModelSortOrder = .selectedFirst
+	private var hasSnapshot = false
 
-	var id: String { rawValue }
-}
-
-@MainActor
-final class ModelsWindow: NSObject, NSWindowDelegate {
-	static let shared = ModelsWindow()
-	private var window: NSWindow?
-	private let state = ModelsWindowState()
-
-	func show(controller: Controller, engine: EngineID? = nil, focusSearch: Bool = false) {
-		state.engineFilter = engine
-		if focusSearch {
-			state.focusSearchNonce += 1
+	func refreshDerived(from controller: Controller) {
+		let st = controller.status
+		let sel = controller.selectedModels
+		if hasSnapshot,
+		   lastStatus == st,
+		   lastSelected == sel,
+		   lastFilter == engineFilter,
+		   lastSearch == searchText,
+		   lastSort == sortOrder {
+			return
 		}
-		if window == nil {
-			let win = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
-				styleMask: [.titled, .closable, .miniaturizable, .resizable],
-				backing: .buffered,
-				defer: false
-			)
-			win.title = "Models"
-			win.isReleasedWhenClosed = false
-			win.contentView = NSHostingView(rootView: ModelsView(controller: controller, state: state))
-			win.center()
-			win.setFrameAutosaveName("ServeModeModels")
-			win.delegate = self
-			self.window = win
+		hasSnapshot = true
+		lastStatus = st
+		lastSelected = sel
+		lastFilter = engineFilter
+		lastSearch = searchText
+		lastSort = sortOrder
+
+		guard let status = st else {
+			cachedAllEntries = []
+			cachedFilteredEntries = []
+			cachedTotalDiskGiB = 0
+			cachedShownDiskGiB = 0
+			cachedSelectedCount = 0
+			return
 		}
-		controller.refresh()
-		NSApp.activate(ignoringOtherApps: true)
-		window?.makeKeyAndOrderFront(nil)
-	}
-}
 
-struct ModelCatalogEntry: Identifiable, Equatable {
-	let engine: EngineID
-	let model: ModelInfo
-	let isSelected: Bool
-	let isLive: Bool
-
-	var id: String { "\(engine.rawValue)::\(model.id)" }
-}
-
-struct ModelsView: View {
-	@ObservedObject var controller: Controller
-	@ObservedObject var state: ModelsWindowState
-	@FocusState private var searchFocused: Bool
-	@State private var banner: String?
-
-	private var visibleEngines: [EngineID] {
-		controller.status?.visibleEngines ?? EngineID.allCases
-	}
-
-	private var allEntries: [ModelCatalogEntry] {
-		guard let status = controller.status else { return [] }
-		var out: [ModelCatalogEntry] = []
-		for eng in visibleEngines {
-			let sel = Set(controller.selectedModels[eng] ?? controller.baselineModels(for: eng, in: status))
+		let visible = status.visibleEngines
+		var all: [ModelCatalogEntry] = []
+		for eng in visible {
+			let chosen = Set(sel[eng] ?? controller.baselineModels(for: eng, in: status))
 			let live = Set(status.isAnswering(eng) ? status.models(for: eng) : [])
 			for m in status.availableModels(for: eng) {
-				out.append(ModelCatalogEntry(
+				all.append(ModelCatalogEntry(
 					engine: eng,
 					model: m,
-					isSelected: sel.contains(m.id),
+					isSelected: chosen.contains(m.id),
 					isLive: live.contains(m.id)
 				))
 			}
 		}
-		return out
-	}
 
-	private var engineCounts: [(engine: EngineID, count: Int)] {
-		guard let status = controller.status else { return [] }
-		return visibleEngines.compactMap { eng in
-			let c = status.availableModels(for: eng).count
-			return c > 0 ? (eng, c) : nil
-		}
-	}
-
-	/// Engine currently in scope (explicit filter chip, or the sole installed engine with models).
-	private var scopedEngine: EngineID? {
-		if let ef = state.engineFilter { return ef }
-		return engineCounts.count == 1 ? engineCounts[0].engine : nil
-	}
-
-	/// Installed engines with models that support concurrent multi-model serving.
-	private var multiCapableEngines: [EngineID] {
-		engineCounts.map(\.engine).filter(\.supportsMultiModel)
-	}
-
-	private var showFilterBar: Bool {
-		engineCounts.count > 1 || (scopedEngine?.supportsMultiModel == true)
-	}
-
-	private var filteredEntries: [ModelCatalogEntry] {
-		let q = state.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 		let tokens = q.split(separator: " ").map(String.init)
-
-		var list = allEntries.filter { entry in
-			if let ef = state.engineFilter, entry.engine != ef { return false }
+		var list = all.filter { entry in
+			if let ef = engineFilter, entry.engine != ef { return false }
 			guard !tokens.isEmpty else { return true }
 			let haystack = "\(entry.model.name) \(entry.model.id) \(entry.engine.displayName) \(entry.engine.rawValue)".lowercased()
 			return tokens.allSatisfy { haystack.contains($0) }
 		}
 
-		switch state.sortOrder {
+		switch sortOrder {
 		case .selectedFirst:
 			list.sort { a, b in
 				if a.isLive != b.isLive { return a.isLive }
@@ -149,11 +100,15 @@ struct ModelsView: View {
 				return a.model.name.localizedCaseInsensitiveCompare(b.model.name) == .orderedAscending
 			}
 		}
-		return list
+
+		cachedAllEntries = all
+		cachedFilteredEntries = list
+		cachedTotalDiskGiB = Self.diskFootprintGiB(for: all)
+		cachedShownDiskGiB = Self.diskFootprintGiB(for: list)
+		cachedSelectedCount = all.filter(\.isSelected).count
 	}
 
-	/// Deduplicate shared local paths when computing total disk footprint across engines.
-	private func diskFootprintGiB(for entries: [ModelCatalogEntry]) -> Double {
+	private static func diskFootprintGiB(for entries: [ModelCatalogEntry]) -> Double {
 		var seenPaths = Set<String>()
 		var total = 0.0
 		for e in entries {
@@ -165,12 +120,92 @@ struct ModelsView: View {
 		}
 		return total
 	}
+}
+
+enum ModelSortOrder: String, CaseIterable, Identifiable {
+	case selectedFirst = "Selected first"
+	case nameAsc = "Name (A–Z)"
+	case sizeDesc = "Largest first"
+	case sizeAsc = "Smallest first"
+
+	var id: String { rawValue }
+}
+
+@MainActor
+final class ModelsWindow {
+	static let shared = ModelsWindow()
+	private var managed: ManagedWindow<ModelsView>?
+	private let state = ModelsWindowState()
+
+	func show(controller: Controller, engine: EngineID? = nil, focusSearch: Bool = false) {
+		state.engineFilter = engine
+		if focusSearch {
+			state.focusSearchNonce += 1
+		}
+		if managed == nil {
+			managed = ManagedWindow(
+				title: "Models",
+				size: NSSize(width: 760, height: 560),
+				autosaveName: "ServeModeModels",
+				onShow: { controller.refresh(light: false) },
+				onVisibilityChange: { controller.setSurfaceVisible("models", visible: $0) }
+			) { [state] in
+				ModelsView(controller: controller, state: state)
+			}
+		}
+		managed?.show()
+	}
+}
+
+struct ModelCatalogEntry: Identifiable, Equatable {
+	let engine: EngineID
+	let model: ModelInfo
+	let isSelected: Bool
+	let isLive: Bool
+
+	var id: String { "\(engine.rawValue)::\(model.id)" }
+}
+
+struct ModelsView: View {
+	@ObservedObject var controller: Controller
+	@ObservedObject var state: ModelsWindowState
+	@FocusState private var searchFocused: Bool
+	@State private var banner: String?
+
+	private var visibleEngines: [EngineID] {
+		controller.status?.visibleEngines ?? EngineID.allCases
+	}
+
+	private var engineCounts: [(engine: EngineID, count: Int)] {
+		guard let status = controller.status else { return [] }
+		return visibleEngines.compactMap { eng in
+			let c = status.availableModels(for: eng).count
+			return c > 0 ? (eng, c) : nil
+		}
+	}
+
+	/// Engine currently in scope (explicit filter chip, or the sole installed engine with models).
+	private var scopedEngine: EngineID? {
+		if let ef = state.engineFilter { return ef }
+		return engineCounts.count == 1 ? engineCounts[0].engine : nil
+	}
+
+	/// Installed engines with models that support concurrent multi-model serving.
+	private var multiCapableEngines: [EngineID] {
+		engineCounts.map(\.engine).filter(\.supportsMultiModel)
+	}
+
+	private var showFilterBar: Bool {
+		engineCounts.count > 1 || (scopedEngine?.supportsMultiModel == true)
+	}
 
 	var body: some View {
-		let entries = allEntries
-		let shown = filteredEntries
-		let totalDisk = diskFootprintGiB(for: entries)
-		let selectedTotal = entries.filter(\.isSelected).count
+		let _ = state.refreshDerived(from: controller)
+		let entries = state.cachedAllEntries
+		let shown = state.cachedFilteredEntries
+		let totalDisk = state.cachedTotalDiskGiB
+		let shownDisk = state.cachedShownDiskGiB
+		let selectedTotal = state.cachedSelectedCount
 
 		VStack(spacing: 0) {
 			headerBar(totalCount: entries.count, totalDiskGiB: totalDisk, selectedCount: selectedTotal)
@@ -184,7 +219,7 @@ struct ModelsView: View {
 			Divider()
 			modelList(allCount: entries.count, shown: shown)
 			Divider()
-			footerBar(allCount: entries.count, shownCount: shown.count, shownDiskGiB: diskFootprintGiB(for: shown))
+			footerBar(allCount: entries.count, shownCount: shown.count, shownDiskGiB: shownDisk)
 		}
 		.frame(minWidth: 660, minHeight: 440)
 		.onChange(of: state.focusSearchNonce) { _, _ in

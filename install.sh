@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ve3dy/serve-mode/main/install.sh | bash
 # Optional env:
-#   SERVE_MODE_VERSION=v0.3.5   install a specific release tag (default: latest)
+#   SERVE_MODE_VERSION=v0.4.0   install a specific release tag (default: latest)
 #   SERVE_MODE_REPO=ve3dy/serve-mode
 set -euo pipefail
 
@@ -76,6 +76,7 @@ mv "$TMP/ServeMode.app" "$APP"
 
 ln -sf "$APP/Contents/Resources/bin/serve-mode" "$BIN_DIR/serve-mode"
 ln -sf "$APP/Contents/Resources/bin/serve-mode-router" "$BIN_DIR/serve-mode-router"
+ln -sf "$APP/Contents/Resources/bin/serve_mode_core.py" "$BIN_DIR/serve_mode_core.py"
 
 PLIST_SRC="$APP/Contents/Resources/$LABEL.plist"
 if [[ -f "$PLIST_SRC" ]]; then

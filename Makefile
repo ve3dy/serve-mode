@@ -19,7 +19,7 @@ SOURCES   := $(wildcard Sources/ServeMode/*.swift)
 
 build: $(BUILD_BIN)
 
-$(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Resources/TensorFoldIcon.png Resources/SushiIcon.png Resources/$(LABEL).plist bin/serve-mode bin/serve-mode-router VERSION Makefile
+$(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Resources/TensorFoldIcon.png Resources/SushiIcon.png Resources/$(LABEL).plist bin/serve-mode bin/serve-mode-router bin/serve_mode_core.py VERSION Makefile
 	rm -rf $(BUILD_APP)
 	mkdir -p $(BUILD_APP)/Contents/MacOS $(BUILD_APP)/Contents/Resources/bin
 	sed 's|@VERSION@|$(VERSION)|g' Resources/Info.plist > $(BUILD_APP)/Contents/Info.plist
@@ -30,7 +30,8 @@ $(BUILD_BIN): $(SOURCES) Resources/Info.plist Resources/AppIcon.icns Resources/T
 	cp VERSION $(BUILD_APP)/Contents/Resources/VERSION
 	cp bin/serve-mode $(BUILD_APP)/Contents/Resources/bin/serve-mode
 	cp bin/serve-mode-router $(BUILD_APP)/Contents/Resources/bin/serve-mode-router
-	chmod +x $(BUILD_APP)/Contents/Resources/bin/serve-mode $(BUILD_APP)/Contents/Resources/bin/serve-mode-router
+	cp bin/serve_mode_core.py $(BUILD_APP)/Contents/Resources/bin/serve_mode_core.py
+	chmod +x $(BUILD_APP)/Contents/Resources/bin/serve-mode $(BUILD_APP)/Contents/Resources/bin/serve-mode-router $(BUILD_APP)/Contents/Resources/bin/serve_mode_core.py
 	swiftc -O -swift-version 5 -target arm64-apple-macos15 -o $@ $(SOURCES)
 	codesign --force --sign - $(BUILD_APP)
 
@@ -38,6 +39,7 @@ install: build
 	mkdir -p $(HOME)/.local/bin
 	ln -sf "$(CURDIR)/bin/serve-mode" $(HOME)/.local/bin/serve-mode
 	ln -sf "$(CURDIR)/bin/serve-mode-router" $(HOME)/.local/bin/serve-mode-router
+	ln -sf "$(CURDIR)/bin/serve_mode_core.py" $(HOME)/.local/bin/serve_mode_core.py
 	launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	pkill -x $(APP_NAME) || true
 	mkdir -p $(HOME)/Applications
@@ -61,13 +63,19 @@ uninstall:
 	launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	rm -rf $(APP) $(AGENT)
 
+TEST_SWIFT_SOURCES := $(filter-out Sources/ServeMode/main.swift,$(SOURCES))
+
 test:
 	zsh -n bin/serve-mode
-	python3 -m py_compile bin/serve-mode-router
+	python3 -m py_compile bin/serve_mode_core.py bin/serve-mode-router
 	bash -n install.sh
 	tests/heavy-jobs.zsh
 	tests/darkbloom-models.zsh
 	tests/tensorfold-serve.zsh
+	python3 tests/core-and-router.py
+	mkdir -p build
+	swiftc -swift-version 5 -target arm64-apple-macos15 -o build/ServeModeTests $(TEST_SWIFT_SOURCES) tests/swift-tests.swift
+	./build/ServeModeTests
 
 clean:
 	rm -rf build $(DIST_DIR)

@@ -15,9 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		controller.notifyIfJustUpdated()
 		controller.refresh()
 		controller.restoreOnBoot()
-		// Keeps the icon current; opening the panel refreshes too.
+		// Visibility-aware background poll: light RAM/port poll when hidden, full catalog when a window is open.
 		let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
-			MainActor.assumeIsolated { self?.controller.refresh() }
+			MainActor.assumeIsolated { self?.controller.pollTick() }
 		}
 		RunLoop.main.add(timer, forMode: .common)
 		self.timer = timer

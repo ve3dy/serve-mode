@@ -1,40 +1,34 @@
 // Native "Memory & Processes" task-manager window sharing ServeMode's Operate-mode tokens:
 // grouped GUI apps, LLM engines with real icons, Deep Clean, and Metal Working Set Limit controls.
 import AppKit
+import Combine
 import SwiftUI
 
 @MainActor
-final class ProcessManagerWindow: NSObject, NSWindowDelegate {
+final class ProcessManagerWindow {
 	static let shared = ProcessManagerWindow()
-	private var window: NSWindow?
+	private var managed: ManagedWindow<ProcessManagerView>?
 	private var model: ProcessManagerModel?
 
 	func show(controller: Controller) {
-		if window == nil {
+		if managed == nil {
 			let model = ProcessManagerModel(controller: controller)
 			self.model = model
-			let win = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
-				styleMask: [.titled, .closable, .miniaturizable, .resizable],
-				backing: .buffered,
-				defer: false
-			)
-			win.title = "Memory & Processes"
-			win.isReleasedWhenClosed = false
-			win.contentView = NSHostingView(rootView: ProcessManagerView(model: model))
-			win.center()
-			win.setFrameAutosaveName("ServeModeProcessManager")
-			win.delegate = self
-			self.window = win
+			managed = ManagedWindow(
+				title: "Memory & Processes",
+				size: NSSize(width: 760, height: 540),
+				autosaveName: "ServeModeProcessManager",
+				onShow: { model.start() },
+				onClose: {
+					model.stop()
+					model.cancelMetalDraft()
+				},
+				onVisibilityChange: { controller.setSurfaceVisible("procs", visible: $0) }
+			) {
+				ProcessManagerView(model: model)
+			}
 		}
-		model?.start()
-		NSApp.activate(ignoringOtherApps: true)
-		window?.makeKeyAndOrderFront(nil)
-	}
-
-	func windowWillClose(_ notification: Notification) {
-		model?.stop()
-		model?.cancelMetalDraft()
+		managed?.show()
 	}
 }
 
@@ -55,31 +49,27 @@ final class ProcessManagerModel: ObservableObject {
 	@Published private(set) var loading = false
 	@Published private(set) var busyIDs: Set<String> = []
 	@Published private(set) var banner: String?
-	@Published var filterTab: ProcessFilterTab = .all
-	@Published var searchText = ""
-	@Published var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
-	@Published private(set) var metalDraftDirty = false
-	@Published private(set) var applyingMetal = false
-	private var optimisticMetalMB: Int?
+	@Published var filterTab: ProcessFilterTab = .all { didSet { recomputeDerived() } }
+	@Published var searchText = "" { didSet { recomputeDerived() } }
+	@Published private(set) var filteredItems: [ProcItem] = []
+	@Published private(set) var reclaimableAppsGiB: Double = 0
 
+	private var metalCancellable: AnyCancellable?
 	private var timer: Timer?
 
 	init(controller: Controller) {
 		self.controller = controller
-		self.metalDraftGiB = controller.metalDraftGiB
+		self.metalCancellable = controller.metal.objectWillChange.sink { [weak self] _ in
+			self?.objectWillChange.send()
+		}
 	}
 
-	var effectiveMetalMB: Int {
-		optimisticMetalMB ?? snapshot?.memory.metal_wired_limit_mb ?? controller.effectiveMetalMB
-	}
-
-	var effectiveMetalGiB: Double {
-		MetalLimit.effectiveGiB(wiredLimitMB: effectiveMetalMB)
-	}
-
-	var metalHasUnsavedChange: Bool {
-		metalDraftDirty && Int(metalDraftGiB.rounded()) != Int(effectiveMetalGiB.rounded())
-	}
+	var metalDraftGiB: Double { controller.metal.draftGiB }
+	var metalDraftDirty: Bool { controller.metal.draftDirty }
+	var applyingMetal: Bool { controller.metal.applying }
+	var effectiveMetalMB: Int { controller.metal.effectiveMB }
+	var effectiveMetalGiB: Double { controller.metal.effectiveGiB }
+	var metalHasUnsavedChange: Bool { controller.metal.hasUnsavedChange }
 
 	func start() {
 		refresh(force: true)
@@ -97,26 +87,26 @@ final class ProcessManagerModel: ObservableObject {
 	func refresh(force: Bool = false) {
 		if loading && !force { return }
 		loading = true
-		ServeModeScript.procs { [weak self] snap, err in
+		controller.client.procs { [weak self] snap, err in
 			guard let self else { return }
 			self.loading = false
 			if let snap {
-				self.snapshot = snap
-				if let opt = self.optimisticMetalMB, snap.memory.metal_wired_limit_mb == opt {
-					self.optimisticMetalMB = nil
+				if self.snapshot != snap {
+					self.snapshot = snap
+					self.recomputeDerived()
 				}
-				if !self.metalDraftDirty {
-					self.metalDraftGiB = MetalLimit.snappedGiB(self.effectiveMetalGiB)
-				}
+				self.controller.metal.sync(wiredLimitMB: snap.memory.metal_wired_limit_mb)
 			}
-			self.errorText = err
+			if self.errorText != err {
+				self.errorText = err
+			}
 		}
 	}
 
-	var filteredItems: [ProcItem] {
+	private func recomputeDerived() {
 		let items = snapshot?.items ?? []
 		let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-		return items.filter { item in
+		let filtered = items.filter { item in
 			switch filterTab {
 			case .all: break
 			case .apps: if item.kind != "app" { return false }
@@ -129,12 +119,15 @@ final class ProcessManagerModel: ObservableObject {
 				|| item.command.lowercased().contains(q)
 				|| (item.bundle_id?.lowercased().contains(q) == true)
 		}
-	}
-
-	var reclaimableAppsGiB: Double {
-		(snapshot?.items ?? [])
+		if filteredItems != filtered {
+			filteredItems = filtered
+		}
+		let reclaim = items
 			.filter { $0.kind == "app" && !$0.protected }
 			.reduce(0) { $0 + $1.rss_gib }
+		if reclaimableAppsGiB != reclaim {
+			reclaimableAppsGiB = reclaim
+		}
 	}
 
 	func showBanner(_ text: String) {
@@ -159,28 +152,18 @@ final class ProcessManagerModel: ObservableObject {
 	}
 
 	func updateMetalDraft(_ gib: Double) {
-		metalDraftGiB = MetalLimit.snappedGiB(gib)
-		metalDraftDirty = true
+		controller.metal.updateDraft(gib)
 	}
 
 	func cancelMetalDraft() {
-		metalDraftDirty = false
-		metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
+		controller.metal.cancelDraft()
 	}
 
 	func applyMetalLimit(gib: Int?) {
-		let targetMB = gib.map { $0 * 1024 } ?? 0
-		optimisticMetalMB = targetMB
-		metalDraftDirty = false
-		metalDraftGiB = MetalLimit.snappedGiB(MetalLimit.effectiveGiB(wiredLimitMB: targetMB))
-		applyingMetal = true
 		controller.applyMetalLimit(gib: gib) { [weak self] ok in
 			guard let self else { return }
-			self.applyingMetal = false
 			if ok {
 				self.showBanner(gib.map { "Metal limit: \($0) GB" } ?? "Metal limit: Auto")
-			} else {
-				self.optimisticMetalMB = nil
 			}
 			self.refresh(force: true)
 		}

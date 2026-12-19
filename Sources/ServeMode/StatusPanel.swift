@@ -80,7 +80,8 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 
 	private func show() {
 		guard let button = statusItem.button else { return }
-		controller.refresh()
+		controller.setSurfaceVisible("popover", visible: true)
+		controller.refresh(light: false)
 		controller.refreshEngineCatalog(force: false)
 		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
 		NSRunningApplication.current.activate()
@@ -93,6 +94,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 
 	func popoverDidClose(_ notification: Notification) {
 		statusItem.button?.highlight(false)
+		controller.setSurfaceVisible("popover", visible: false)
 		controller.discardUnsavedDrafts()
 	}
 
@@ -599,23 +601,23 @@ private struct RunnerRow: View {
 		let memStr = mem >= 1 ? " · \(formatGiB(mem))" : ""
 		if willStop { return "Will stop\(memStr)" }
 		if willReload {
-			if selectedModels.count == 1 { return "Will reload · \(shortModelName(selectedModels[0]))" }
+			if selectedModels.count == 1 { return "Will reload · \(s.displayModelName(selectedModels[0], for: engine))" }
 			return "Will reload · \(plural(selectedModels.count, "model"))"
 		}
 		if willStart {
-			if selectedModels.count == 1 { return "Will start · \(shortModelName(selectedModels[0]))" }
+			if selectedModels.count == 1 { return "Will start · \(s.displayModelName(selectedModels[0], for: engine))" }
 			if selectedModels.count > 1 { return "Will start · \(plural(selectedModels.count, "model"))" }
 			return "Will start"
 		}
 		if answering {
 			let live = s.models(for: engine)
-			if live.count == 1 { return "\(shortModelName(live[0]))\(memStr)" }
+			if live.count == 1 { return "\(s.displayModelName(live[0], for: engine))\(memStr)" }
 			if live.count > 1 { return "\(plural(live.count, "model"))\(memStr)" }
 			return "Answering\(memStr)"
 		}
 		if running { return "Starting…" }
 		if !selectedModels.isEmpty {
-			if selectedModels.count == 1 { return shortModelName(selectedModels[0]) }
+			if selectedModels.count == 1 { return s.displayModelName(selectedModels[0], for: engine) }
 			return "\(plural(selectedModels.count, "model")) ready"
 		}
 		return "Stopped"
@@ -1398,19 +1400,3 @@ private struct PanelDivider: View {
 // MARK: Formatting
 
 private func plural(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
-
-private func shortModelName(_ id: String) -> String {
-	let base = id.split(separator: "/").last.map(String.init) ?? id
-	let low = base.lowercased()
-	if low.contains("deepseek-v4.1") {
-		if low.contains("uncensored") || low.contains("abliterated") {
-			return "DeepSeek-V4.1 Uncensored"
-		}
-		return "DeepSeek-V4.1"
-	}
-	if base.contains("Qwen4-35B") { return "Qwen4-35B oQ8" }
-	if low.contains("inkling-2-small") { return "Inkling-2-Small" }
-	if base.contains("gemma-4-26b") { return "Gemma 4 26B" }
-	if base.contains("gpt-oss-20b") { return "GPT-OSS 20B" }
-	return base.count > 22 ? String(base.prefix(21)) + "…" : base
-}

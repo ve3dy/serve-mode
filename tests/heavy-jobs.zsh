@@ -3,6 +3,7 @@
 # Expects app-bundle processes (and their helpers) skipped, plain script jobs listed.
 set -u
 script=${0:A:h:h}/bin/serve-mode
+export SERVE_MODE_CORE_PY="${script:h}/serve_mode_core.py"
 # Load only the functions and settings (everything before the command dispatch).
 source <(sed '/^case \${1:-} in/,$d' "$script")
 

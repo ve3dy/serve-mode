@@ -4,32 +4,28 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class EnginesWindow: NSObject, NSWindowDelegate {
+final class EnginesWindow {
 	static let shared = EnginesWindow()
-	private var window: NSWindow?
+	private var managed: ManagedWindow<EnginesView>?
 
 	func show(controller: Controller) {
-		if window == nil {
-			let win = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
-				styleMask: [.titled, .closable, .miniaturizable, .resizable],
-				backing: .buffered,
-				defer: false
-			)
-			win.title = "Engines"
-			win.isReleasedWhenClosed = false
-			win.contentView = NSHostingView(rootView: EnginesView(controller: controller))
-			win.center()
-			win.setFrameAutosaveName("ServeModeEngines")
-			win.delegate = self
-			self.window = win
+		if managed == nil {
+			managed = ManagedWindow(
+				title: "Engines",
+				size: NSSize(width: 700, height: 600),
+				autosaveName: "ServeModeEngines",
+				onShow: {
+					if controller.engineCatalog == nil {
+						controller.refreshEngineCatalog(force: false)
+					}
+					controller.checkEngineUpdates(force: false)
+				},
+				onVisibilityChange: { controller.setSurfaceVisible("engines", visible: $0) }
+			) {
+				EnginesView(controller: controller)
+			}
 		}
-		if controller.engineCatalog == nil {
-			controller.refreshEngineCatalog(force: false)
-		}
-		controller.checkEngineUpdates(force: false)
-		NSApp.activate(ignoringOtherApps: true)
-		window?.makeKeyAndOrderFront(nil)
+		managed?.show()
 	}
 }
 

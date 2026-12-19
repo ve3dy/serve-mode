@@ -96,30 +96,65 @@ final class Controller: ObservableObject {
 	private var modelSaveInFlight: Set<EngineID> = []
 	private var modelSaveQueued: [EngineID: [String]] = [:]
 	private var lastModelMutationAt: [EngineID: Date] = [:]
-	// Metal limit draft state (explicit Apply / Auto; zero snap-back on poll).
-	@Published private(set) var metalDraftGiB: Double = MetalLimit.snappedGiB(MetalLimit.recommendedWorkingSetGiB)
-	@Published private(set) var metalDraftDirty = false
-	@Published private(set) var applyingMetal = false
-	/// Optimistic override while `sysctl` settles so the slider and bar never flicker back.
-	@Published private var optimisticMetalMB: Int?
+	let client: ServeModeClient
+	let prompts: UserPrompting
+	let metal: MetalLimitStore
+	private var metalCancellable: AnyCancellable?
+	private var activeSurfaces: Set<String> = []
 
 	var onChange: () -> Void = {}
 	/// Lighter callback for live draft UI edits (slider drag) that don't need menu-bar icon redraws.
 	var onDraftChange: () -> Void = {}
 	var onFlash: (String) -> Void = { _ in }
 
-	var effectiveMetalMB: Int {
-		optimisticMetalMB ?? status?.metal_wired_limit_mb ?? 0
+	init(
+		client: ServeModeClient? = nil,
+		prompts: UserPrompting? = nil
+	) {
+		let resolvedClient = client ?? CLIServeModeClient.shared
+		let resolvedPrompts = prompts ?? AppKitPrompting.shared
+		self.client = resolvedClient
+		self.prompts = resolvedPrompts
+		self.metal = MetalLimitStore(client: resolvedClient, prompts: resolvedPrompts)
+		self.metal.onDraftChange = { [weak self] in self?.onDraftChange() }
+		self.metal.onCommitted = { [weak self] gib in
+			guard let self else { return }
+			self.onFlash(gib.map { "Metal \($0) GB" } ?? "Metal Auto")
+			self.onChange()
+			self.refresh(light: true)
+		}
+		self.metalCancellable = self.metal.objectWillChange.sink { [weak self] _ in
+			self?.objectWillChange.send()
+		}
 	}
 
-	var effectiveMetalGiB: Double {
-		MetalLimit.effectiveGiB(wiredLimitMB: effectiveMetalMB)
+	var metalDraftGiB: Double { metal.draftGiB }
+	var metalDraftDirty: Bool { metal.draftDirty }
+	var applyingMetal: Bool { metal.applying }
+	var effectiveMetalMB: Int { metal.effectiveMB }
+	var effectiveMetalGiB: Double { metal.effectiveGiB }
+	var metalHasUnsavedChange: Bool { metal.hasUnsavedChange }
+
+	/// Visibility-aware telemetry tracking: hidden tray ticks run `--light` (no model catalog walk).
+	var hasVisibleSurface: Bool { !activeSurfaces.isEmpty }
+
+	func setSurfaceVisible(_ name: String, visible: Bool) {
+		let wasVisible = hasVisibleSurface
+		if visible {
+			activeSurfaces.insert(name)
+			if !wasVisible || status?.available_models == nil {
+				refresh(light: false)
+			}
+		} else {
+			activeSurfaces.remove(name)
+		}
 	}
 
-	var metalHasUnsavedChange: Bool {
-		let draftInt = Int(metalDraftGiB.rounded())
-		let currentInt = Int(effectiveMetalGiB.rounded())
-		return metalDraftDirty && draftInt != currentInt
+	/// Adaptive background poll tick invoked by AppDelegate's 10 s timer.
+	func pollTick() {
+		if isTransitioning { return }
+		let needFull = hasVisibleSurface || status?.available_models == nil
+		refresh(light: !needFull)
 	}
 
 	var isTransitioning: Bool {
@@ -163,30 +198,37 @@ final class Controller: ObservableObject {
 		return status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
 	}
 
-	func refresh() {
+	func refresh(light: Bool = false) {
 		guard !refreshing else { return }
 		refreshing = true
 		let startedAt = Date()
-		ServeModeScript.status { status, error in
+		let effectiveLight = light && (status?.available_models != nil)
+		client.status(light: effectiveLight) { [weak self] rawStatus, error in
+			guard let self else { return }
 			self.refreshing = false
-			if let status {
-				self.status = status
-				self.syncFromStatus(status, fetchedAt: startedAt)
+			var changed = false
+			if let rawStatus {
+				let merged = rawStatus.mergingCatalog(from: self.status)
+				if self.status != merged {
+					self.status = merged
+					changed = true
+				}
+				self.syncFromStatus(merged, fetchedAt: startedAt)
 			}
-			self.statusError = error
-			self.onChange()
+			if self.statusError != error {
+				self.statusError = error
+				changed = true
+			}
+			if changed || self.isTransitioning {
+				self.onChange()
+			}
 		}
 	}
 
 	private func syncFromStatus(_ status: Status, fetchedAt: Date) {
-		if let opt = optimisticMetalMB, status.metal_wired_limit_mb == opt {
-			optimisticMetalMB = nil
-		}
-		if let au = status.auto_update {
+		metal.sync(wiredLimitMB: status.metal_wired_limit_mb)
+		if let au = status.auto_update, autoUpdateEnabled != au {
 			autoUpdateEnabled = au
-		}
-		if !metalDraftDirty {
-			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
 		}
 		if !selectionDirty && !isTransitioning {
 			selectedEngines = status.runningEngines
@@ -231,7 +273,7 @@ final class Controller: ObservableObject {
 	}
 
 	func restoreOnBoot() {
-		ServeModeScript.run(["restore"]) { [weak self] result in
+		client.run(["restore"]) { [weak self] result in
 			guard let self else { return }
 			if result.status == 0 {
 				let restoring = Self.parseRestoringEngines(from: result.stdout)
@@ -451,7 +493,7 @@ final class Controller: ObservableObject {
 
 	private func runModelSave(engine: EngineID, models: [String], generation: Int) {
 		modelSaveInFlight.insert(engine)
-		ServeModeScript.setModels(engine: engine, models: models) { [weak self] _ in
+		client.setModels(engine: engine, models: models) { [weak self] _ in
 			guard let self else { return }
 			if let queued = self.modelSaveQueued.removeValue(forKey: engine) {
 				let nextGen = self.modelSaveGeneration[engine] ?? generation
@@ -490,7 +532,7 @@ final class Controller: ObservableObject {
 		let rest = Array(items.dropFirst())
 		let (eng, models) = first
 		modelSaveInFlight.insert(eng)
-		ServeModeScript.setModels(engine: eng, models: models) { [weak self] _ in
+		client.setModels(engine: eng, models: models) { [weak self] _ in
 			guard let self else { return }
 			self.lastModelMutationAt[eng] = Date()
 			self.modelSaveInFlight.remove(eng)
@@ -533,14 +575,16 @@ final class Controller: ObservableObject {
 		}
 
 		setBusy("Checking jobs…")
-		ServeModeScript.status { fresh, _ in
-			if let fresh { self.status = fresh }
+		client.status(light: true) { [weak self] rawFresh, _ in
+			guard let self else { return }
+			let fresh = rawFresh?.mergingCatalog(from: self.status)
+			if let fresh, self.status != fresh { self.status = fresh }
 			self.setBusy(nil)
 			let current = fresh ?? self.status
 			let jobs = current?.heavy_jobs ?? []
 			var args = ["serve", csv]
 			if !jobs.isEmpty {
-				guard Alerts.confirmHeavyJobs(jobs, targetLabel: label) else { return }
+				guard self.prompts.confirmHeavyJobs(jobs, targetLabel: label) else { return }
 				args.append("--stop-jobs")
 			}
 			if keepApps {
@@ -569,12 +613,12 @@ final class Controller: ObservableObject {
 			)
 
 			self.persistModelsSequentially(modelsToSave) {
-				ServeModeScript.run(args) { result in
+				self.client.run(args) { result in
 					if result.status != 0 {
 						self.endTransition()
-						Alerts.showFailure("serve-mode \(csv) failed", result)
+						self.prompts.showFailure("serve-mode \(csv) failed", result)
 					}
-					self.refresh()
+					self.refresh(light: true)
 				}
 			}
 		}
@@ -613,7 +657,7 @@ final class Controller: ObservableObject {
 		transitionDeadline = Date().addingTimeInterval(timeoutSecs)
 		transitionTimer?.invalidate()
 		let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-			MainActor.assumeIsolated { self?.refresh() }
+			MainActor.assumeIsolated { self?.refresh(light: true) }
 		}
 		RunLoop.main.add(t, forMode: .common)
 		transitionTimer = t
@@ -668,28 +712,21 @@ final class Controller: ObservableObject {
 		onChange()
 	}
 
-	// MARK: Metal Working Set Limit (explicit Apply + Auto)
+	// MARK: Metal Working Set Limit (delegated to shared MetalLimitStore)
 
 	func updateMetalDraft(_ gib: Double) {
-		let snapped = MetalLimit.snappedGiB(gib)
-		guard snapped != metalDraftGiB || !metalDraftDirty else { return }
-		metalDraftGiB = snapped
-		metalDraftDirty = true
-		onDraftChange()
+		metal.updateDraft(gib)
 	}
 
 	func cancelMetalDraft() {
-		metalDraftDirty = false
-		metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
-		onDraftChange()
+		metal.cancelDraft()
 	}
 
 	/// Resets any unsaved slider drags and unapplied engine/model drafts when the tray popover closes.
 	func discardUnsavedDrafts() {
 		var changed = false
-		if metalDraftDirty {
-			metalDraftDirty = false
-			metalDraftGiB = MetalLimit.snappedGiB(effectiveMetalGiB)
+		if metal.draftDirty {
+			metal.cancelDraft()
 			changed = true
 		}
 		if (selectionDirty || !draftModelEngines.isEmpty || !preSingleModelDraft.isEmpty) && !isTransitioning {
@@ -712,7 +749,7 @@ final class Controller: ObservableObject {
 	}
 
 	func applyMetalDraft(done: ((Bool) -> Void)? = nil) {
-		let targetGiB = Int(metalDraftGiB.rounded())
+		let targetGiB = Int(metal.draftGiB.rounded())
 		applyMetalLimit(gib: targetGiB, done: done)
 	}
 
@@ -721,26 +758,8 @@ final class Controller: ObservableObject {
 	}
 
 	func applyMetalLimit(gib: Int?, done: ((Bool) -> Void)? = nil) {
-		let targetMB = gib.map { $0 * 1024 } ?? 0
-		optimisticMetalMB = targetMB
-		metalDraftDirty = false
-		metalDraftGiB = MetalLimit.snappedGiB(MetalLimit.effectiveGiB(wiredLimitMB: targetMB))
-		applyingMetal = true
 		onChange()
-
-		let arg = gib.map(String.init) ?? "auto"
-		ServeModeScript.run(["metal-limit", arg]) { result in
-			self.applyingMetal = false
-			if result.status != 0 {
-				self.optimisticMetalMB = nil
-				Alerts.showFailure("Set Metal memory limit failed", result)
-			} else {
-				self.onFlash(gib.map { "Metal \($0) GB" } ?? "Metal Auto")
-			}
-			self.onChange()
-			self.refresh()
-			done?(result.status == 0)
-		}
+		metal.apply(gib: gib, done: done)
 	}
 
 	// MARK: Standard actions
@@ -753,12 +772,13 @@ final class Controller: ObservableObject {
 		let currentlyRunning = status?.runningEngines ?? []
 		if !currentlyRunning.isEmpty {
 			beginTransition(starting: [], stopping: currentlyRunning, timeoutSecs: 45)
-			ServeModeScript.run(["stop"]) { result in
+			client.run(["stop"]) { [weak self] result in
+				guard let self else { return }
 				if result.status != 0 {
 					self.endTransition()
-					Alerts.showFailure("serve-mode stop failed", result)
+					self.prompts.showFailure("serve-mode stop failed", result)
 				}
-				self.refresh()
+				self.refresh(light: true)
 			}
 		} else {
 			runCommand(["stop"], busy: "Stopping servers…", failure: "serve-mode stop failed")
@@ -788,12 +808,13 @@ final class Controller: ObservableObject {
 		draftModelEngines.subtract(stopSet)
 		for eng in list { preSingleModelDraft.removeValue(forKey: eng) }
 		beginTransition(starting: [], stopping: stopSet, timeoutSecs: 45)
-		ServeModeScript.run(["stop-engine", csv]) { result in
+		client.run(["stop-engine", csv]) { [weak self] result in
+			guard let self else { return }
 			if result.status != 0 {
 				self.endTransition()
-				Alerts.showFailure("Stop \(label) failed", result)
+				self.prompts.showFailure("Stop \(label) failed", result)
 			}
-			self.refresh()
+			self.refresh(light: true)
 			done?()
 		}
 	}
@@ -804,42 +825,45 @@ final class Controller: ObservableObject {
 			return
 		}
 		setBusy("Stopping \(engine)…")
-		ServeModeScript.run(["stop-engine", engine]) { result in
+		client.run(["stop-engine", engine]) { [weak self] result in
+			guard let self else { return }
 			self.setBusy(nil)
-			if result.status != 0 { Alerts.showFailure("Stop \(engine) failed", result) }
-			self.refresh()
+			if result.status != 0 { self.prompts.showFailure("Stop \(engine) failed", result) }
+			self.refresh(light: true)
 			done?()
 		}
 	}
 
 	func cleanRAM(deep: Bool = false, done: ((CleanResult?) -> Void)? = nil) {
 		setBusy(deep ? "Deep cleaning RAM…" : "Cleaning RAM…")
-		ServeModeScript.clean(deep: deep) { result, cleaned in
+		client.clean(deep: deep) { [weak self] result, cleaned in
+			guard let self else { return }
 			self.busy = nil
 			if let cleaned {
 				self.lastClean = cleaned
 				self.onFlash(cleaned.menuFlash)
 			} else {
-				Alerts.showFailure("Clean RAM failed", result)
+				self.prompts.showFailure("Clean RAM failed", result)
 			}
 			self.onChange()
-			self.refresh()
+			self.refresh(light: true)
 			done?(cleaned)
 		}
 	}
 
 	func quitNonEssentialApps(done: ((String?) -> Void)? = nil) {
-		guard Alerts.confirmQuitAllApps() else { done?(nil); return }
+		guard prompts.confirmQuitAllApps() else { done?(nil); return }
 		setBusy("Quitting apps…")
-		ServeModeScript.quitApps { result, freed in
+		client.quitApps { [weak self] result, freed in
+			guard let self else { return }
 			self.busy = nil
 			if let freed {
 				self.onFlash(freed)
 			} else {
-				Alerts.showFailure("Quit Apps failed", result)
+				self.prompts.showFailure("Quit Apps failed", result)
 			}
 			self.onChange()
-			self.refresh()
+			self.refresh(light: true)
 			done?(freed)
 		}
 	}
@@ -847,9 +871,10 @@ final class Controller: ObservableObject {
 	func quitApp(_ bundleID: String, force: Bool = false, done: ((Bool) -> Void)? = nil) {
 		var args = ["quit-app", bundleID]
 		if force { args.append("--force") }
-		ServeModeScript.run(args) { result in
-			if result.status != 0 { Alerts.showFailure("Quit app failed", result) }
-			self.refresh()
+		client.run(args) { [weak self] result in
+			guard let self else { return }
+			if result.status != 0 { self.prompts.showFailure("Quit app failed", result) }
+			self.refresh(light: true)
 			done?(result.status == 0)
 		}
 	}
@@ -857,9 +882,10 @@ final class Controller: ObservableObject {
 	func killPID(_ pid: Int, force: Bool = false, done: ((Bool) -> Void)? = nil) {
 		var args = ["kill-pid", String(pid)]
 		if force { args.append("--force") }
-		ServeModeScript.run(args) { result in
-			if result.status != 0 { Alerts.showFailure("Stop process failed", result) }
-			self.refresh()
+		client.run(args) { [weak self] result in
+			guard let self else { return }
+			if result.status != 0 { self.prompts.showFailure("Stop process failed", result) }
+			self.refresh(light: true)
 			done?(result.status == 0)
 		}
 	}
@@ -901,15 +927,22 @@ final class Controller: ObservableObject {
 		}
 		if loadingCatalog && !force { return }
 		loadingCatalog = true
-		ServeModeScript.engines(checkUpdates: false, force: false) { [weak self] cat, err in
+		client.engines(checkUpdates: false, force: false) { [weak self] cat, err in
 			guard let self else { return }
 			self.loadingCatalog = false
+			var changed = false
 			if let cat {
-				self.engineCatalog = cat
+				if self.engineCatalog != cat {
+					self.engineCatalog = cat
+					changed = true
+				}
 				self.lastCatalogFetchAt = Date()
 			}
-			self.catalogError = err
-			self.onChange()
+			if self.catalogError != err {
+				self.catalogError = err
+				changed = true
+			}
+			if changed { self.onChange() }
 		}
 	}
 
@@ -918,18 +951,22 @@ final class Controller: ObservableObject {
 		checkingEngineUpdates = true
 		catalogError = nil
 		onChange()
-		ServeModeScript.engines(checkUpdates: true, force: force) { [weak self] cat, err in
+		client.engines(checkUpdates: true, force: force) { [weak self] cat, err in
 			guard let self else { return }
 			self.checkingEngineUpdates = false
 			if let cat {
-				self.engineCatalog = cat
+				if self.engineCatalog != cat {
+					self.engineCatalog = cat
+				}
 				self.lastCatalogFetchAt = Date()
 				if force && err == nil {
 					let n = cat.updatesCount
 					self.showEngineBanner(n == 0 ? "All engines up to date" : "\(n) engine update\(n == 1 ? "" : "s") available")
 				}
 			}
-			self.catalogError = err
+			if self.catalogError != err {
+				self.catalogError = err
+			}
 			self.onChange()
 		}
 	}
@@ -944,7 +981,7 @@ final class Controller: ObservableObject {
 		engineBanner = nil
 		onChange()
 
-		installProcess = ServeModeScript.stream(["install", id], onLine: { [weak self] line in
+		installProcess = client.stream(["install", id], onLine: { [weak self] line in
 			guard let self else { return }
 			if line.hasPrefix("STEP: ") {
 				self.installStepText = String(line.dropFirst(6))
@@ -983,7 +1020,7 @@ final class Controller: ObservableObject {
 		engineBanner = nil
 		onChange()
 
-		installProcess = ServeModeScript.stream(["uninstall", id], onLine: { [weak self] line in
+		installProcess = client.stream(["uninstall", id], onLine: { [weak self] line in
 			guard let self else { return }
 			if line.hasPrefix("STEP: ") {
 				self.installStepText = String(line.dropFirst(6))
@@ -1025,7 +1062,7 @@ final class Controller: ObservableObject {
 	var currentVersion: String {
 		if let v = status?.version, !v.isEmpty { return v }
 		if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
-		return "0.3.5"
+		return "0.4.0"
 	}
 
 	func notifyIfJustUpdated() {
@@ -1043,12 +1080,15 @@ final class Controller: ObservableObject {
 		guard !checkingUpdate && !installingUpdate else { return }
 		checkingUpdate = true
 		updateError = nil
-		ServeModeScript.checkUpdate(force: force) { info, err in
+		client.checkUpdate(force: force) { [weak self] info, err in
+			guard let self else { return }
 			self.checkingUpdate = false
-			if let info {
+			if let info, self.updateInfo != info {
 				self.updateInfo = info
 			}
-			self.updateError = err
+			if self.updateError != err {
+				self.updateError = err
+			}
 			self.onChange()
 			guard let info, info.update_available else { return }
 			if allowAutoInstall,
@@ -1066,8 +1106,8 @@ final class Controller: ObservableObject {
 
 	func setAutoUpdate(_ enabled: Bool) {
 		autoUpdateEnabled = enabled
-		ServeModeScript.run(["auto-update", enabled ? "on" : "off"]) { _ in
-			self.refresh()
+		client.run(["auto-update", enabled ? "on" : "off"]) { [weak self] _ in
+			self?.refresh(light: true)
 		}
 	}
 
@@ -1075,12 +1115,13 @@ final class Controller: ObservableObject {
 		guard !installingUpdate else { return }
 		installingUpdate = true
 		updateError = nil
-		ServeModeScript.run(["update"]) { result in
+		client.run(["update"]) { [weak self] result in
+			guard let self else { return }
 			self.installingUpdate = false
 			if result.status != 0 {
 				self.updateError = result.failureText
 				if !silent {
-					Alerts.showFailure("Update failed", result)
+					self.prompts.showFailure("Update failed", result)
 				}
 			} else {
 				self.onFlash("Updating…")
@@ -1090,10 +1131,11 @@ final class Controller: ObservableObject {
 
 	private func runCommand(_ args: [String], busy label: String, failure: String) {
 		setBusy(label)
-		ServeModeScript.run(args) { result in
+		client.run(args) { [weak self] result in
+			guard let self else { return }
 			self.setBusy(nil)
-			if result.status != 0 { Alerts.showFailure(failure, result) }
-			self.refresh()
+			if result.status != 0 { self.prompts.showFailure(failure, result) }
+			self.refresh(light: true)
 		}
 	}
 }

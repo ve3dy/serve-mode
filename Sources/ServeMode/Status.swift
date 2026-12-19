@@ -84,6 +84,20 @@ enum EngineID: String, CaseIterable, Identifiable, Hashable {
 	}
 }
 
+struct EngineSpecDTO: Decodable, Equatable {
+	let id: String?
+	let display_name: String?
+	let default_port: Int?
+	let supports_multi_model: Bool?
+	let overhead_solo_gib: Double
+	let overhead_coserve_gib: Double
+	let fallback_budget_gib: Double
+
+	func overheadGiB(coServing: Bool) -> Double {
+		coServing ? overhead_coserve_gib : overhead_solo_gib
+	}
+}
+
 struct ModelInfo: Decodable, Equatable, Identifiable {
 	let id: String
 	let name: String
@@ -192,6 +206,7 @@ struct Status: Decodable, Equatable {
 	let quit_apps_count: Int?
 	let installed_engines: [String]?
 	let engine_ports: [String: Int]?
+	let engine_specs: [String: EngineSpecDTO]?
 	let router_running: Bool?
 	let router_port: Int?
 	let router_auto_swap: Bool?
@@ -200,8 +215,8 @@ struct Status: Decodable, Equatable {
 	let active_models: [String]?
 	let backend_models: [String: [String]]?
 	let engine_mem_gib: [String: Double]?
-	let available_models: [String: [ModelInfo]]?
-	let selected_models: [String: [String]]?
+	var available_models: [String: [ModelInfo]]?
+	var selected_models: [String: [String]]?
 	let mem_used_gib: Double
 	let mem_free_gib: Double
 	let mem_wired_gib: Double?
@@ -301,10 +316,35 @@ struct Status: Decodable, Equatable {
 		let avail = availableModels(for: engine)
 		let matched = avail.filter { models.contains($0.id) }
 		let weights = matched.reduce(0.0) { $0 + $1.size_gib }
+		let spec = engine_specs?[engine.rawValue]
 		if weights > 0 {
-			return weights + engine.overheadGiB(coServing: coServing)
+			let overhead = spec?.overheadGiB(coServing: coServing) ?? engine.overheadGiB(coServing: coServing)
+			return weights + overhead
 		}
-		return engine.fallbackBudgetGiB
+		return spec?.fallback_budget_gib ?? engine.fallbackBudgetGiB
+	}
+
+	/// Preserves cached model catalog fields when merging a lightweight status poll (`--light`).
+	func mergingCatalog(from previous: Status?) -> Status {
+		guard let prev = previous else { return self }
+		var copy = self
+		if copy.available_models == nil { copy.available_models = prev.available_models }
+		if copy.selected_models == nil { copy.selected_models = prev.selected_models }
+		return copy
+	}
+
+	/// Resolves display model name from Python's catalog (`ModelInfo.name`) before falling back to compact ID truncation.
+	func displayModelName(_ id: String, for engine: EngineID? = nil) -> String {
+		if let eng = engine, let hit = availableModels(for: eng).first(where: { $0.id == id }) {
+			return hit.name
+		}
+		if let all = available_models {
+			for list in all.values {
+				if let hit = list.first(where: { $0.id == id }) { return hit.name }
+			}
+		}
+		let base = id.split(separator: "/").last.map(String.init) ?? id
+		return base.count > 22 ? String(base.prefix(21)) + "…" : base
 	}
 }
 
