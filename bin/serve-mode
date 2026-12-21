@@ -899,16 +899,27 @@ start_splash() {
 	(( max_gb < 12 )) && max_gb=12
 	[[ -n ${SPLASH_MAX_MEMORY_GB:-} ]] && max_gb=$SPLASH_MAX_MEMORY_GB
 
+	local cache_disk="${SPLASH_MAX_CACHE_DISK:-32G}"
+	local cache_disk_writes="${SPLASH_MAX_CACHE_DISK_WRITES:-100G}"
+	local strict_thinking="${SPLASH_STRICT_THINKING:-auto}"
+	local thinking_budget="${SPLASH_THINKING_TOKEN_BUDGET:-16384}"
+
 	local args=(
 		serve
 		--host 127.0.0.1
 		--port "$SPLASH_PORT"
 		--max-memory "${max_gb}G"
-		--max-cache-disk "${SPLASH_MAX_CACHE_DISK:-0}"
+		--max-cache-disk "$cache_disk"
 		--kv-format "${SPLASH_KV_FORMAT:-bf16}"
 		--activations "${SPLASH_ACTIVATIONS:-bf16}"
 		--idle-release "${SPLASH_IDLE_RELEASE:-off}"
 	)
+	if [[ -n $cache_disk && $cache_disk != 0 && $cache_disk != off ]]; then
+		[[ ${SPLASH_PERSISTENT_CACHE:-1} != 0 ]] && args+=(--persistent-cache)
+		[[ -n $cache_disk_writes && $cache_disk_writes != 0 ]] && args+=(--max-cache-disk-writes "$cache_disk_writes")
+	fi
+	[[ -n $strict_thinking ]] && args+=(--strict-thinking "$strict_thinking")
+	[[ -n $thinking_budget && $thinking_budget != 0 ]] && args+=(--thinking-token-budget "$thinking_budget")
 
 	local family=""
 	local draft_dir=""
@@ -962,6 +973,8 @@ if not draft and ("qwen4" in family.lower() or "qwen4-35b" in sel_id.lower()):
             break
 if not draft and ("muse-glimmer" in family.lower() or "muse-glimmer" in sel_id.lower()):
     for cand in (
+        os.path.join(home, ".omlx/drafts/Muse-Glimmer-1.5-30B-INT4-assistant"),
+        os.path.join(home, ".splash/drafts/Muse-Glimmer-1.5-30B-INT4-assistant"),
         os.path.join(home, ".omlx/drafts/Muse-Glimmer-1.5-30B-assistant"),
         os.path.join(home, ".splash/drafts/Muse-Glimmer-1.5-30B-assistant"),
     ):
@@ -974,6 +987,7 @@ PY
 		family=${meta_out%%$'\t'*}
 		draft_dir=${meta_out#*$'\t'}
 		[[ $draft_dir == $meta_out ]] && draft_dir=""
+		[[ -n ${SPLASH_DRAFT_MODEL:-} ]] && draft_dir=$SPLASH_DRAFT_MODEL
 		[[ -n $draft_dir && -d $draft_dir ]] && args+=(--draft-model "$draft_dir")
 	else
 		args+=(--model "$sel_id")
@@ -1115,10 +1129,15 @@ start_sushi() {
 		if (( ${#model_paths} == 1 )) && [[ -d ${model_paths[1]} ]]; then
 			extra_args+=(--model "${model_paths[1]}")
 		fi
-		local ssd_prefetch="${SUSHI_SSD_PREFETCH:-65}"
-		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB --ssd-prefetch ${ssd_prefetch}); log: $SUSHI_LOG"
+		local ssd_prefetch="${SUSHI_SSD_PREFETCH:-auto}"
+		local expert_cache_bias="${SUSHI_EXPERT_CACHE_BIAS:-auto}"
+		local stream_args=(--ssd-prefetch "$ssd_prefetch")
+		if [[ -n $expert_cache_bias && $expert_cache_bias != off ]]; then
+			stream_args+=(--expert-cache-bias "$expert_cache_bias")
+		fi
+		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB ${stream_args[*]}); log: $SUSHI_LOG"
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" --ssd-prefetch "$ssd_prefetch" --no-update-check --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
+			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" "${stream_args[@]}" --no-update-check --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
 		local deadline=$((SECONDS + 30))
 		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
 		if sushi_answering; then
