@@ -1434,7 +1434,7 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
     except Exception:
         pass
 
-    sm_ver = "0.4.0"
+    sm_ver = "0.4.1"
     try:
         vpath = os.path.join(env.get("SCRIPT_DIR", os.path.dirname(os.path.realpath(__file__))), "..", "VERSION")
         with open(vpath, "r", encoding="utf-8") as f:

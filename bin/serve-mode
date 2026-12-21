@@ -2326,7 +2326,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.4.0"
+	print "0.4.1"
 }
 
 auto_update_enabled() {

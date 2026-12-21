@@ -114,7 +114,7 @@ func makeStatus(
 
 	let json = """
 	{
-		"version": "0.4.0",
+		"version": "0.4.1",
 		"auto_update": true,
 		"mode": "darkbloom,omlx",
 		"darkbloom_running": \(darkbloomRunning),
