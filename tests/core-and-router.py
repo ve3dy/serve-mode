@@ -60,23 +60,128 @@ class CoreRegistryAndProcessTests(unittest.TestCase):
             " 101 100 3000 /bin/sh -c ... splash-watchdog 100 /Users/x/.local/bin/splash-omlx serve --model omlx/Qwen4 --port 62328",
             " 102 101 100000 /opt/homebrew/Cellar/splash/1.8.0/libexec/python/bin/python3 -u -P -m server.server /tmp/sel --model omlx/Qwen4",
             " 103 102 25165824 /opt/homebrew/Cellar/splash/1.8.0/libexec/engine/splash serve-native /tmp/res auto 146028888064 0",
-            " 200 1 1048576 /Applications/Splash.app/Contents/MacOS/Splash",
-            " 201 200 10485760 /opt/homebrew/Cellar/splash/1.8.0/libexec/engine/splash serve-native /tmp/standalone auto 146028888064 0",
+            " 200 1 1048576 /opt/homebrew/opt/splash/libexec/python/bin/python3 -s -u /opt/homebrew/opt/splash/libexec/install/launcher.py serve --host 127.0.0.1 --port 8000 --model local/Muse",
+            " 201 200 2097152 /opt/homebrew/opt/splash/libexec/python/bin/python3 -u -P -m server.server /tmp/sel --model local/Muse",
+            " 202 201 8388608 /opt/homebrew/Cellar/splash/1.9.0/libexec/engine/splash serve-native /tmp/standalone auto 146028888064 0",
         ])
         ps_no_rss = "\n".join([
             " 100 1 omlx-server",
             " 101 100 /bin/sh -c ... splash-watchdog 100 /Users/x/.local/bin/splash-omlx serve --model omlx/Qwen4 --port 62328",
-            " 102 101 /opt/homebrew/Cellar/splash/1.8.0/libexec/python/bin/python3 -u -P -m server.server /tmp/sel --model omlx/Qwen4",
-            " 103 102 /opt/homebrew/Cellar/splash/1.8.0/libexec/engine/splash serve-native /tmp/res auto 146028888064 0",
-            " 200 1 /Applications/Splash.app/Contents/MacOS/Splash",
-            " 201 200 /opt/homebrew/Cellar/splash/1.8.0/libexec/engine/splash serve-native /tmp/standalone auto 146028888064 0",
+            " 102 101 /opt/homebrew/Cellar/splash/1.9.0/libexec/python/bin/python3 -u -P -m server.server /tmp/sel --model omlx/Qwen4",
+            " 103 102 /opt/homebrew/Cellar/splash/1.9.0/libexec/engine/splash serve-native /tmp/res auto 146028888064 0",
+            " 200 1 /opt/homebrew/opt/splash/libexec/python/bin/python3 -s -u /opt/homebrew/opt/splash/libexec/install/launcher.py serve --host 127.0.0.1 --port 8000 --model local/Muse",
+            " 201 200 /opt/homebrew/opt/splash/libexec/python/bin/python3 -u -P -m server.server /tmp/sel --model local/Muse",
+            " 202 201 /opt/homebrew/Cellar/splash/1.9.0/libexec/engine/splash serve-native /tmp/standalone auto 146028888064 0",
         ])
         self.assertEqual(core.splash_pids_by_owner("omlx-child", ps_out=ps_no_rss), [101, 102, 103])
-        self.assertEqual(core.splash_pids_by_owner("standalone", ps_out=ps_no_rss), [200, 201])
+        self.assertEqual(core.splash_pids_by_owner("standalone", ps_out=ps_no_rss), [200, 201, 202])
         pp, rss, cmd, order = core.parse_ps_basic(ps_text)
         mem = core.compute_engine_mem_gib(pp, rss, cmd, order)
         self.assertEqual(mem["omlx"], 24.4)
         self.assertEqual(mem["splash"], 11.0)
+
+    def test_splash_installed_detection_cli_and_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(home, exist_ok=True)
+            os.makedirs(bindir, exist_ok=True)
+            fake_splash = os.path.join(bindir, "splash")
+            with open(fake_splash, "w") as f:
+                f.write("#!/bin/sh\necho Splash 1.9.0\n")
+            os.chmod(fake_splash, 0o755)
+
+            # Explicit SPLASH_BIN executable -> installed without Splash.app
+            inst_cli = core.detect_installed_engines(home, {"SPLASH_BIN": fake_splash, "PATH": ""})
+            self.assertIn("splash", inst_cli)
+
+            # Discovered via PATH -> installed without Splash.app
+            inst_path = core.detect_installed_engines(home, {"SPLASH_BIN": "/nonexistent/splash", "PATH": bindir})
+            self.assertIn("splash", inst_path)
+
+            # Missing binary and no ~/Applications/Splash.app (when /Applications/Splash.app absent)
+            if not os.path.isdir("/Applications/Splash.app"):
+                inst_none = core.detect_installed_engines(home, {"SPLASH_BIN": "", "PATH": ""})
+                self.assertNotIn("splash", inst_none)
+
+                # ~/Applications/Splash.app alone -> installed
+                os.makedirs(os.path.join(home, "Applications/Splash.app"), exist_ok=True)
+                inst_app = core.detect_installed_engines(home, {"SPLASH_BIN": "", "PATH": ""})
+                self.assertIn("splash", inst_app)
+
+    def test_splash_port_discovery_and_pid_reuse_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(os.path.join(home, ".omlx"), exist_ok=True)
+            with open(os.path.join(home, ".omlx/settings.json"), "w") as f:
+                json.dump({"server": {"port": 11236}}, f)
+
+            # oMLX on 11236 -> Splash defaults to 8000
+            p1 = core.discover_static_ports(home, {})
+            self.assertEqual(p1["omlx"], 11236)
+            self.assertEqual(p1["splash"], 8000)
+
+            # oMLX on 8000 -> Splash falls back to 11237
+            p2 = core.discover_static_ports(home, {"_ENV_OMLX_PORT": "8000"})
+            self.assertEqual(p2["splash"], 11237)
+
+            # Explicit SPLASH_PORT overrides default
+            p3 = core.discover_static_ports(home, {"_ENV_SPLASH_PORT": "11239"})
+            self.assertEqual(p3["splash"], 11239)
+
+            # Live runtime JSON pointing to a recycled non-Splash PID (our own PID) must be ignored!
+            rdir = os.path.join(home, "Library/Application Support/Splash/runtime")
+            os.makedirs(rdir, exist_ok=True)
+            my_pid = os.getpid()
+            with open(os.path.join(rdir, "serve-18123.json"), "w") as f:
+                json.dump({"pid": my_pid, "phase": "ready"}, f)
+
+            port_recycled = core.resolve_live_splash_port(
+                home,
+                default_port=8000,
+                fixed_port=0,
+                pp_map={my_pid: 1},
+                cmd_map={my_pid: "/usr/bin/python3 tests/core-and-router.py"},
+            )
+            self.assertEqual(port_recycled, 8000)
+
+            # Live runtime JSON pointing to an oMLX-owned Splash child must be ignored!
+            port_omlx = core.resolve_live_splash_port(
+                home,
+                default_port=8000,
+                fixed_port=0,
+                pp_map={100: 1, my_pid: 100},
+                cmd_map={
+                    100: "omlx-server",
+                    my_pid: "/opt/homebrew/Cellar/splash/1.9.0/libexec/python/bin/python3 -u -P -m server.server /tmp/m --model omlx/Qwen4",
+                },
+            )
+            self.assertEqual(port_omlx, 8000)
+
+            # Live runtime JSON pointing to a standalone Splash server IS adopted!
+            port_live = core.resolve_live_splash_port(
+                home,
+                default_port=8000,
+                fixed_port=0,
+                pp_map={my_pid: 1},
+                cmd_map={
+                    my_pid: "/opt/homebrew/opt/splash/libexec/python/bin/python3 -u -P -m server.server /tmp/m --model local/Muse",
+                },
+            )
+            self.assertEqual(port_live, 18123)
+
+            # Splash internal local/ alias is stripped when canonical served name is announced
+            self.assertEqual(
+                core._normalize_splash_models([
+                    "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16",
+                    "local/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16",
+                ]),
+                ["Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16"],
+            )
+            self.assertEqual(
+                core._normalize_splash_models(["local/Only-Local"]),
+                ["local/Only-Local"],
+            )
 
 
 class CatalogCacheAndScopingTests(unittest.TestCase):
@@ -125,6 +230,34 @@ class CatalogCacheAndScopingTests(unittest.TestCase):
                 home, db_cfg, sel_file, size_cache, omlx_dir, "", engines=["omlx"], catalog_cache_file=cat_cache
             )
             self.assertEqual(re_sel["selected"]["omlx"], ["ModelB"])
+
+    def test_splash_catalog_discovers_muse_glimmer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            splash_dir = os.path.join(home, ".splash/models")
+            omlx_dir = os.path.join(home, ".omlx/models")
+            state_dir = os.path.join(home, ".local/state/serve-mode")
+            os.makedirs(os.path.join(splash_dir, "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16"), exist_ok=True)
+            os.makedirs(os.path.join(omlx_dir, "Muse-Text-Shared"), exist_ok=True)
+            os.makedirs(state_dir, exist_ok=True)
+            with open(os.path.join(splash_dir, "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16", "config.json"), "w") as f:
+                json.dump({"model_type": "muse_glimmer", "text_config": {"model_type": "muse_glimmer_text"}}, f)
+            with open(os.path.join(omlx_dir, "Muse-Text-Shared", "config.json"), "w") as f:
+                json.dump({"model_type": "muse_glimmer_text"}, f)
+
+            cat = core.discover_models_catalog(
+                home,
+                os.path.join(home, "provider.toml"),
+                os.path.join(state_dir, "selected-models.json"),
+                os.path.join(state_dir, "size-cache.json"),
+                omlx_dir,
+                splash_dir,
+                engines=["splash"],
+                catalog_cache_file=os.path.join(state_dir, "cat-cache.json"),
+            )
+            ids = [m["id"] for m in cat["available"]["splash"]]
+            self.assertIn("Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16", ids)
+            self.assertIn("Muse-Text-Shared", ids)
 
 
 class RouterTopologyAndStreamingTests(unittest.TestCase):
@@ -235,6 +368,64 @@ class RouterTopologyAndStreamingTests(unittest.TestCase):
             # Target-only polling never polled unrelated 'sushi' inside wait loop.
             self.assertNotIn("sushi", probed_during_wait)
             self.assertIn("qwen4-35b", topo["model_to_backend"])
+
+    def test_swap_to_splash_updates_selected_model_and_coserves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            restored_modes = []
+            selected_updates = []
+            up_engines = {"darkbloom": [{"id": "gpt-oss-20b"}]}
+
+            def fake_catalog():
+                return {
+                    "engine_ports": {"darkbloom": 8001, "omlx": 11236, "splash": 8000, "sushi": 12345, "tensorfold": 11235, "mlx": 11234},
+                    "installed_engines": ["darkbloom", "omlx", "splash"],
+                    "available_models": {
+                        "darkbloom": [{"id": "gpt-oss-20b", "size_gib": 12.0}],
+                        "splash": [
+                            {"id": "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16", "size_gib": 18.2},
+                            {"id": "Other-Splash-Model", "size_gib": 20.0},
+                        ],
+                    },
+                    "selected_models": {
+                        "darkbloom": ["gpt-oss-20b"],
+                        "splash": ["Other-Splash-Model"],
+                    },
+                }
+
+            def fake_probe(eng, port):
+                if eng in up_engines:
+                    return {"engine": eng, "port": port, "up": True, "models": up_engines[eng]}
+                return {"engine": eng, "port": port, "up": False, "models": []}
+
+            def fake_restore(mode_csv, timeout):
+                restored_modes.append(mode_csv)
+                up_engines["splash"] = [{"id": "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16"}]
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            t = [2000.0]
+            state = router_mod.RouterState(
+                probe_fn=fake_probe,
+                catalog_fn=fake_catalog,
+                heavy_jobs_fn=lambda: [],
+                restore_fn=fake_restore,
+                set_models_fn=lambda eng, mid: selected_updates.append((eng, mid)),
+                clock=lambda: t[0],
+                sleep_fn=lambda sec: t.__setitem__(0, t[0] + sec),
+                total_ram_gib=256.0,
+                base_os_reserve_gib=16.0,
+                safe_memory_ceiling_gib=236.0,
+                mode_file=os.path.join(tmp, "mode"),
+                state_dir=tmp,
+            )
+
+            topo = state.swap_to_engines(
+                ["splash"],
+                requested_model="Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16",
+                force_immediate=True,
+            )
+            self.assertEqual(selected_updates, [("splash", "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16")])
+            self.assertEqual(restored_modes, ["darkbloom,splash"])
+            self.assertEqual(topo["model_to_backend"]["Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16"]["port"], 8000)
 
     def test_sse_stream_proxy_flushes_without_4k_buffering(self):
         class UpstreamSSE(http.server.BaseHTTPRequestHandler):

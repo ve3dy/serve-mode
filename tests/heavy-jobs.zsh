@@ -219,6 +219,98 @@ HOME="$orig_home"
 		|| { print "FAIL: idle TensorFold Studio app not quit: ${actions[*]}"; exit 1; }
 ) || exit 1
 
+# 8e. start_splash passes Splash 1.9.0 Muse-Glimmer flags + local assistant draft and exits fast on failure
+(
+	source <(sed '/^case \${1:-} in/,$d' "$script")
+	HOME="$tmpdir/splash-home"
+	mkdir -p "$HOME/.splash/models/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \
+		"$HOME/.omlx/drafts/Muse-Glimmer-1.5-30B-assistant" \
+		"$HOME/Library/Logs"
+	print -r -- '{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}' \
+		> "$HOME/.splash/models/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16/config.json"
+	SPLASH_BIN="$tmpdir/fake-splash"
+	SPLASH_LOG="$tmpdir/splash.log"
+	SPLASH_PORT=8000
+	OMLX_PORT=11236
+	SPLASH_URL="http://127.0.0.1:8000/v1/models"
+	cat > "$SPLASH_BIN" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_SPLASH_ARGS"
+sleep 5
+EOF
+	chmod +x "$SPLASH_BIN"
+	export FAKE_SPLASH_ARGS="$tmpdir/splash-args.txt"
+	log() { :; }
+	is_running() { return 1; }
+	selected_models_for() { print "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16"; }
+	selected_model_path_for() { print "$HOME/.splash/models/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16"; }
+	splash_answering() { [[ -s "$FAKE_SPLASH_ARGS" ]]; }
+	sleep() { command sleep 0.05; }
+	start_splash solo || { print "FAIL: start_splash solo returned nonzero"; exit 1; }
+	args_dump=$(<"$FAKE_SPLASH_ARGS")
+	for expected in \
+		"--port" "8000" \
+		"--kv-format" "bf16" \
+		"--activations" "bf16" \
+		"--model" "local/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \
+		"--model-dir" "$HOME/.splash/models/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \
+		"--served-model-name" "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \
+		"--announce-served-name" \
+		"--offline" \
+		"--draft-model" "$HOME/.omlx/drafts/Muse-Glimmer-1.5-30B-assistant" \
+		"--default-reasoning-effort" "medium"; do
+		grep -Fqx -- "$expected" "$FAKE_SPLASH_ARGS" \
+			|| { print "FAIL: start_splash missing arg '$expected': $args_dump"; exit 1; }
+	done
+	if grep -Fq -- "--ple-memory" "$FAKE_SPLASH_ARGS" || grep -Fq -- "--cached-states" "$FAKE_SPLASH_ARGS"; then
+		print "FAIL: start_splash passed Qwen-only flags for Muse-Glimmer: $args_dump"
+		exit 1
+	fi
+	pkill -f "$SPLASH_BIN" 2>/dev/null || true
+
+	# Fast failure when Splash exits immediately
+	cat > "$SPLASH_BIN" <<'EOF'
+#!/bin/sh
+echo "fatal: simulated splash error" >&2
+exit 1
+EOF
+	chmod +x "$SPLASH_BIN"
+	splash_answering() { return 1; }
+	if start_splash solo; then
+		print "FAIL: start_splash should fail fast when splash exits nonzero"
+		exit 1
+	fi
+) || exit 1
+
+# 8f. engines_catalog_json marks Splash installed when CLI binary is present (even when oMLX also uses splash_path)
+(
+	source <(sed '/^case \${1:-} in/,$d' "$script")
+	HOME="$tmpdir/catalog-home"
+	STATE_DIR="$HOME/.local/state/serve-mode"
+	ENGINE_UPDATES_CACHE_FILE="$STATE_DIR/engine-updates.json"
+	ENGINE_VERSIONS_CACHE_FILE="$STATE_DIR/engine-versions-cache.json"
+	mkdir -p "$HOME/.omlx" "$STATE_DIR" "$tmpdir/cat-bin"
+	print -r -- '{"integrations":{"splash_path":"/Users/veedy/.local/bin/splash-omlx"}}' > "$HOME/.omlx/settings.json"
+	cat > "$tmpdir/cat-bin/splash" <<'EOF'
+#!/bin/sh
+echo "Splash 1.9.0"
+EOF
+	chmod +x "$tmpdir/cat-bin/splash"
+	SPLASH_BIN="$tmpdir/cat-bin/splash"
+	SPLASH_SHOW_CLI=0
+	out=$(engines_catalog_json 0 0)
+	python3 - "$out" <<'PY' || exit 1
+import json, sys
+data = json.loads(sys.argv[1])
+splash = [e for e in data["engines"] if e["id"] == "splash"][0]
+assert splash["installed"] is True, f"expected splash installed=True, got {splash}"
+assert splash["cli_installed"] is True, f"expected cli_installed=True, got {splash}"
+assert splash["version"] == "1.9.0", f"expected version 1.9.0, got {splash}"
+if not splash["app_installed"]:
+    assert splash["note"] == "Headless CLI · also used by oMLX", f"unexpected note: {splash['note']}"
+PY
+) || exit 1
+
 # 9. acquire_engine_lock persists after function returns and cleans up on real shell exit
 lock_check=$(zsh -c '
 	set -u

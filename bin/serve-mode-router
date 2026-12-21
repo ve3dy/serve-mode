@@ -175,6 +175,7 @@ class RouterState:
         catalog_fn=load_local_catalog,
         heavy_jobs_fn=None,
         restore_fn=None,
+        set_models_fn=None,
         clock=time.monotonic,
         sleep_fn=time.sleep,
         total_ram_gib: float = TOTAL_RAM_GIB,
@@ -186,7 +187,16 @@ class RouterState:
         self.probe_fn = probe_fn
         self.catalog_fn = catalog_fn
         self.heavy_jobs_fn = heavy_jobs_fn or (lambda: core.fetch_heavy_jobs_live())
+        self._restore_fn_is_default = restore_fn is None
         self.restore_fn = restore_fn or (lambda mode_csv, timeout: run_serve_mode(["_restore", mode_csv], timeout=timeout))
+        self.set_models_fn = set_models_fn or (
+            lambda eng, model_id: core.set_engine_models(
+                eng,
+                model_id,
+                os.path.join(self.state_dir, "selected-models.json"),
+                os.path.join(HOME, ".config/darkbloom/provider.toml"),
+            )
+        )
         self.clock = clock
         self.sleep_fn = sleep_fn
         self.total_ram_gib = total_ram_gib
@@ -460,7 +470,20 @@ class RouterState:
                 os.makedirs(self.state_dir, exist_ok=True)
                 with open(self.mode_file, "w", encoding="utf-8") as f:
                     f.write(mode_csv + "\n")
-                res = self.restore_fn(mode_csv, SWAP_TIMEOUT)
+                reload_csv = ""
+                if requested_model and len(target_engines) == 1:
+                    primary_eng = target_engines[0]
+                    spec = core.ENGINE_SPECS.get(primary_eng)
+                    if spec and not spec.supports_multi_model:
+                        cur_sel = (meta.get("selected_models") or {}).get(primary_eng) or []
+                        if not cur_sel or cur_sel[0] != requested_model:
+                            self.set_models_fn(primary_eng, requested_model)
+                        if primary_eng in running:
+                            reload_csv = primary_eng
+                if reload_csv and self._restore_fn_is_default:
+                    res = run_serve_mode(["_restore", mode_csv, reload_csv], timeout=SWAP_TIMEOUT)
+                else:
+                    res = self.restore_fn(mode_csv, SWAP_TIMEOUT)
                 if res.returncode != 0:
                     raise RuntimeError((res.stderr or "").strip() or f"serve-mode _restore {mode_csv} failed")
 

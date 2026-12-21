@@ -286,7 +286,47 @@ func runAllTests() {
 	mstate.refreshDerived(from: ctrl)
 	assertTrue(mstate.cachedFilteredEntries.count == 1 && mstate.cachedFilteredEntries[0].engine == .omlx, "multi-token search filters engine+model")
 
-	print("PASS: Swift unit tests (light status merge, engine specs, MetalLimitStore, adaptive polling, selection/prompt seam, shared Metal store, memoized catalog)")
+	// 8. Splash visibility, switch plan, co-serve plan, stop plan, and EngineCatalogItem decoding
+	let c4 = MockServeModeClient()
+	let p4 = MockPrompting()
+	let ctrl4 = Controller(client: c4, prompts: p4)
+	c4.nextStatus = makeStatus(darkbloomRunning: true, omlxAnswering: false, includeCatalog: true)
+	ctrl4.refresh()
+	assertTrue(ctrl4.status?.visibleEngines.contains(.splash) == true, "Splash must appear in visibleEngines when installed")
+
+	// Switch from Darkbloom -> Splash
+	ctrl4.toggleEngine(.darkbloom)
+	ctrl4.toggleEngine(.splash)
+	let switchPlan = ctrl4.pendingChangePlan
+	assertTrue(switchPlan.actionTitle == "Switch to Splash", "expected Switch to Splash, got \(switchPlan.actionTitle)")
+	c4.runCalls.removeAll()
+	ctrl4.applySelection()
+	assertTrue(c4.runCalls.first == ["serve", "splash", "--keep-apps"], "switch to Splash invokes serve splash --keep-apps, got \(c4.runCalls)")
+
+	// Decode Engines catalog item for headless Splash CLI
+	let splashCatalogJSON = """
+	{
+		"id": "splash",
+		"name": "Splash",
+		"summary": "Standalone Apple Silicon inference engine.",
+		"homepage": "https://github.com/incoai/splash",
+		"source": "Homebrew / GitHub Release",
+		"installed": true,
+		"app_installed": false,
+		"cli_installed": true,
+		"version": "1.9.0",
+		"latest_version": "1.9.1",
+		"update_available": true,
+		"app_path": null,
+		"note": "Headless CLI · also used by oMLX",
+		"recommended": true
+	}
+	"""
+	let splashItem = try! JSONDecoder().decode(EngineCatalogItem.self, from: Data(splashCatalogJSON.utf8))
+	assertTrue(splashItem.installed && splashItem.cli_installed && !splashItem.app_installed, "Splash CLI catalog item decodes installed=true")
+	assertTrue(splashItem.hasUpdate && splashItem.engineID == .splash, "Splash CLI catalog item flags update_available")
+
+	print("PASS: Swift unit tests (light status merge, engine specs, MetalLimitStore, adaptive polling, selection/prompt seam, shared Metal store, memoized catalog, Splash switching)")
 }
 
 @main

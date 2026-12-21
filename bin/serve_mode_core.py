@@ -135,6 +135,8 @@ SPLASH_MODEL_TYPES: Set[str] = {
     "flint",
     "inkling2",
     "inkling2_loop",
+    "muse_glimmer",
+    "muse_glimmer_text",
 }
 
 NON_LLM_MARKERS: Tuple[str, ...] = (
@@ -169,12 +171,12 @@ OMLX_NODE_RX = re.compile(
 )
 SPLASH_NODE_RX = re.compile(
     r"(/Splash\.app/|/libexec/engine/splash\s+serve-native"
-    r"|/splash/[^/\s]+/libexec/python\b.*-m\s+server\.server"
+    r"|/splash/(?:[^/\s]+/)?libexec/python\b.*-m\s+server\.server"
     r"|(^|/)splash\s+serve(\s|$)|install/launcher\.py\s+serve)"
 )
 SPLASH_OR_WRAPPER_RX = re.compile(
     r"(/Splash\.app/|/libexec/engine/splash\s+serve-native"
-    r"|/splash/[^/\s]+/libexec/python\b.*-m\s+server\.server"
+    r"|/splash/(?:[^/\s]+/)?libexec/python\b.*-m\s+server\.server"
     r"|(^|/)splash\s+serve(\s|$)|install/launcher\.py\s+serve"
     r"|splash-watchdog|splash-omlx\s+serve)"
 )
@@ -192,7 +194,7 @@ MLX_MEM_RX = re.compile(r"(/MLX-Serve\.app/|MLXCore|(^|/)mlx-serve(\s|$))")
 HEAVY_SKIP_RX = re.compile(
     r"(/darkbloom|/MLX-Serve\.app/|MLXCore|mlx-serve|/TensorFold\.app/|tensorfold-native"
     r"|(^|/)sushi (serve|--serve|run)|(^|/)sushibar|/oMLX\.app/|omlx\.cli|(^|/)omlx-server"
-    r"|/splash/[^/\s]+/libexec/|splash serve-native|splash serve|splash-omlx|splash-watchdog"
+    r"|/splash/(?:[^/\s]+/)?libexec/|splash serve-native|splash serve|splash-omlx|splash-watchdog"
     r"|/Splash\.app/|/Orca\.app/|/OpenBot\.app/|/Application Support/OpenBot/provider-runtimes/"
     r"|^(?:.*/)?omp(?:\s|$))"
 )
@@ -620,7 +622,12 @@ def resolve_live_splash_port(
         ps_out = run_out(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="])
         pp_map, cmd_map, _ = parse_ps_pid_ppid_args(ps_out)
     for port_cand, pid_cand in candidates:
-        if pid_cand in cmd_map and not has_omlx_ancestor(pid_cand, pp_map, cmd_map):
+        cmd_cand = cmd_map.get(pid_cand)
+        if (
+            cmd_cand
+            and SPLASH_OR_WRAPPER_RX.search(cmd_cand)
+            and not has_omlx_ancestor(pid_cand, pp_map, cmd_map)
+        ):
             return port_cand
     return default_port
 
@@ -644,6 +651,50 @@ def discover_ports(
 
 def _is_exec(path: Optional[str]) -> bool:
     return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
+
+
+def find_splash_bin(home: str, env: Dict[str, str]) -> Optional[str]:
+    explicit = env.get("SPLASH_BIN")
+    if explicit is not None:
+        if _is_exec(explicit):
+            return explicit
+        w = shutil.which("splash", path=env.get("PATH"))
+        return w or None
+    w = shutil.which("splash", path=env.get("PATH"))
+    if w:
+        return w
+    for cand in (
+        "/opt/homebrew/bin/splash",
+        "/usr/local/bin/splash",
+        os.path.join(home, ".local/bin/splash"),
+    ):
+        if _is_exec(cand):
+            return cand
+    return None
+
+
+def _parse_models_ids(body: bytes) -> List[str]:
+    if not body:
+        return []
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    items = parsed.get("data") if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        return []
+    out: List[str] = []
+    for item in items:
+        mid = item if isinstance(item, str) else (item.get("id") if isinstance(item, dict) else None)
+        if isinstance(mid, str) and mid and mid not in out:
+            out.append(mid)
+    return out
+
+
+def _normalize_splash_models(models: Sequence[str]) -> List[str]:
+    """Drop Splash's internal `local/<slug>` repo alias when `--served-model-name` is also announced."""
+    primary = [m for m in models if not str(m).startswith("local/")]
+    return primary if primary else list(models)
 
 
 def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
@@ -670,6 +721,7 @@ def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
     if (
         os.path.isdir("/Applications/Splash.app")
         or os.path.isdir(os.path.join(home, "Applications/Splash.app"))
+        or bool(find_splash_bin(home, env))
         or env.get("SPLASH_SHOW_CLI") == "1"
     ):
         installed.append("splash")
@@ -1232,11 +1284,14 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
     ls_out = str(res["ls"])
     catalog = res.get("models") if not light else None
     router_ok, router_body = res["router"]  # type: ignore[misc]
-    mlx_ans, _ = res["mlx"]  # type: ignore[misc]
-    tf_srv, _ = res["tf"]  # type: ignore[misc]
-    sushi_ans, _ = res["sushi"]  # type: ignore[misc]
-    omlx_ans, _ = res["omlx"]  # type: ignore[misc]
-    splash_default_ans = res["splash"][0] if "splash" in res else omlx_ans  # type: ignore[index]
+    mlx_ans, mlx_body = res["mlx"]  # type: ignore[misc]
+    tf_srv, tf_body = res["tf"]  # type: ignore[misc]
+    sushi_ans, sushi_body = res["sushi"]  # type: ignore[misc]
+    omlx_ans, omlx_body = res["omlx"]  # type: ignore[misc]
+    if "splash" in res:
+        splash_default_ans, splash_default_body = res["splash"]  # type: ignore[misc]
+    else:
+        splash_default_ans, splash_default_body = omlx_ans, omlx_body
 
     mem = parse_vm_stat(vm)
     lvl = sys_lines[0] if len(sys_lines) > 0 else ""
@@ -1275,12 +1330,14 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
 
     splash_port = resolve_live_splash_port(home, splash_port_default, splash_port_fixed, pp_map, cmd_map)
     splash_app_running = "ai.inco.splash" in running_bids
+    splash_body = b""
     if splash_port == omlx_port and not splash_app_running and not splash_standalone_pids:
         splash_ans = False
     elif splash_port != splash_port_default:
-        splash_ans, _ = probe_http(splash_port, "/v1/models", 0.6)
+        splash_ans, splash_body = probe_http(splash_port, "/v1/models", 0.6)
     else:
         splash_ans = bool(splash_default_ans)
+        splash_body = splash_default_body
     splash_run = bool(splash_ans or splash_app_running or splash_standalone_pids)
 
     db_run = db_proc
@@ -1337,6 +1394,29 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
                 active_models = sorted(am)
         except Exception:
             pass
+
+    direct_bodies = (
+        ("mlx", bool(mlx_ans), mlx_body),
+        ("tensorfold", bool(tf_srv), tf_body),
+        ("sushi", bool(sushi_ans), sushi_body),
+        ("omlx", bool(omlx_ans), omlx_body),
+        ("splash", bool(splash_ans), splash_body),
+    )
+    am_set = set(active_models)
+    for eng_id, is_ans, raw_body in direct_bodies:
+        if is_ans and not backend_models.get(eng_id):
+            parsed_ids = _parse_models_ids(raw_body)
+            if parsed_ids:
+                backend_models[eng_id] = parsed_ids
+                am_set.update(parsed_ids)
+    if backend_models.get("splash"):
+        deduped = _normalize_splash_models(backend_models["splash"])
+        removed = set(backend_models["splash"]) - set(deduped)
+        backend_models["splash"] = deduped
+        am_set -= removed
+        am_set.update(deduped)
+    if am_set:
+        active_models = sorted(am_set)
 
     mode = "off"
     try:

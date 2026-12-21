@@ -278,7 +278,7 @@ heavy_jobs() {
 	bundles=(${bundles:#})
 	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
 		while read -r pid rss args; do
-			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/splash/*/libexec/*|*splash\ serve-native*|*splash\ serve*|*splash-omlx*|*splash-watchdog*|*/Splash.app/*|*/Orca.app/*|*/OpenBot.app/*|*/Application\ Support/OpenBot/provider-runtimes/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
+			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/splash/*/libexec/*|*/splash/libexec/*|*splash\ serve-native*|*splash\ serve*|*splash-omlx*|*splash-watchdog*|*/Splash.app/*|*/Orca.app/*|*/OpenBot.app/*|*/Application\ Support/OpenBot/provider-runtimes/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
 			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
 			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
 		done
@@ -832,6 +832,9 @@ start_splash() {
 
 	local bin=$SPLASH_BIN
 	[[ -x $bin ]] || bin=$(command -v splash 2>/dev/null || true)
+	[[ -x $bin ]] || { [[ -x /opt/homebrew/bin/splash ]] && bin=/opt/homebrew/bin/splash; }
+	[[ -x $bin ]] || { [[ -x /usr/local/bin/splash ]] && bin=/usr/local/bin/splash; }
+	[[ -x $bin ]] || { [[ -x $HOME/.local/bin/splash ]] && bin=$HOME/.local/bin/splash; }
 
 	if (( has_app )); then
 		if [[ ${SPLASH_USE_APP:-0} == 1 || ${SPLASH_HEADLESS:-1} == 0 || -z $bin || ! -x $bin ]]; then
@@ -888,6 +891,11 @@ start_splash() {
 		max_gb=$(( total * 53 / 100 ))
 		(( max_gb > 136 )) && max_gb=136
 	fi
+	local wired_mb=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || true)
+	if [[ $wired_mb =~ ^[0-9]+$ ]] && (( wired_mb > 0 )); then
+		local wired_cap=$(( wired_mb / 1024 - 8 ))
+		(( wired_cap >= 12 && max_gb > wired_cap )) && max_gb=$wired_cap
+	fi
 	(( max_gb < 12 )) && max_gb=12
 	[[ -n ${SPLASH_MAX_MEMORY_GB:-} ]] && max_gb=$SPLASH_MAX_MEMORY_GB
 
@@ -905,7 +913,8 @@ start_splash() {
 	local family=""
 	local draft_dir=""
 	if [[ -n $sel_path && -e $sel_path ]]; then
-		local safe_slug="${sel_id//\//-}"
+		local safe_slug=$(print -r -- "$sel_id" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/-{2,}/-/g; s/^[^A-Za-z0-9_]+//; s/[^A-Za-z0-9_]+$//')
+		[[ -n $safe_slug ]] || safe_slug="model"
 		args+=(--model "local/${safe_slug}" --model-dir "$sel_path" --served-model-name "$sel_id" --announce-served-name --offline)
 		# Inspect previously prepared Splash metadata / local draft directory for offline DFlash2 drafting.
 		local meta_out
@@ -939,12 +948,22 @@ if not family and os.path.isfile(os.path.join(sel_path, "config.json")):
             family = "Qwen3.8"
         elif "qwen3_6" in mt or "qwen3_5" in mt:
             family = "Qwen3.6"
+        elif "muse_glimmer" in mt or "muse-glimmer" in mt:
+            family = "Muse-Glimmer-1.5-30B"
     except Exception:
         pass
 if not draft and ("qwen4" in family.lower() or "qwen4-35b" in sel_id.lower()):
     for cand in (
         os.path.join(home, ".omlx/drafts/Qwen4-35B-A3B-DFlash2-Inco"),
         os.path.join(home, ".omlx/drafts/Qwen4-35B-A3B-Dflash2"),
+    ):
+        if os.path.isdir(cand):
+            draft = cand
+            break
+if not draft and ("muse-glimmer" in family.lower() or "muse-glimmer" in sel_id.lower()):
+    for cand in (
+        os.path.join(home, ".omlx/drafts/Muse-Glimmer-1.5-30B-assistant"),
+        os.path.join(home, ".splash/drafts/Muse-Glimmer-1.5-30B-assistant"),
     ):
         if os.path.isdir(cand):
             draft = cand
@@ -968,14 +987,30 @@ PY
 	if [[ $family == *Qwen4* || $family == *Qwen3* ]]; then
 		args+=(--cached-states "${SPLASH_CACHED_STATES:-exact}")
 	fi
+	if [[ $family == *Muse-Glimmer* ]]; then
+		args+=(--default-reasoning-effort "${SPLASH_DEFAULT_REASONING_EFFORT:-medium}")
+	fi
 
 	log "starting Splash headless server ($bin ${args[*]}); log: $SPLASH_LOG"
+	local splash_pid='' start=$SECONDS
 	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 		"$bin" "${args[@]}" </dev/null >>"$SPLASH_LOG" 2>&1 &!
-	local deadline=$((SECONDS + 90))
-	until splash_answering || (( SECONDS >= deadline )); do sleep 1; done
-	splash_answering && log "Splash answering at $SPLASH_URL" \
-		|| log "Splash not answering at $SPLASH_URL after 90s (see $SPLASH_LOG)"
+	splash_pid=$!
+	local deadline=$((start + 90))
+	while (( SECONDS < deadline )); do
+		if splash_answering; then
+			log "Splash answering at $SPLASH_URL (after $((SECONDS - start))s)"
+			return 0
+		fi
+		if [[ -n $splash_pid ]] && ! kill -0 $splash_pid 2>/dev/null; then
+			log "Splash server exited after $((SECONDS - start))s without answering; last log lines:"
+			tail -n 8 "$SPLASH_LOG" 2>/dev/null | while IFS= read -r l; do log "  $l"; done
+			return 1
+		fi
+		sleep 1
+	done
+	log "Splash not answering at $SPLASH_URL after 90s (see $SPLASH_LOG)"
+	return 1
 }
 
 start_omlx() {
@@ -1080,9 +1115,10 @@ start_sushi() {
 		if (( ${#model_paths} == 1 )) && [[ -d ${model_paths[1]} ]]; then
 			extra_args+=(--model "${model_paths[1]}")
 		fi
-		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB); log: $SUSHI_LOG"
+		local ssd_prefetch="${SUSHI_SSD_PREFETCH:-65}"
+		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB --ssd-prefetch ${ssd_prefetch}); log: $SUSHI_LOG"
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
+			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" --ssd-prefetch "$ssd_prefetch" --no-update-check --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
 		local deadline=$((SECONDS + 30))
 		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
 		if sushi_answering; then
@@ -1392,9 +1428,9 @@ apply_engines() {
 }
 
 restore_mode() {
-	local mode=$1
-	log "serve-mode restore $mode: starting in background/tray"
-	apply_engines "$mode" 1
+	local mode=$1 reload_csv=${2:-}
+	log "serve-mode restore $mode${reload_csv:+ (reload: $reload_csv)}: starting in background/tray"
+	apply_engines "$mode" 1 "$reload_csv"
 	log "serve-mode restore $mode: done ($(mem_in_use))"
 }
 
@@ -1532,7 +1568,8 @@ engine_mem_json() {
 
 # Detect which engines are actually installed on this Mac (returns JSON array of engine IDs).
 installed_engines_json() {
-	DARKBLOOM="$DARKBLOOM" OMLX_BIN="$OMLX_BIN" SPLASH_SHOW_CLI="${SPLASH_SHOW_CLI:-0}" SUSHI_BIN="$SUSHI_BIN" \
+	DARKBLOOM="$DARKBLOOM" OMLX_BIN="$OMLX_BIN" SPLASH_BIN="$SPLASH_BIN" \
+		SPLASH_SHOW_CLI="${SPLASH_SHOW_CLI:-0}" SUSHI_BIN="$SUSHI_BIN" \
 		/usr/bin/python3 "$CORE_PY" installed
 }
 
@@ -1674,7 +1711,7 @@ splash_app = find_app("/Applications/Splash.app", os.path.join(home, "Applicatio
 splash_bin = find_bin(os.environ.get("SPLASH_BIN_ENV"), "splash")
 splash_app_ver = app_version(splash_app)
 splash_show_cli = os.environ.get("SPLASH_SHOW_CLI_ENV") == "1"
-splash_inst = bool(splash_app or splash_show_cli)
+splash_inst = bool(splash_app or splash_bin or splash_show_cli)
 
 sushi_bin = find_bin(os.environ.get("SUSHI_BIN_ENV"), "sushi")
 sushi_inst = bool(sushi_bin)
@@ -1744,8 +1781,7 @@ db_ver = cli_versions.get("darkbloom") or app_version(db_app)
 splash_ver = splash_app_ver or cli_versions.get("splash")
 splash_note = None
 if not splash_app and splash_bin:
-    vtag = f" v{splash_ver}" if splash_ver else ""
-    splash_note = f"CLI{vtag} active inside oMLX" if omlx_uses_splash else f"CLI{vtag} installed (install app to show in tray)"
+    splash_note = "Headless CLI · also used by oMLX" if omlx_uses_splash else "Headless CLI"
 sushi_ver = cli_versions.get("sushi")
 tf_ver = cli_versions.get("tensorfold") or app_version(tf_app)
 mlx_ver = mlx_app_ver or cli_versions.get("mlx")
@@ -1869,7 +1905,7 @@ engines = [
     make_entry(
         "splash", "Splash",
         "Standalone Apple Silicon inference engine with native DFlash2 drafting and BF16 KV.",
-        "https://github.com/incoai/splash", "GitHub Release · .dmg",
+        "https://github.com/incoai/splash", "Homebrew / GitHub Release",
         splash_inst, bool(splash_app), bool(splash_bin), splash_ver, splash_app, splash_note, True,
     ),
     make_entry(
@@ -2063,6 +2099,18 @@ install_engine() {
 			fi
 			;;
 		splash)
+			local has_splash_app=0
+			[[ -d /Applications/Splash.app || -d "$HOME/Applications/Splash.app" ]] && has_splash_app=1
+			local brew_bin=$(command -v brew 2>/dev/null || { [[ -x /opt/homebrew/bin/brew ]] && print /opt/homebrew/bin/brew; } || true)
+			if (( ! has_splash_app )) && [[ -n $brew_bin ]] && "$brew_bin" list --formula splash >/dev/null 2>&1; then
+				print -r -- "STEP: Upgrading Splash CLI via Homebrew…"
+				if "$brew_bin" upgrade incoai/tap/splash 2>&1 | tee -a "$LOG"; then
+					print -r -- "STEP: Updated Splash CLI"
+					return 0
+				fi
+				print -u2 "Homebrew upgrade for Splash failed; see $LOG"
+				return 1
+			fi
 			install_github_dmg "Splash" "incoai/splash" '^Splash-.*\.dmg$' '\.dmg$' "Splash.app"
 			;;
 		sushi)
@@ -2175,15 +2223,22 @@ uninstall_engine() {
 		splash)
 			print -r -- "STEP: Stopping standalone Splash…"
 			stop_splash
-			print -r -- "STEP: Removing Splash.app…"
-			rm -rf /Applications/Splash.app "$HOME/Applications/Splash.app"
+			if [[ -d /Applications/Splash.app || -d "$HOME/Applications/Splash.app" ]]; then
+				print -r -- "STEP: Removing Splash.app…"
+				rm -rf /Applications/Splash.app "$HOME/Applications/Splash.app"
+			fi
 			# Only remove Homebrew splash CLI if oMLX does not depend on it.
 			local omlx_uses_splash=0
 			if [[ -f "$HOME/.omlx/settings.json" ]] && jq -e '(.integrations.splash_path // .splash_path // empty) | length > 0' "$HOME/.omlx/settings.json" >/dev/null 2>&1; then
 				omlx_uses_splash=1
 			fi
+			local brew_bin=$(command -v brew 2>/dev/null || { [[ -x /opt/homebrew/bin/brew ]] && print /opt/homebrew/bin/brew; } || true)
 			if (( omlx_uses_splash )); then
-				print -r -- "STEP: Removed Splash.app (kept splash CLI used by oMLX)"
+				print -r -- "STEP: Stopped Splash (kept splash CLI used by oMLX)"
+			elif [[ -n $brew_bin ]] && "$brew_bin" list --formula splash >/dev/null 2>&1; then
+				print -r -- "STEP: Uninstalling Splash CLI via Homebrew…"
+				"$brew_bin" uninstall splash >>"$LOG" 2>&1 || true
+				print -r -- "STEP: Removed Splash (kept ~/.splash/models)"
 			else
 				print -r -- "STEP: Removed Splash"
 			fi
@@ -2683,7 +2738,7 @@ case ${1:-} in
 			"$SCRIPT_PATH" _restore "$saved_mode" </dev/null >/dev/null 2>&1 &!
 		print "serve-mode restore $saved_mode: starting in background/tray; log: $LOG"
 		;;
-	_restore) init_ports; trim_log; acquire_engine_lock; restore_mode "$2" ;;
+	_restore) init_ports; trim_log; acquire_engine_lock; restore_mode "$2" "${3:-}" ;;
 	stop) init_ports; trim_log; acquire_engine_lock; stop_all_servers ;;
 	stop-engine) [[ -n ${2:-} ]] || usage; init_ports; trim_log; acquire_engine_lock; stop_single_engine "$2" ;;
 	off) init_ports; trim_log; acquire_engine_lock; turn_off ;;
