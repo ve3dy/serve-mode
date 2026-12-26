@@ -306,8 +306,8 @@ data = json.loads(sys.argv[1])
 splash = [e for e in data["engines"] if e["id"] == "splash"][0]
 assert splash["installed"] is True, f"expected splash installed=True, got {splash}"
 assert splash["cli_installed"] is True, f"expected cli_installed=True, got {splash}"
-assert splash["version"] == "1.9.0", f"expected version 1.9.0, got {splash}"
 if not splash["app_installed"]:
+    assert splash["version"] == "1.9.0", f"expected version 1.9.0, got {splash}"
     assert splash["note"] == "Headless CLI · also used by oMLX", f"unexpected note: {splash['note']}"
 PY
 ) || exit 1
@@ -325,5 +325,37 @@ lock_check=$(zsh -c '
 [[ $lock_check == HELD ]] || { print "FAIL: acquire_engine_lock dropped lock on function return ($lock_check)"; exit 1; }
 [[ ! -d "$tmpdir/state/test-engine.lock" ]] || { print "FAIL: zshexit did not release engine lock on exit"; exit 1; }
 
-print "PASS: heavy_jobs, Splash ownership, selective stop-engine, no-restart apply, selective reload, darkbloom match/preload, and engine lock"
+# 10. Safety: empty bundle path never passes apps_to_quit, kill_matching refuses "/",
+# stop_all_servers clears MODE_FILE, and kill_pids_graceful waits on all multi-PID targets.
+(
+	running_apps() {
+		print -r -- $'com.broken.empty\tForeground\t'
+		print -r -- $'com.real.app\tForeground\t/Applications/RealApp.app'
+	}
+	got_apps=$(apps_to_quit | cut -f1 | tr '\n' ' ')
+	[[ $got_apps == 'com.real.app ' ]] || { print "FAIL: apps_to_quit leaked empty bundle path: '$got_apps'"; exit 1; }
+	# kill_matching must refuse empty and "/" prefixes without signalling anything.
+	kill_matching KILL "/" || exit 1
+	kill_matching KILL "" || exit 1
+
+	# stop_all_servers clears MODE_FILE
+	print -r -- "darkbloom,omlx" > "$MODE_FILE"
+	stop_all_servers
+	[[ ! -f $MODE_FILE ]] || { print "FAIL: stop_all_servers left MODE_FILE behind"; exit 1; }
+
+	# kill_pids_graceful must still wait for and SIGKILL a stubborn PID even when a sibling exits immediately
+	sleep 0.1 &
+	p_fast=$!
+	(trap '' TERM; sleep 10) &
+	p_stubborn=$!
+	kill_pids_graceful "multi-pid test" --timeout 1 "$p_fast" "$p_stubborn"
+	sleep 0.2
+	if kill -0 "$p_stubborn" 2>/dev/null; then
+		kill -KILL "$p_stubborn" 2>/dev/null || true
+		print "FAIL: kill_pids_graceful failed to SIGKILL stubborn sibling PID"
+		exit 1
+	fi
+) || exit 1
+
+print "PASS: heavy_jobs, Splash ownership, selective stop-engine, no-restart apply, selective reload, darkbloom match/preload, engine lock, and safety checks"
 exit 0

@@ -7,15 +7,15 @@ enum MetalLimit {
 		max(16, Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824))
 	}
 	static var minGiB: Int {
-		min(64, max(32, totalGiB / 4))
+		max(8, min(64, totalGiB / 4))
 	}
-	/// Hard UI ceiling: always leave at least 8 GiB for macOS kernel & desktop.
+	/// Hard UI ceiling: leave at least 8 GiB for macOS on >=32 GB Macs (4 GiB on 16-24 GB Macs).
 	static var maxGiB: Int {
-		max(minGiB, totalGiB - 8)
+		max(minGiB, totalGiB - (totalGiB >= 32 ? 8 : 4))
 	}
-	/// Values above this leave < 16 GiB for macOS and show an orange caution tint.
+	/// Values above this leave < 16 GiB for macOS (>=32 GB Macs) or < 8 GiB (<32 GB Macs).
 	static var cautionGiB: Int {
-		max(minGiB, totalGiB - 16)
+		max(minGiB, totalGiB - (totalGiB >= 32 ? 16 : 8))
 	}
 	static var recommendedWorkingSetGiB: Double {
 		guard let dev = MTLCreateSystemDefaultDevice() else { return Double(cautionGiB) }
@@ -321,7 +321,8 @@ struct Status: Decodable, Equatable {
 			let overhead = spec?.overheadGiB(coServing: coServing) ?? engine.overheadGiB(coServing: coServing)
 			return weights + overhead
 		}
-		return spec?.fallback_budget_gib ?? engine.fallbackBudgetGiB
+		let fallback = spec?.fallback_budget_gib ?? engine.fallbackBudgetGiB
+		return min(fallback, Double(MetalLimit.totalGiB) * 0.85)
 	}
 
 	/// Preserves cached model catalog fields when merging a lightweight status poll (`--light`).
@@ -371,7 +372,10 @@ struct ProcItem: Decodable, Equatable, Identifiable {
 	let pid: Int
 	let pids: [Int]
 	let proc_count: Int
-	let rss_gib: Double
+	let rss_gib: Double       // physical memory footprint (Activity Monitor parity: RAM + GPU + compressed)
+	let resident_gib: Double?
+	let wired_gib: Double?
+	let peak_gib: Double?
 	let cpu_pct: Double
 	let protected: Bool
 	let is_heavy: Bool

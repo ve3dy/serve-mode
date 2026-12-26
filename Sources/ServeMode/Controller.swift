@@ -54,6 +54,7 @@ final class Controller: ObservableObject {
 	@Published private(set) var checkingUpdate = false
 	@Published private(set) var installingUpdate = false
 	@Published private(set) var updateError: String?
+	@Published private(set) var updateErrorKind: String? // "check" | "install"
 	@Published var autoUpdateEnabled = true
 	/// Engines currently transitioning so rows & header show live spinners until ready/stopped.
 	@Published private(set) var startingEngines: Set<EngineID> = []
@@ -70,8 +71,12 @@ final class Controller: ObservableObject {
 	@Published private(set) var installErrors: [String: String] = [:]
 	@Published private(set) var engineBanner: String?
 	private var installProcess: Process?
+	private var installCancelled = false
+	private var catalogRequestSeq = 0
 	private var lastCatalogFetchAt: Date?
 	private var refreshing = false
+	private var pendingRefresh = false
+	private var pendingRefreshFull = false
 	private var lastNotifiedUpdateVersion: String?
 	private var transitionTimer: Timer?
 	private var transitionDeadline: Date?
@@ -199,7 +204,11 @@ final class Controller: ObservableObject {
 	}
 
 	func refresh(light: Bool = false) {
-		guard !refreshing else { return }
+		if refreshing {
+			pendingRefresh = true
+			if !light { pendingRefreshFull = true }
+			return
+		}
 		refreshing = true
 		let startedAt = Date()
 		let effectiveLight = light && (status?.available_models != nil)
@@ -208,12 +217,13 @@ final class Controller: ObservableObject {
 			self.refreshing = false
 			var changed = false
 			if let rawStatus {
+				let hasFreshCatalog = rawStatus.selected_models != nil
 				let merged = rawStatus.mergingCatalog(from: self.status)
 				if self.status != merged {
 					self.status = merged
 					changed = true
 				}
-				self.syncFromStatus(merged, fetchedAt: startedAt)
+				self.syncFromStatus(merged, fetchedAt: startedAt, hasFreshCatalog: hasFreshCatalog)
 			}
 			if self.statusError != error {
 				self.statusError = error
@@ -222,18 +232,27 @@ final class Controller: ObservableObject {
 			if changed || self.isTransitioning {
 				self.onChange()
 			}
+			if self.pendingRefresh {
+				let runFull = self.pendingRefreshFull
+				self.pendingRefresh = false
+				self.pendingRefreshFull = false
+				self.refresh(light: !runFull)
+			}
 		}
 	}
 
-	private func syncFromStatus(_ status: Status, fetchedAt: Date) {
+	private func syncFromStatus(_ status: Status, fetchedAt: Date, hasFreshCatalog: Bool) {
 		metal.sync(wiredLimitMB: status.metal_wired_limit_mb)
 		if let au = status.auto_update, autoUpdateEnabled != au {
 			autoUpdateEnabled = au
 		}
 		if !selectionDirty && !isTransitioning {
+			let prevSelected = selectedEngines
 			selectedEngines = status.runningEngines
-			let est = status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
-			keepAppsOnApply = est < 185
+			if selectedEngines != prevSelected {
+				let est = status.estimatedBudgetGiB(for: selectedEngines, chosenModels: selectedModels)
+				keepAppsOnApply = est < 185
+			}
 		}
 		updateTransitionState(from: status)
 		var map = selectedModels
@@ -244,6 +263,11 @@ final class Controller: ObservableObject {
 			if startingEngines.contains(eng) || reloadingEngines.contains(eng) { continue }
 			if modelSaveInFlight.contains(eng) || modelSaveQueued[eng] != nil { continue }
 			if let mutatedAt = lastModelMutationAt[eng], fetchedAt <= mutatedAt { continue }
+			// `--light` omits disk `selected_models`; only sync live Darkbloom loaded models on light polls
+			// so freshly saved/reloaded non-Darkbloom selections are never reverted to stale cached catalog state.
+			if !hasFreshCatalog && !(eng == .darkbloom && status.darkbloom_running && !status.darkbloom_loaded_models.isEmpty) {
+				if map[eng] != nil { continue }
+			}
 			let sel = baselineModels(for: eng, in: status)
 			map[eng] = sel
 			// Preserve existing multi-model setups automatically (e.g., Darkbloom serving 2+ models).
@@ -340,7 +364,7 @@ final class Controller: ObservableObject {
 	}
 
 	func setMultiModel(_ enabled: Bool, for engine: EngineID) {
-		guard engine.supportsMultiModel else { return }
+		guard engine.supportsMultiModel, !isTransitioning, busy == nil else { return }
 		let isRunning = status?.isRunning(engine) == true
 		if enabled {
 			multiModelEngines.insert(engine)
@@ -431,6 +455,7 @@ final class Controller: ObservableObject {
 	}
 
 	func toggleModel(_ modelID: String, for engine: EngineID) {
+		guard !isTransitioning, busy == nil else { return }
 		let fallback = status.map { baselineModels(for: engine, in: $0) } ?? []
 		var current = selectedModels[engine] ?? fallback
 		let wasEmpty = current.isEmpty
@@ -493,8 +518,13 @@ final class Controller: ObservableObject {
 
 	private func runModelSave(engine: EngineID, models: [String], generation: Int) {
 		modelSaveInFlight.insert(engine)
-		client.setModels(engine: engine, models: models) { [weak self] _ in
+		client.setModels(engine: engine, models: models) { [weak self] result in
 			guard let self else { return }
+			if result.status == 0 {
+				var sel = self.status?.selected_models ?? [:]
+				sel[engine.rawValue] = models
+				self.status?.selected_models = sel
+			}
 			if let queued = self.modelSaveQueued.removeValue(forKey: engine) {
 				let nextGen = self.modelSaveGeneration[engine] ?? generation
 				self.runModelSave(engine: engine, models: queued, generation: nextGen)
@@ -531,9 +561,15 @@ final class Controller: ObservableObject {
 		guard let first = items.first else { done(); return }
 		let rest = Array(items.dropFirst())
 		let (eng, models) = first
+		modelSaveQueued.removeValue(forKey: eng)
 		modelSaveInFlight.insert(eng)
-		client.setModels(engine: eng, models: models) { [weak self] _ in
+		client.setModels(engine: eng, models: models) { [weak self] result in
 			guard let self else { return }
+			if result.status == 0 {
+				var sel = self.status?.selected_models ?? [:]
+				sel[eng.rawValue] = models
+				self.status?.selected_models = sel
+			}
 			self.lastModelMutationAt[eng] = Date()
 			self.modelSaveInFlight.remove(eng)
 			self.persistModelsSequentially(rest, done: done)
@@ -567,10 +603,16 @@ final class Controller: ObservableObject {
 		let label = targets.map(\.displayName).joined(separator: " + ")
 		let keepApps = keepAppsOnApply
 
-		// Snapshot any pending running-engine model edits to persist right before `serve` runs.
+		// Snapshot any pending running-engine OR still-saving stopped-engine model edits so `serve` never races stale disk state.
 		let modelsToSave: [(EngineID, [String])] = targets.compactMap { eng in
 			guard let chosen = selectedModels[eng], !chosen.isEmpty else { return nil }
-			guard reloadSet.contains(eng) || draftModelEngines.contains(eng) else { return nil }
+			let diskModels = status?.selectedModels(for: eng) ?? []
+			let needsWrite = reloadSet.contains(eng)
+				|| draftModelEngines.contains(eng)
+				|| modelSaveInFlight.contains(eng)
+				|| modelSaveQueued[eng] != nil
+				|| Set(chosen) != Set(diskModels)
+			guard needsWrite else { return nil }
 			return (eng, chosen)
 		}
 
@@ -649,7 +691,7 @@ final class Controller: ObservableObject {
 		stoppingEngines = stopping
 		reloadingTargetModels = reloadTargetModels
 		reloadingAwaitingBounce = [:]
-		let graceUntil = Date().addingTimeInterval(4)
+		let graceUntil = Date().addingTimeInterval(15)
 		for eng in reloading where eng != .darkbloom {
 			reloadingAwaitingBounce[eng] = graceUntil
 		}
@@ -671,6 +713,14 @@ final class Controller: ObservableObject {
 		reloadingEngines = reloadingEngines.filter { eng in
 			if eng == .darkbloom, let want = reloadingTargetModels[.darkbloom], !want.isEmpty {
 				return !(status.darkbloom_running && Set(status.darkbloom_loaded_models) == want)
+			}
+			// If the engine reports live served models matching our exact target, reload is done.
+			if let want = reloadingTargetModels[eng], !want.isEmpty, status.isAnswering(eng) {
+				let live = status.models(for: eng)
+				if !live.isEmpty && Set(live) == want {
+					reloadingAwaitingBounce.removeValue(forKey: eng)
+					return false
+				}
 			}
 			if let graceUntil = reloadingAwaitingBounce[eng] {
 				if !status.isAnswering(eng) {
@@ -697,6 +747,7 @@ final class Controller: ObservableObject {
 	}
 
 	private func endTransition() {
+		let hadTransition = isTransitioning
 		startingEngines = []
 		reloadingEngines = []
 		stoppingEngines = []
@@ -710,6 +761,9 @@ final class Controller: ObservableObject {
 			selectedEngines = s.runningEngines
 		}
 		onChange()
+		if hadTransition {
+			refresh(light: false)
+		}
 	}
 
 	// MARK: Metal Working Set Limit (delegated to shared MetalLimitStore)
@@ -722,14 +776,16 @@ final class Controller: ObservableObject {
 		metal.cancelDraft()
 	}
 
-	/// Resets any unsaved slider drags and unapplied engine/model drafts when the tray popover closes.
+	/// Resets unsaved drafts only when no other surface editing that draft remains open.
 	func discardUnsavedDrafts() {
 		var changed = false
-		if metal.draftDirty {
+		let metalSurfaceOpen = activeSurfaces.contains("popover") || activeSurfaces.contains("procs")
+		if !metalSurfaceOpen && metal.draftDirty {
 			metal.cancelDraft()
 			changed = true
 		}
-		if (selectionDirty || !draftModelEngines.isEmpty || !preSingleModelDraft.isEmpty) && !isTransitioning {
+		let runnerSurfaceOpen = activeSurfaces.contains("popover") || activeSurfaces.contains("models")
+		if !runnerSurfaceOpen && (selectionDirty || !draftModelEngines.isEmpty || !preSingleModelDraft.isEmpty) && !isTransitioning {
 			selectionDirty = false
 			draftModelEngines = []
 			preSingleModelDraft = [:]
@@ -770,6 +826,10 @@ final class Controller: ObservableObject {
 
 	func stopServers() {
 		let currentlyRunning = status?.runningEngines ?? []
+		selectionDirty = false
+		selectedEngines = []
+		draftModelEngines = []
+		preSingleModelDraft = [:]
 		if !currentlyRunning.isEmpty {
 			beginTransition(starting: [], stopping: currentlyRunning, timeoutSecs: 45)
 			client.run(["stop"]) { [weak self] result in
@@ -797,9 +857,9 @@ final class Controller: ObservableObject {
 		onFlash("Copied :\(port)/v1")
 	}
 
-	func stopEngines(_ engines: [EngineID], done: (() -> Void)? = nil) {
+	func stopEngines(_ engines: [EngineID], done: ((Bool) -> Void)? = nil) {
 		let list = EngineID.allCases.filter { engines.contains($0) }
-		guard !list.isEmpty else { done?(); return }
+		guard !list.isEmpty else { done?(true); return }
 		let stopSet = Set(list)
 		let csv = list.map(\.rawValue).joined(separator: ",")
 		let label = list.count == 1 ? list[0].displayName : "\(list.count) engines"
@@ -815,11 +875,11 @@ final class Controller: ObservableObject {
 				self.prompts.showFailure("Stop \(label) failed", result)
 			}
 			self.refresh(light: true)
-			done?()
+			done?(result.status == 0)
 		}
 	}
 
-	func stopEngine(_ engine: String, done: (() -> Void)? = nil) {
+	func stopEngine(_ engine: String, done: ((Bool) -> Void)? = nil) {
 		if let id = EngineID(rawValue: engine) {
 			stopEngines([id], done: done)
 			return
@@ -827,18 +887,19 @@ final class Controller: ObservableObject {
 		setBusy("Stopping \(engine)…")
 		client.run(["stop-engine", engine]) { [weak self] result in
 			guard let self else { return }
-			self.setBusy(nil)
+			self.setBusy(self.transitionBusyLabel())
 			if result.status != 0 { self.prompts.showFailure("Stop \(engine) failed", result) }
 			self.refresh(light: true)
-			done?()
+			done?(result.status == 0)
 		}
 	}
 
 	func cleanRAM(deep: Bool = false, done: ((CleanResult?) -> Void)? = nil) {
+		guard busy == nil else { done?(nil); return }
 		setBusy(deep ? "Deep cleaning RAM…" : "Cleaning RAM…")
 		client.clean(deep: deep) { [weak self] result, cleaned in
 			guard let self else { return }
-			self.busy = nil
+			self.busy = self.transitionBusyLabel()
 			if let cleaned {
 				self.lastClean = cleaned
 				self.onFlash(cleaned.menuFlash)
@@ -852,11 +913,12 @@ final class Controller: ObservableObject {
 	}
 
 	func quitNonEssentialApps(done: ((String?) -> Void)? = nil) {
+		guard busy == nil else { done?(nil); return }
 		guard prompts.confirmQuitAllApps() else { done?(nil); return }
 		setBusy("Quitting apps…")
 		client.quitApps { [weak self] result, freed in
 			guard let self else { return }
-			self.busy = nil
+			self.busy = self.transitionBusyLabel()
 			if let freed {
 				self.onFlash(freed)
 			} else {
@@ -925,11 +987,14 @@ final class Controller: ObservableObject {
 		if !force, engineCatalog != nil, let last = lastCatalogFetchAt, Date().timeIntervalSince(last) < 60 {
 			return
 		}
-		if loadingCatalog && !force { return }
+		if (loadingCatalog || checkingEngineUpdates) && !force { return }
 		loadingCatalog = true
+		catalogRequestSeq += 1
+		let seq = catalogRequestSeq
 		client.engines(checkUpdates: false, force: false) { [weak self] cat, err in
 			guard let self else { return }
 			self.loadingCatalog = false
+			guard seq == self.catalogRequestSeq else { return }
 			var changed = false
 			if let cat {
 				if self.engineCatalog != cat {
@@ -950,10 +1015,13 @@ final class Controller: ObservableObject {
 		if checkingEngineUpdates { return }
 		checkingEngineUpdates = true
 		catalogError = nil
+		catalogRequestSeq += 1
+		let seq = catalogRequestSeq
 		onChange()
 		client.engines(checkUpdates: true, force: force) { [weak self] cat, err in
 			guard let self else { return }
 			self.checkingEngineUpdates = false
+			guard seq == self.catalogRequestSeq else { return }
 			if let cat {
 				if self.engineCatalog != cat {
 					self.engineCatalog = cat
@@ -975,6 +1043,7 @@ final class Controller: ObservableObject {
 		guard activeInstallEngine == nil else { return }
 		activeInstallEngine = id
 		activeInstallMode = "install"
+		installCancelled = false
 		installStepText = "Starting \(displayName) install…"
 		installLogLines = []
 		installErrors.removeValue(forKey: id)
@@ -993,7 +1062,8 @@ final class Controller: ObservableObject {
 			}
 		}, done: { [weak self] result in
 			guard let self else { return }
-			let wasCancelled = (self.installProcess == nil)
+			let wasCancelled = self.installCancelled
+			self.installCancelled = false
 			self.installProcess = nil
 			self.activeInstallEngine = nil
 			self.activeInstallMode = nil
@@ -1005,8 +1075,8 @@ final class Controller: ObservableObject {
 				let msg = result.failureText.split(separator: "\n").last.map(String.init) ?? result.failureText
 				self.installErrors[id] = msg
 			}
-			self.refresh()
-			self.refreshEngineCatalog(force: true)
+			self.refresh(light: false)
+			self.checkEngineUpdates(force: false)
 		})
 	}
 
@@ -1014,6 +1084,7 @@ final class Controller: ObservableObject {
 		guard activeInstallEngine == nil else { return }
 		activeInstallEngine = id
 		activeInstallMode = "uninstall"
+		installCancelled = false
 		installStepText = "Removing \(displayName)…"
 		installLogLines = []
 		installErrors.removeValue(forKey: id)
@@ -1026,9 +1097,14 @@ final class Controller: ObservableObject {
 				self.installStepText = String(line.dropFirst(6))
 			} else {
 				self.installLogLines.append(line)
+				if self.installLogLines.count > 120 {
+					self.installLogLines.removeFirst(self.installLogLines.count - 120)
+				}
 			}
 		}, done: { [weak self] result in
 			guard let self else { return }
+			let wasCancelled = self.installCancelled
+			self.installCancelled = false
 			self.installProcess = nil
 			self.activeInstallEngine = nil
 			self.activeInstallMode = nil
@@ -1036,19 +1112,20 @@ final class Controller: ObservableObject {
 			if result.status == 0 {
 				self.showEngineBanner("Removed \(displayName)")
 				self.onFlash("Removed \(displayName)")
-			} else {
+			} else if !wasCancelled {
 				let msg = result.failureText.split(separator: "\n").last.map(String.init) ?? result.failureText
 				self.installErrors[id] = msg
 			}
-			self.refresh()
-			self.refreshEngineCatalog(force: true)
+			self.refresh(light: false)
+			self.checkEngineUpdates(force: false)
 		})
 	}
 
 	func cancelEngineInstall() {
 		guard let proc = installProcess else { return }
+		installCancelled = true
 		installProcess = nil
-		proc.terminate()
+		ServeModeScript.cancel(proc)
 		installStepText = "Cancelling…"
 	}
 
@@ -1062,7 +1139,7 @@ final class Controller: ObservableObject {
 	var currentVersion: String {
 		if let v = status?.version, !v.isEmpty { return v }
 		if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty { return v }
-		return "0.4.1"
+		return "0.4.2"
 	}
 
 	func notifyIfJustUpdated() {
@@ -1080,6 +1157,7 @@ final class Controller: ObservableObject {
 		guard !checkingUpdate && !installingUpdate else { return }
 		checkingUpdate = true
 		updateError = nil
+		updateErrorKind = nil
 		client.checkUpdate(force: force) { [weak self] info, err in
 			guard let self else { return }
 			self.checkingUpdate = false
@@ -1089,6 +1167,7 @@ final class Controller: ObservableObject {
 			if self.updateError != err {
 				self.updateError = err
 			}
+			self.updateErrorKind = (err != nil) ? "check" : nil
 			self.onChange()
 			guard let info, info.update_available else { return }
 			if allowAutoInstall,
@@ -1115,16 +1194,25 @@ final class Controller: ObservableObject {
 		guard !installingUpdate else { return }
 		installingUpdate = true
 		updateError = nil
+		updateErrorKind = nil
 		client.run(["update"]) { [weak self] result in
 			guard let self else { return }
-			self.installingUpdate = false
 			if result.status != 0 {
+				self.installingUpdate = false
 				self.updateError = result.failureText
+				self.updateErrorKind = "install"
 				if !silent {
 					self.prompts.showFailure("Update failed", result)
 				}
 			} else {
+				// Detached swap script will kill and relaunch ServeMode; keep installingUpdate locked
+				// to prevent concurrent double-installs, with a safety timeout if relaunch stalls.
 				self.onFlash("Updating…")
+				DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+					guard let self, self.installingUpdate else { return }
+					self.installingUpdate = false
+					self.refresh(light: true)
+				}
 			}
 		}
 	}

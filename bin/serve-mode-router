@@ -7,6 +7,7 @@ decoupled fast port probing vs mtime-cached catalog refresh, and unbuffered SSE 
 
 import http.client
 import http.server
+import inspect
 import json
 import os
 import socketserver
@@ -94,7 +95,13 @@ def load_local_catalog(home=HOME, env=None):
     size_cache = eff_env.get("MODEL_SIZES_CACHE_FILE", os.path.join(home, ".local/state/serve-mode/model-sizes-cache.json"))
     splash_dir = eff_env.get("SPLASH_MODEL_DIR") or os.path.join(home, ".splash/models")
     models = core.discover_models_catalog(
-        home, db_cfg, sel_file, size_cache, ports_info["omlx_model_dir"], splash_dir
+        home,
+        db_cfg,
+        sel_file,
+        size_cache,
+        ports_info["omlx_model_dir"],
+        splash_dir,
+        engines=installed if installed else None,
     )
     return {
         "engine_ports": {k: ports_info[k] for k in ENGINE_ORDER},
@@ -121,6 +128,10 @@ def probe_backend(engine: str, port: int, timeout: float = PROBE_TIMEOUT):
                 models = []
         except Exception:
             models = []
+        if engine == "splash" and models:
+            ids = [model_id_of(m) for m in models if model_id_of(m)]
+            keep = set(core._normalize_splash_models(ids))
+            models = [m for m in models if model_id_of(m) in keep]
         return {"engine": engine, "port": port, "up": True, "models": models}
     return {"engine": engine, "port": port, "up": False, "models": []}
 
@@ -190,11 +201,11 @@ class RouterState:
         self._restore_fn_is_default = restore_fn is None
         self.restore_fn = restore_fn or (lambda mode_csv, timeout: run_serve_mode(["_restore", mode_csv], timeout=timeout))
         self.set_models_fn = set_models_fn or (
-            lambda eng, model_id: core.set_engine_models(
+            lambda eng, model_csv: core.set_engine_models(
                 eng,
-                model_id,
-                os.path.join(self.state_dir, "selected-models.json"),
-                os.path.join(HOME, ".config/darkbloom/provider.toml"),
+                model_csv,
+                os.environ.get("SELECTED_MODELS_FILE", os.path.join(self.state_dir, "selected-models.json")),
+                os.environ.get("DARKBLOOM_CONFIG", os.path.join(HOME, ".config/darkbloom/provider.toml")),
             )
         )
         self.clock = clock
@@ -224,10 +235,23 @@ class RouterState:
         self.catalog_at = 0.0
         self.cached_catalog = {}
 
-    def begin_flight(self):
+    def begin_flight(self) -> bool:
+        """Atomically wait out any active swap drain, then increment in_flight.
+
+        Returns True if the caller blocked on a swap drain (so caller should re-pick backend).
+        """
+        waited = False
+        deadline = self.clock() + SWAP_TIMEOUT
         with self.lock:
+            while self.draining_for_swap:
+                waited = True
+                rem = deadline - self.clock()
+                if rem <= 0:
+                    break
+                self.drain_cond.wait(timeout=rem)
             self.in_flight += 1
             self.last_activity_at = self.clock()
+        return waited
 
     def end_flight(self):
         with self.lock:
@@ -239,6 +263,17 @@ class RouterState:
     def wait_if_draining(self):
         if self.draining_for_swap:
             self.drain_barrier.wait(timeout=SWAP_TIMEOUT)
+
+    def _begin_drain(self):
+        with self.lock:
+            self.drain_barrier.clear()
+            self.draining_for_swap = True
+
+    def _end_drain(self):
+        with self.lock:
+            self.draining_for_swap = False
+            self.drain_barrier.set()
+            self.drain_cond.notify_all()
 
     def wait_drain(self, timeout=SWAP_DRAIN_TIMEOUT):
         deadline = self.clock() + timeout
@@ -278,7 +313,7 @@ class RouterState:
 
     def _static_ports_fallback(self):
         try:
-            p = core.discover_static_ports(HOME, dict(os.environ))
+            p = core.discover_ports(HOME, dict(os.environ))
             return {"engine_ports": {k: p[k] for k in ENGINE_ORDER}}
         except Exception:
             return {"engine_ports": dict(DEFAULT_PORTS)}
@@ -286,9 +321,13 @@ class RouterState:
     def get_catalog(self, meta=None):
         meta = meta if meta is not None else self.get_catalog_meta()
         avail = meta.get("available_models") or {}
+        installed = meta.get("installed_engines")
+        allowed_engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
+        if not allowed_engines:
+            allowed_engines = list(ENGINE_ORDER)
         catalog = {}
         sizes = {}
-        for eng in ENGINE_ORDER:
+        for eng in allowed_engines:
             for m in avail.get(eng, []) or []:
                 mid = m.get("id")
                 if mid:
@@ -297,12 +336,21 @@ class RouterState:
                     sizes[(eng, mid)] = float(m.get("size_gib") or 0.0)
         return catalog, sizes
 
-    def estimate_engine_gib(self, engine: str, meta=None, co_serving: bool = False) -> float:
+    def estimate_engine_gib(
+        self,
+        engine: str,
+        meta=None,
+        co_serving: bool = False,
+        selected_override: dict = None,
+    ) -> float:
         meta = meta if meta is not None else self.get_catalog_meta()
+        sel = dict(meta.get("selected_models") or {})
+        if selected_override:
+            sel.update(selected_override)
         return core.estimate_engine_gib(
             engine,
             meta.get("available_models") or {},
-            meta.get("selected_models") or {},
+            sel,
             co_serving=co_serving,
             total_ram_gib=self.total_ram_gib,
         )
@@ -310,10 +358,21 @@ class RouterState:
     def _probe_engines(self, engines: list, ports: dict) -> list:
         results = [None] * len(engines)
         threads = []
+        port_collision = ports.get("splash") == ports.get("omlx") and ("splash" in engines or "omlx" in engines)
+        standalone_splash = False
+        omlx_alive = False
+        if port_collision:
+            ps_out = core.run_out(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="])
+            pp_map, cmd_map, pids_order = core.parse_ps_pid_ppid_args(ps_out)
+            standalone_splash = bool(core.splash_pids_by_owner("standalone", ps_out=ps_out))
+            omlx_alive = any(core.OMLX_RUN_RX.search(cmd_map[p]) for p in pids_order)
 
         def _worker(idx, eng):
-            if eng == "splash" and ports.get("splash") == ports.get("omlx"):
-                if not core.splash_pids_by_owner("standalone"):
+            if port_collision:
+                if eng == "splash" and not standalone_splash:
+                    results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
+                    return
+                if eng == "omlx" and standalone_splash and not omlx_alive:
                     results[idx] = {"engine": eng, "port": ports[eng], "up": False, "models": []}
                     return
             results[idx] = self.probe_fn(eng, ports[eng])
@@ -334,7 +393,7 @@ class RouterState:
             now = self.clock()
             if not force and not refresh_catalog and self.cached_topo and (now - self.cache_at) < CACHE_TTL:
                 return self.cached_topo
-            meta = self.get_catalog_meta(force=refresh_catalog) if (refresh_catalog or not self.cached_catalog) else self.cached_catalog
+            meta = self.get_catalog_meta(force=refresh_catalog)
             ports = self.get_ports(meta)
             installed = meta.get("installed_engines")
             engines = [e for e in ENGINE_ORDER if (not installed or e in installed)]
@@ -393,40 +452,106 @@ class RouterState:
                 return mid, eng
         return None
 
+    def find_model_in_topo(self, topo: dict, requested: str):
+        if not requested:
+            return None, None
+        m2b = topo.get("model_to_backend") or {}
+        if requested in m2b:
+            return requested, m2b[requested]
+        low = requested.lower()
+        for mid, backend in m2b.items():
+            if mid.lower() == low or mid.split("/")[-1].lower() == low:
+                return mid, backend
+        return None, None
+
+    def _plan_swap(self, target_engines: list, requested_model, topo: dict, meta: dict, heavy_gib: float):
+        running = [b["engine"] for b in topo["up_backends"]]
+        desired = list(dict.fromkeys(target_engines))
+        selected_override = {}
+        model_update = None  # Optional (engine, new_models_list)
+        reload_csv = ""
+
+        if requested_model and len(target_engines) == 1:
+            primary_eng = target_engines[0]
+            spec = core.ENGINE_SPECS.get(primary_eng)
+            cur_sel = list((meta.get("selected_models") or {}).get(primary_eng) or [])
+            if spec and not spec.supports_multi_model:
+                selected_override[primary_eng] = [requested_model]
+                if not cur_sel or cur_sel[0] != requested_model:
+                    model_update = (primary_eng, [requested_model])
+                if primary_eng in running:
+                    reload_csv = primary_eng
+            elif primary_eng in ("darkbloom", "sushi"):
+                # Multi-model engines that load from selected_models: append if it fits, else replace.
+                if requested_model not in cur_sel:
+                    appended = cur_sel + [requested_model]
+                    est_app = (
+                        self.estimate_engine_gib(
+                            primary_eng, meta, co_serving=(len(running) > 1), selected_override={primary_eng: appended}
+                        )
+                        + heavy_gib
+                        + self.base_os_reserve_gib
+                    )
+                    chosen = appended if (cur_sel and est_app <= self.safe_memory_ceiling_gib) else [requested_model]
+                    selected_override[primary_eng] = chosen
+                    model_update = (primary_eng, chosen)
+                if primary_eng in running:
+                    reload_csv = primary_eng
+
+        # Dynamic memory-budget co-serve: keep running peer engines alive when combined fits safely.
+        will_co_serve = False
+        if len(desired) == 1 and running and any(e not in desired for e in running):
+            combined = list(dict.fromkeys(running + desired))
+            combined_gib = (
+                sum(self.estimate_engine_gib(e, meta, co_serving=True, selected_override=selected_override) for e in combined)
+                + heavy_gib
+                + self.base_os_reserve_gib
+            )
+            if combined_gib <= self.safe_memory_ceiling_gib:
+                desired = combined
+                will_co_serve = True
+
+        will_evict = bool(running) and (not will_co_serve) and any(e not in desired for e in running)
+        will_disrupt = will_evict or bool(reload_csv)
+        return running, desired, selected_override, model_update, reload_csv, will_evict, will_disrupt
+
+    def _invoke_restore(self, mode_csv: str, reload_csv: str, timeout: float):
+        if self._restore_fn_is_default:
+            args = ["_restore", mode_csv] + ([reload_csv] if reload_csv else [])
+            return run_serve_mode(args, timeout=timeout)
+        try:
+            sig = inspect.signature(self.restore_fn)
+            params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            if reload_csv and (has_varargs or len(params) >= 3):
+                return self.restore_fn(mode_csv, timeout, reload_csv)
+        except Exception:
+            pass
+        return self.restore_fn(mode_csv, timeout)
+
     def swap_to_engines(self, target_engines: list, requested_model=None, force_immediate=False):
         enqueued_at = self.clock()
         with self.swap_lock:
             topo = self.get_topology(force=True, refresh_catalog=True)
-            if requested_model and requested_model in topo["model_to_backend"]:
+            if requested_model and self.find_model_in_topo(topo, requested_model)[1] is not None:
                 return topo
 
             meta = topo["meta"]
-            running = [b["engine"] for b in topo["up_backends"]]
-            desired = list(dict.fromkeys(target_engines))
+            heavy_jobs = self.heavy_jobs_fn() or []
+            heavy_gib = sum(float(j.get("gib") or 0.0) for j in heavy_jobs)
+            running, desired, selected_override, model_update, reload_csv, will_evict, will_disrupt = self._plan_swap(
+                target_engines, requested_model, topo, meta, heavy_gib
+            )
             if not requested_model and all(e in running for e in desired):
                 return topo
 
-            heavy_jobs = self.heavy_jobs_fn() or []
-            heavy_gib = sum(float(j.get("gib") or 0.0) for j in heavy_jobs)
-
-            # Dynamic memory-budget co-serve: keep running engines alive when combined fits safely.
-            will_co_serve = False
-            if len(desired) == 1 and running and desired[0] not in running:
-                combined = list(dict.fromkeys(running + desired))
-                combined_gib = (
-                    sum(self.estimate_engine_gib(e, meta, co_serving=True) for e in combined)
-                    + heavy_gib
-                    + self.base_os_reserve_gib
-                )
-                if combined_gib <= self.safe_memory_ceiling_gib:
-                    desired = combined
-                    will_co_serve = True
-
-            will_evict = bool(running) and (not will_co_serve) and any(e not in desired for e in running)
             mode_csv = ",".join(desired)
 
-            # Phase 1: Anti-thrash idle-grace hold before evicting an active mutually-exclusive engine.
-            if will_evict and not force_immediate:
+            # Phase 1: Anti-thrash idle-grace hold before evicting or reloading a live engine.
+            if will_disrupt and not force_immediate:
                 self.pending_swap = mode_csv
                 try:
                     while True:
@@ -444,12 +569,20 @@ class RouterState:
                     self.pending_swap = None
 
                 topo = self.get_topology(force=True, refresh_catalog=False)
-                if requested_model and requested_model in topo["model_to_backend"]:
+                if requested_model and self.find_model_in_topo(topo, requested_model)[1] is not None:
                     return topo
+                # Re-evaluate live heavy jobs and running engines after Phase 1 wait.
+                meta = topo["meta"]
+                heavy_jobs = self.heavy_jobs_fn() or []
+                heavy_gib = sum(float(j.get("gib") or 0.0) for j in heavy_jobs)
+                running, desired, selected_override, model_update, reload_csv, will_evict, will_disrupt = self._plan_swap(
+                    target_engines, requested_model, topo, meta, heavy_gib
+                )
+                mode_csv = ",".join(desired)
 
             co_serving = len(desired) > 1
             total_est = (
-                sum(self.estimate_engine_gib(e, meta, co_serving=co_serving) for e in desired)
+                sum(self.estimate_engine_gib(e, meta, co_serving=co_serving, selected_override=selected_override) for e in desired)
                 + heavy_gib
                 + self.base_os_reserve_gib
             )
@@ -461,36 +594,33 @@ class RouterState:
 
             # Phase 2: Commit & drain — pause new incoming requests until swap completes.
             self.swapping_to = mode_csv
-            if will_evict:
-                self.drain_barrier.clear()
-                self.draining_for_swap = True
+            if will_disrupt:
+                self._begin_drain()
             try:
-                if will_evict:
+                if will_disrupt:
                     self.wait_drain(timeout=SWAP_DRAIN_TIMEOUT)
-                os.makedirs(self.state_dir, exist_ok=True)
-                with open(self.mode_file, "w", encoding="utf-8") as f:
-                    f.write(mode_csv + "\n")
-                reload_csv = ""
-                if requested_model and len(target_engines) == 1:
-                    primary_eng = target_engines[0]
-                    spec = core.ENGINE_SPECS.get(primary_eng)
-                    if spec and not spec.supports_multi_model:
-                        cur_sel = (meta.get("selected_models") or {}).get(primary_eng) or []
-                        if not cur_sel or cur_sel[0] != requested_model:
-                            self.set_models_fn(primary_eng, requested_model)
-                        if primary_eng in running:
-                            reload_csv = primary_eng
-                if reload_csv and self._restore_fn_is_default:
-                    res = run_serve_mode(["_restore", mode_csv, reload_csv], timeout=SWAP_TIMEOUT)
-                else:
-                    res = self.restore_fn(mode_csv, SWAP_TIMEOUT)
+                if model_update is not None:
+                    upd_eng, upd_models = model_update
+                    self.set_models_fn(upd_eng, ",".join(upd_models))
+
+                res = self._invoke_restore(mode_csv, reload_csv, SWAP_TIMEOUT)
                 if res.returncode != 0:
                     raise RuntimeError((res.stderr or "").strip() or f"serve-mode _restore {mode_csv} failed")
+
+                # Persist mode_file atomically only after _restore succeeds.
+                core._atomic_write_text(self.mode_file, mode_csv + "\n")
 
                 # Target-only port polling: never run full OS/disk scans inside the wait loop.
                 ports = self.get_ports(meta)
                 deadline = self.clock() + SWAP_TIMEOUT
                 while self.clock() < deadline:
+                    if "splash" in desired and self._restore_fn_is_default:
+                        try:
+                            live_splash_port = core.discover_ports(HOME, dict(os.environ)).get("splash")
+                            if live_splash_port:
+                                ports["splash"] = int(live_splash_port)
+                        except Exception:
+                            pass
                     probed = self._probe_engines(desired, ports)
                     probed_map = {r["engine"]: r for r in probed}
                     if will_evict:
@@ -500,7 +630,7 @@ class RouterState:
                                 probed_map[eng] = {"engine": eng, "port": ports.get(eng, 0), "up": False, "models": []}
                     topo = self._merge_probed_into_cache(probed_map, meta)
                     if requested_model:
-                        if requested_model in topo["model_to_backend"]:
+                        if self.find_model_in_topo(topo, requested_model)[1] is not None:
                             with self.lock:
                                 self.last_activity_at = self.clock()
                             return topo
@@ -514,8 +644,8 @@ class RouterState:
                 raise RuntimeError(f"Timed out waiting for {requested_model or mode_csv}")
             finally:
                 self.swapping_to = None
-                self.draining_for_swap = False
-                self.drain_barrier.set()
+                if will_disrupt:
+                    self._end_drain()
 
 
 STATE = RouterState()
@@ -539,10 +669,37 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_body(self) -> bytes:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            chunks = []
+            try:
+                while True:
+                    size_line = self.rfile.readline(65536)
+                    if not size_line:
+                        break
+                    size_str = size_line.split(b";", 1)[0].strip()
+                    if not size_str:
+                        continue
+                    size = int(size_str, 16)
+                    if size == 0:
+                        # Drain trailing headers until empty line.
+                        while True:
+                            trailer = self.rfile.readline(65536)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.read(2)  # trailing CRLF
+            except Exception:
+                pass
+            return b"".join(chunks)
         cl = self.headers.get("Content-Length")
         if cl:
             try:
-                return self.rfile.read(int(cl))
+                n = int(cl)
+                if n <= 0:
+                    return b""
+                return self.rfile.read(n)
             except Exception:
                 return b""
         return b""
@@ -607,15 +764,22 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": {"message": "Invalid JSON", "type": "invalid_request"}})
             meta = STATE.get_catalog_meta(force=True)
             catalog, _ = STATE.get_catalog(meta)
-            target_model = body.get("model")
+            def _norm_eng(e: str) -> str:
+                s = str(e).strip()
+                return "mlx" if s == "mlx-serve" else s
+
+            raw_model = body.get("model")
+            if raw_model is not None and not isinstance(raw_model, str):
+                return self.send_json(400, {"error": {"message": "'model' must be a string", "type": "invalid_request"}})
+            target_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
             engines = []
             if isinstance(body.get("engines"), list):
-                engines = [str(e).strip() for e in body["engines"] if str(e).strip() in ENGINE_ORDER]
+                engines = [_norm_eng(e) for e in body["engines"] if _norm_eng(e) in ENGINE_ORDER]
             elif isinstance(body.get("engine"), str):
                 raw_e = "darkbloom,omlx" if body["engine"].strip() == "dual" else body["engine"]
-                engines = [e.strip() for e in raw_e.split(",") if e.strip() in ENGINE_ORDER]
-            elif isinstance(target_model, str):
-                match = STATE.resolve_catalog(target_model.strip(), catalog)
+                engines = [_norm_eng(e) for e in raw_e.split(",") if _norm_eng(e) in ENGINE_ORDER]
+            elif target_model:
+                match = STATE.resolve_catalog(target_model, catalog)
                 if not match:
                     return self.send_json(404, {"error": {"message": f"Unknown model '{target_model}'", "type": "model_not_found"}})
                 target_model, eng = match
@@ -697,7 +861,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                 }
             })
 
-        self._stream_proxy(backend, forward_body)
+        self._stream_proxy(backend, forward_body, req_model=req_model, parsed=parsed)
 
     def _pick_backend(self, topo, req_model, parsed, raw_body):
         if not req_model:
@@ -710,16 +874,36 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     updated["model"] = first_id
                     return topo["model_to_backend"].get(first_id), json.dumps(updated).encode("utf-8")
             return (topo["up_backends"][0] if topo["up_backends"] else None), raw_body
-        direct = topo["model_to_backend"].get(req_model)
+        canon_id, direct = STATE.find_model_in_topo(topo, req_model)
         if direct:
+            if canon_id != req_model and isinstance(parsed, dict):
+                updated = dict(parsed)
+                updated["model"] = canon_id
+                return direct, json.dumps(updated).encode("utf-8")
             return direct, raw_body
         if len(topo["up_backends"]) == 1 and not topo["merged_models"]:
             return topo["up_backends"][0], raw_body
         return None, raw_body
 
-    def _stream_proxy(self, backend: dict, body: bytes):
-        STATE.begin_flight()
+    def _stream_proxy(self, backend: dict, body: bytes, req_model=None, parsed=None):
+        waited = STATE.begin_flight()
+        if waited:
+            # A swap drained while we entered flight: re-resolve backend from fresh topology.
+            STATE.end_flight()
+            fresh_topo = STATE.get_topology(force=True)
+            fresh_backend, fresh_body = self._pick_backend(fresh_topo, req_model, parsed, body)
+            if not fresh_backend:
+                return self.send_json(503, {
+                    "error": {
+                        "message": f"Backend changed during swap for model '{req_model or 'default'}'; retry request.",
+                        "type": "model_not_active",
+                    }
+                })
+            backend, body = fresh_backend, fresh_body
+            STATE.begin_flight()
+
         conn = None
+        headers_sent = False
         try:
             headers = {}
             for k, v in self.headers.items():
@@ -744,6 +928,7 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     continue
                 self.send_header(k, v)
             self.send_header("Connection", "close")
+            headers_sent = True
             self.end_headers()
 
             read_chunk = getattr(resp, "read1", resp.read)
@@ -753,13 +938,14 @@ class RouterHandler(http.server.BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
-            try:
-                self.send_json(502, {"error": {"message": f"Upstream {backend['engine']} error: {exc}", "type": "upstream_error"}})
-            except Exception:
-                pass
+            if not headers_sent:
+                try:
+                    self.send_json(502, {"error": {"message": f"Upstream {backend['engine']} error: {exc}", "type": "upstream_error"}})
+                except Exception:
+                    pass
         finally:
             if conn is not None:
                 try:

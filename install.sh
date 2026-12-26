@@ -3,10 +3,11 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ve3dy/serve-mode/main/install.sh | bash
 # Optional env:
-#   SERVE_MODE_VERSION=v0.4.1   install a specific release tag (default: latest)
+#   SERVE_MODE_VERSION=v0.4.2   install a specific release tag (default: latest)
 #   SERVE_MODE_REPO=ve3dy/serve-mode
 set -euo pipefail
 
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 REPO="${SERVE_MODE_REPO:-ve3dy/serve-mode}"
 REQ_TAG="${SERVE_MODE_VERSION:-latest}"
 APP_DIR="$HOME/Applications"
@@ -41,9 +42,9 @@ RELEASE_JSON="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$API_URL")"
   || die "Could not fetch release metadata from $API_URL"
 
 TAG="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // empty')"
-TARBALL_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith("-arm64.tar.gz")) | .browser_download_url' | head -n 1)"
-TARBALL_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith("-arm64.tar.gz")) | .name' | head -n 1)"
-SUMS_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "SHA256SUMS.txt") | .browser_download_url' | head -n 1)"
+TARBALL_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '[.assets[] | select(.name | endswith("-arm64.tar.gz")) | .browser_download_url][0] // empty')"
+TARBALL_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '[.assets[] | select(.name | endswith("-arm64.tar.gz")) | .name][0] // empty')"
+SUMS_URL="$(printf '%s' "$RELEASE_JSON" | jq -r '[.assets[] | select(.name == "SHA256SUMS.txt") | .browser_download_url][0] // empty')"
 
 [[ -n "$TAG" && -n "$TARBALL_URL" ]] || die "No arm64 release archive found for $REPO ($REQ_TAG)."
 
@@ -99,7 +100,17 @@ else
 PLIST
 fi
 
-launchctl bootstrap "$DOMAIN" "$AGENT"
+bootstrapped=0
+for _ in 1 2 3 4 5; do
+  if launchctl bootstrap "$DOMAIN" "$AGENT" 2>/dev/null; then
+    bootstrapped=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$bootstrapped" -ne 1 ]]; then
+  launchctl bootstrap "$DOMAIN" "$AGENT"
+fi
 
 echo ""
 echo "Installed Serve Mode $TAG!"

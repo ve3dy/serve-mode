@@ -11,7 +11,7 @@ hub="$home/.cache/huggingface/hub"
 
 mk_model() {
 	local dir=$1 id=$2 cfg=$3
-	local snap="$hub/models--$id/snapshots/s1"
+	local snap="$hub/models--${id//\//--}/snapshots/s1"
 	mkdir -p "$snap"
 	print -r -- "$cfg" > "$snap/config.json"
 	# 600 MB sparse weight file so the >0.5 GiB heuristic passes without real disk use.

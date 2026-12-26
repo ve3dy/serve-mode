@@ -10,6 +10,7 @@ final class MetalLimitStore: ObservableObject {
 	@Published private(set) var applying = false
 	@Published private var optimisticMB: Int?
 	@Published private(set) var observedMB: Int = 0
+	private var awaitingPostApplySync = false
 
 	private let client: ServeModeClient
 	private let prompts: UserPrompting
@@ -39,8 +40,9 @@ final class MetalLimitStore: ObservableObject {
 		if observedMB != mb {
 			observedMB = mb
 		}
-		if let opt = optimisticMB, mb == opt {
+		if !applying, let opt = optimisticMB, (mb == opt || awaitingPostApplySync) {
 			optimisticMB = nil
+			awaitingPostApplySync = false
 		}
 		if !draftDirty {
 			let snapped = MetalLimit.snappedGiB(effectiveGiB)
@@ -67,9 +69,16 @@ final class MetalLimitStore: ObservableObject {
 	}
 
 	func apply(gib: Int?, done: ((Bool) -> Void)? = nil) {
+		// Short-circuit Auto reset when kernel is already Auto (avoids unnecessary admin prompt).
+		if gib == nil && effectiveMB == 0 {
+			cancelDraft()
+			done?(true)
+			return
+		}
 		let arg = gib.map(String.init) ?? "auto"
 		let targetMB = gib.map { $0 * 1024 } ?? 0
 		optimisticMB = targetMB
+		awaitingPostApplySync = false
 		draftDirty = false
 		draftGiB = MetalLimit.snappedGiB(MetalLimit.effectiveGiB(wiredLimitMB: targetMB))
 		applying = true
@@ -78,9 +87,11 @@ final class MetalLimitStore: ObservableObject {
 			self.applying = false
 			if result.status != 0 {
 				self.optimisticMB = nil
+				self.awaitingPostApplySync = false
 				self.draftGiB = MetalLimit.snappedGiB(self.effectiveGiB)
 				self.prompts.showFailure("Set Metal memory limit failed", result)
 			} else {
+				self.awaitingPostApplySync = true
 				self.onCommitted(gib)
 			}
 			done?(result.status == 0)

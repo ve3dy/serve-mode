@@ -5,6 +5,7 @@ and system telemetry core for Serve Mode (`bin/serve-mode` and `bin/serve-mode-r
 Zero external dependencies — Python 3 standard library only.
 """
 
+import ctypes
 from dataclasses import dataclass
 import glob
 import http.client
@@ -12,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -180,24 +182,88 @@ SPLASH_OR_WRAPPER_RX = re.compile(
     r"|(^|/)splash\s+serve(\s|$)|install/launcher\.py\s+serve"
     r"|splash-watchdog|splash-omlx\s+serve)"
 )
-DB_MEM_RX = re.compile(r"(/\.darkbloom/|/darkbloom(\s|$))")
+DB_MEM_RX = re.compile(r"(/\.darkbloom/|/Darkbloom\.app/|(^|/)darkbloom(\s|$))")
 DB_START_RX = re.compile(r"(^|/)darkbloom\s+start(\s|$)")
 SUSHI_MEM_RX = re.compile(r"((^|/)sushi(\s+(serve|--serve|run))(\s|$)|(^|/)sushibar(\s|$))")
 SUSHI_RUN_RX = re.compile(r"(^|/)sushi(\s+serve|\s+--serve|\s+run)(\s|$)")
 TF_MEM_RX = re.compile(r"(/TensorFold\.app/|tensorfold-native)")
 TF_RUN_RX = re.compile(r"tensorfold-native.* serve ")
 OMLX_RUN_RX = re.compile(
-    r"((^|/)omlx-server(\s|$)|omlx\.cli serve|/Applications/oMLX\.app/Contents/MacOS/oMLX)"
+    r"((^|/)omlx-server(\s|$)|omlx[.-]cli\s+serve|/oMLX\.app/Contents/MacOS/oMLX)"
 )
 MLX_MEM_RX = re.compile(r"(/MLX-Serve\.app/|MLXCore|(^|/)mlx-serve(\s|$))")
 
 HEAVY_SKIP_RX = re.compile(
-    r"(/darkbloom|/MLX-Serve\.app/|MLXCore|mlx-serve|/TensorFold\.app/|tensorfold-native"
-    r"|(^|/)sushi (serve|--serve|run)|(^|/)sushibar|/oMLX\.app/|omlx\.cli|(^|/)omlx-server"
+    r"(/darkbloom|/Darkbloom\.app/|(^|/)darkbloom(\s|$)|/MLX-Serve\.app/|MLXCore|mlx-serve"
+    r"|/TensorFold\.app/|tensorfold-native"
+    r"|(^|/)sushi (serve|--serve|run)|(^|/)sushibar|/oMLX\.app/|omlx[.-]cli|(^|/)omlx-server"
     r"|/splash/(?:[^/\s]+/)?libexec/|splash serve-native|splash serve|splash-omlx|splash-watchdog"
     r"|/Splash\.app/|/Orca\.app/|/OpenBot\.app/|/Application Support/OpenBot/provider-runtimes/"
     r"|^(?:.*/)?omp(?:\s|$))"
 )
+
+_LIBSYSTEM = None
+_RUSAGE_INFO_V4 = 4
+_RUSAGE_BUF_SIZE = 512
+
+
+def _get_libsystem():
+    global _LIBSYSTEM
+    if _LIBSYSTEM is False:
+        return None
+    if _LIBSYSTEM is None:
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            lib.proc_pid_rusage.restype = ctypes.c_int
+            _LIBSYSTEM = lib
+        except Exception:
+            _LIBSYSTEM = False
+            return None
+    return _LIBSYSTEM
+
+
+def get_process_rusage_bytes(pid: int) -> Optional[Tuple[int, int, int, int]]:
+    """Return (phys_footprint, resident_size, wired_size, lifetime_max_phys_footprint) in bytes
+    via macOS `proc_pid_rusage(pid, RUSAGE_INFO_V4)`, or None if unavailable/EPERM.
+
+    `phys_footprint` matches Activity Monitor's Memory column (RAM + Metal/GPU buffers + compressed).
+    """
+    if pid <= 0 or os.environ.get("SERVE_MODE_NO_RUSAGE") == "1":
+        return None
+    lib = _get_libsystem()
+    if lib is None:
+        return None
+    buf = ctypes.create_string_buffer(_RUSAGE_BUF_SIZE)
+    try:
+        rc = lib.proc_pid_rusage(int(pid), _RUSAGE_INFO_V4, buf)
+    except Exception:
+        return None
+    if rc != 0:
+        return None
+    # struct rusage_info_v4 offsets:
+    #   ri_wired_size @ 56, ri_resident_size @ 64, ri_phys_footprint @ 72,
+    #   ri_lifetime_max_phys_footprint @ 240 (16 + 28 * 8).
+    wired, resident, footprint = struct.unpack_from("<QQQ", buf.raw, 56)
+    max_fp = struct.unpack_from("<Q", buf.raw, 240)[0]
+    return footprint, resident, wired, max_fp
+
+
+def process_mem_gib(
+    pid: int, rss_kib: int, use_rusage: bool = True
+) -> Tuple[float, float, float, float]:
+    """Return (footprint_gib, resident_gib, wired_gib, peak_gib).
+
+    Falls back to `rss_kib` when `proc_pid_rusage` is unavailable (e.g., system/root PIDs or tests).
+    """
+    rss_gib = max(0.0, float(rss_kib) / 1048576.0)
+    if use_rusage:
+        ru = get_process_rusage_bytes(pid)
+        if ru is not None:
+            fp_b, res_b, wired_b, peak_b = ru
+            scale = 1.0 / (1024.0 ** 3)
+            return fp_b * scale, res_b * scale, wired_b * scale, peak_b * scale
+    return rss_gib, rss_gib, 0.0, rss_gib
 
 
 def short_model_name(mid: str) -> str:
@@ -208,13 +274,13 @@ def short_model_name(mid: str) -> str:
         if "uncensored" in low or "abliterated" in low:
             return "DeepSeek-V4.1 Uncensored"
         return "DeepSeek-V4.1"
-    if "Qwen4-35B" in base:
+    if "qwen4-35b" in low and "oq8" in low:
         return "Qwen4-35B oQ8"
     if "inkling-2-small" in low:
         return "Inkling-2-Small"
-    if "gemma-4-26b" in base:
+    if "gemma-4-26b" in low:
         return "Gemma 4 26B"
-    if "gpt-oss-20b" in base:
+    if "gpt-oss-20b" in low:
         return "GPT-OSS 20B"
     return base
 
@@ -229,9 +295,21 @@ def int_or(val, default: int) -> int:
     return default
 
 
+def float_or(val, default: float) -> float:
+    try:
+        s = str(val).strip()
+        if s:
+            return float(s)
+    except Exception:
+        pass
+    return default
+
+
 def run_out(cmd: Sequence[str]) -> str:
     try:
-        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, env=env)
     except Exception:
         return ""
 
@@ -330,7 +408,7 @@ def classify_engine_process(
 def splash_pids_by_owner(owner: str = "standalone", ps_out: Optional[str] = None) -> List[int]:
     """Return Splash PIDs owned by either 'omlx-child' or 'standalone'."""
     if ps_out is None:
-        ps_out = run_out(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="])
+        ps_out = run_out(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="])
     pp_map, cmd_map, pids_order = parse_ps_pid_ppid_args(ps_out)
     matched: List[int] = []
     for p in pids_order:
@@ -349,12 +427,14 @@ def compute_engine_mem_gib(
     rss_map: Dict[int, int],
     cmd_map: Dict[int, str],
     pids_order: Sequence[int],
+    use_rusage: bool = True,
 ) -> Dict[str, float]:
     mem = {k: 0.0 for k in ENGINE_ORDER}
     for p in pids_order:
         eng = classify_engine_process(p, cmd_map[p], pp_map, cmd_map)
         if eng:
-            mem[eng] += rss_map[p] / 1048576.0
+            fp_gib, _, _, _ = process_mem_gib(p, rss_map[p], use_rusage=use_rusage)
+            mem[eng] += fp_gib
     return {k: round(v, 1) for k, v in mem.items()}
 
 
@@ -424,10 +504,11 @@ def parse_vm_stat(vm_out: str) -> Dict[str, float]:
         return int(m.group(1)) if m else 0
 
     wired_p = pages("Pages wired down")
-    apps_p = pages("Anonymous pages")
+    purge_p = pages("Pages purgeable")
+    apps_p = max(0, pages("Anonymous pages") - purge_p)
     comp_p = pages("Pages occupied by compressor")
     free_p = pages("Pages free")
-    cached_p = pages("File-backed pages") + pages("Pages purgeable")
+    cached_p = pages("File-backed pages") + purge_p
     scale = psize / (1024 ** 3)
     return {
         "used_gib": round((wired_p + apps_p + comp_p) * scale, 1),
@@ -446,20 +527,23 @@ def detect_heavy_jobs(
     pids_order: Sequence[int],
     gui_bundle_paths: Set[str],
     heavy_gib: float = 4.0,
+    use_rusage: bool = True,
 ) -> List[dict]:
-    min_heavy_kib = float(heavy_gib) * 1048576.0
-    bundle_prefixes = tuple(b + "/" for b in gui_bundle_paths)
+    min_heavy = float(heavy_gib)
+    bundle_prefixes = tuple(b + "/" for b in gui_bundle_paths if b)
     heavy_jobs: List[dict] = []
     for p in pids_order:
-        rk = rss_map[p]
-        if rk < min_heavy_kib:
-            continue
         a = cmd_map[p]
-        if HEAVY_SKIP_RX.search(a):
+        if a.startswith("/System/") or a.startswith("/usr/libexec/"):
+            continue
+        if HEAVY_SKIP_RX.search(a) or classify_engine_process(p, a, pp_map, cmd_map) is not None:
             continue
         if any(a.startswith(bp) for bp in bundle_prefixes):
             continue
-        heavy_jobs.append({"pid": p, "gib": round(rk / 1048576.0, 1), "command": a[:160]})
+        fp_gib, _, _, _ = process_mem_gib(p, rss_map[p], use_rusage=use_rusage)
+        if fp_gib < min_heavy:
+            continue
+        heavy_jobs.append({"pid": p, "gib": round(fp_gib, 1), "command": a[:160]})
     return heavy_jobs
 
 
@@ -471,7 +555,7 @@ def fetch_heavy_jobs_live(heavy_gib: float = 4.0) -> List[dict]:
         res[k] = run_out(cmd)
 
     t1 = threading.Thread(
-        target=_run, args=("ps", ["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,rss=,args="])
+        target=_run, args=("ps", ["ps", "-axww", "-o", "pid=,ppid=,rss=,args="])
     )
     t2 = threading.Thread(target=_run, args=("ls", ["lsappinfo", "list"]))
     t1.start()
@@ -501,7 +585,7 @@ def discover_static_ports(home: str, env: Dict[str, str]) -> dict:
         env.get("_ENV_OMLX_PORT") or env.get("OMLX_PORT") or (omlx_cfg.get("server") or {}).get("port"),
         DEFAULT_PORTS["omlx"],
     )
-    omlx_mdir = (
+    omlx_mdir = os.path.expanduser(
         env.get("_ENV_OMLX_MODEL_DIR")
         or env.get("OMLX_MODEL_DIR")
         or (omlx_cfg.get("model") or {}).get("model_dir")
@@ -602,8 +686,15 @@ def resolve_live_splash_port(
     rdir = os.path.join(home, "Library/Application Support/Splash/runtime")
     if not os.path.isdir(rdir):
         return default_port
+    stamped: List[Tuple[float, str]] = []
+    for path in glob.glob(os.path.join(rdir, "serve-*.json")):
+        try:
+            stamped.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    stamped.sort(reverse=True)
     candidates: List[Tuple[int, int]] = []
-    for path in sorted(glob.glob(os.path.join(rdir, "serve-*.json")), key=os.path.getmtime, reverse=True):
+    for _, path in stamped:
         m = re.search(r"serve-(\d+)\.json$", path)
         if not m:
             continue
@@ -619,7 +710,7 @@ def resolve_live_splash_port(
     if not candidates:
         return default_port
     if pp_map is None or cmd_map is None:
-        ps_out = run_out(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="])
+        ps_out = run_out(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,args="])
         pp_map, cmd_map, _ = parse_ps_pid_ppid_args(ps_out)
     for port_cand, pid_cand in candidates:
         cmd_cand = cmd_map.get(pid_cand)
@@ -653,16 +744,30 @@ def _is_exec(path: Optional[str]) -> bool:
     return bool(path and os.path.isfile(path) and os.access(path, os.X_OK))
 
 
+def _search_path(home: str, env: Dict[str, str]) -> str:
+    """Build an effective binary search PATH that includes Homebrew & ~/.local/bin under launchd,
+    while preserving explicit `PATH=""` isolation used by unit tests."""
+    if "PATH" in env and env["PATH"] == "":
+        return ""
+    base = env.get("PATH") or os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
+    parts = [p for p in base.split(os.pathsep) if p]
+    for extra in ("/opt/homebrew/bin", "/usr/local/bin", os.path.join(home, ".local/bin")):
+        if extra not in parts:
+            parts.append(extra)
+    return os.pathsep.join(parts)
+
+
 def find_splash_bin(home: str, env: Dict[str, str]) -> Optional[str]:
     explicit = env.get("SPLASH_BIN")
-    if explicit is not None:
-        if _is_exec(explicit):
-            return explicit
-        w = shutil.which("splash", path=env.get("PATH"))
-        return w or None
-    w = shutil.which("splash", path=env.get("PATH"))
-    if w:
-        return w
+    if explicit and _is_exec(explicit):
+        return explicit
+    sp = _search_path(home, env)
+    if sp:
+        w = shutil.which("splash", path=sp)
+        if w:
+            return w
+    if "PATH" in env and env["PATH"] == "":
+        return None
     for cand in (
         "/opt/homebrew/bin/splash",
         "/usr/local/bin/splash",
@@ -699,12 +804,18 @@ def _normalize_splash_models(models: Sequence[str]) -> List[str]:
 
 def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
     installed: List[str] = []
+    sp = _search_path(home, env)
+
+    def _which(name: str) -> Optional[str]:
+        return shutil.which(name, path=sp) if sp else None
+
     db_bin = env.get("DARKBLOOM") or env.get("DARKBLOOM_BIN") or os.path.join(home, ".darkbloom/bin/darkbloom")
     if (
         _is_exec(db_bin)
-        or shutil.which("darkbloom")
+        or _which("darkbloom")
         or os.path.isdir(os.path.join(home, ".darkbloom/Darkbloom.app"))
         or os.path.isdir("/Applications/Darkbloom.app")
+        or os.path.isdir(os.path.join(home, "Applications/Darkbloom.app"))
     ):
         installed.append("darkbloom")
 
@@ -712,7 +823,7 @@ def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
     if (
         _is_exec(omlx_bin)
         or _is_exec(os.path.join(home, "Applications/oMLX.app/Contents/MacOS/omlx-cli"))
-        or shutil.which("omlx-cli")
+        or _which("omlx-cli")
         or os.path.isdir("/Applications/oMLX.app")
         or os.path.isdir(os.path.join(home, "Applications/oMLX.app"))
     ):
@@ -727,7 +838,7 @@ def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
         installed.append("splash")
 
     sushi_bin = env.get("SUSHI_BIN") or os.path.join(home, ".local/bin/sushi")
-    if _is_exec(sushi_bin) or shutil.which("sushi"):
+    if _is_exec(sushi_bin) or _which("sushi"):
         installed.append("sushi")
 
     if (
@@ -735,15 +846,15 @@ def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
         or os.path.isdir(os.path.join(home, "Applications/TensorFold.app"))
         or any(_is_exec(p) for p in glob.glob(os.path.join(home, ".local/tensorfold/*/bin/tensorfold-native")))
         or _is_exec(os.path.join(home, ".local/tensorfold/current/bin/tensorfold-native"))
-        or shutil.which("tensorfold-native")
-        or shutil.which("tensorfold")
+        or _which("tensorfold-native")
+        or _which("tensorfold")
     ):
         installed.append("tensorfold")
 
     if (
         os.path.isdir("/Applications/MLX-Serve.app")
         or os.path.isdir(os.path.join(home, "Applications/MLX-Serve.app"))
-        or shutil.which("mlx-serve")
+        or _which("mlx-serve")
     ):
         installed.append("mlx")
 
@@ -757,21 +868,44 @@ def detect_installed_engines(home: str, env: Dict[str, str]) -> List[str]:
 CATALOG_CACHE_VERSION = 1
 
 
-def _atomic_write_json(path: str, payload: dict) -> None:
+def _atomic_write_json(path: str, payload: dict, indent: Optional[int] = None) -> None:
+    tmp = None
     try:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=".serve-mode.", suffix=".tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
+            json.dump(payload, f, indent=indent)
         os.replace(tmp, path)
     except Exception:
-        pass
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
-def _shallow_dir_fingerprint(paths: Sequence[str], depth: int = 1) -> str:
-    """Fast mtime fingerprint of watched directories & files (no recursive walk)."""
+def _atomic_write_text(path: str, content: str) -> None:
+    tmp = None
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=".serve-mode.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _shallow_dir_fingerprint(paths: Sequence[str], depth: int = 1, hf_mode: bool = False) -> str:
+    """Fast mtime fingerprint of watched directories & files (follows symlinked model dirs)."""
     parts: List[str] = []
     for p in paths:
         if not p:
@@ -792,16 +926,38 @@ def _shallow_dir_fingerprint(paths: Sequence[str], depth: int = 1) -> str:
                 if e.name.startswith("."):
                     continue
                 try:
-                    est = e.stat(follow_symlinks=False)
+                    try:
+                        est = e.stat(follow_symlinks=True)
+                        is_d = e.is_dir(follow_symlinks=True)
+                    except OSError:
+                        est = e.stat(follow_symlinks=False)
+                        is_d = False
                     parts.append(f"{e.name}:{est.st_mtime_ns}")
-                    if depth > 1 and e.is_dir(follow_symlinks=False):
-                        for sub_name in ("snapshots", "blobs"):
-                            sp = os.path.join(e.path, sub_name)
+                    if depth > 1 and is_d:
+                        if hf_mode:
+                            for sub_name in ("snapshots", "blobs"):
+                                sp = os.path.join(e.path, sub_name)
+                                try:
+                                    sst = os.stat(sp)
+                                    parts.append(f"{e.name}/{sub_name}:{sst.st_mtime_ns}")
+                                except OSError:
+                                    pass
+                        else:
                             try:
-                                sst = os.stat(sp)
-                                parts.append(f"{e.name}/{sub_name}:{sst.st_mtime_ns}")
+                                subs = sorted(os.scandir(e.path), key=lambda s: s.name)
                             except OSError:
-                                pass
+                                subs = []
+                            for sub in subs:
+                                if sub.name.startswith("."):
+                                    continue
+                                try:
+                                    sst = sub.stat(follow_symlinks=True)
+                                except OSError:
+                                    try:
+                                        sst = sub.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                parts.append(f"{e.name}/{sub.name}:{sst.st_mtime_ns}")
                 except OSError:
                     pass
     return "|".join(parts)
@@ -966,7 +1122,7 @@ def discover_models_catalog(
             for entry in sorted(os.listdir(hub)):
                 if not entry.startswith("models--"):
                     continue
-                mid = entry[len("models--"):].replace("--", "/")
+                mid = entry[len("models--"):].replace("--", "/", 1)
                 low = mid.lower()
                 if any(h in low for h in NON_LLM_HINTS):
                     continue
@@ -1034,7 +1190,7 @@ def discover_models_catalog(
                 except Exception:
                     continue
                 model_ref = str(data.get("model") or "").strip()
-                if not model_ref or model_ref.startswith("omlx/"):
+                if not model_ref or model_ref.startswith(("omlx/", "local/")):
                     continue
                 files = data.get("files") if isinstance(data.get("files"), dict) else {}
                 if model_ref.startswith("/"):
@@ -1112,11 +1268,15 @@ def discover_models_catalog(
     hub_dir = os.path.join(home, ".cache/huggingface/hub")
     splash_resolved = os.path.join(home, "Library/Application Support/Splash/models/.resolved")
 
+    omlx_dir = os.path.expanduser(omlx_dir) if omlx_dir else ""
+    splash_dir = os.path.expanduser(splash_dir) if splash_dir else ""
+    db_cfg = os.path.expanduser(db_cfg) if db_cfg else ""
+
     engine_fingerprints = {
-        "darkbloom": lambda: _shallow_dir_fingerprint([hub_dir, db_cfg], depth=2),
+        "darkbloom": lambda: _shallow_dir_fingerprint([hub_dir, db_cfg], depth=2, hf_mode=True),
         "omlx": lambda: _shallow_dir_fingerprint([omlx_dir], depth=1),
-        "splash": lambda: _shallow_dir_fingerprint([splash_resolved, splash_dir, omlx_dir], depth=1),
-        "sushi": lambda: _shallow_dir_fingerprint([sushi_dir], depth=1),
+        "splash": lambda: _shallow_dir_fingerprint([splash_resolved, splash_dir, omlx_dir], depth=2),
+        "sushi": lambda: _shallow_dir_fingerprint([sushi_dir], depth=2),
         "tensorfold": lambda: _shallow_dir_fingerprint([tf_dir], depth=1),
         "mlx": lambda: _shallow_dir_fingerprint([mlx_dir], depth=1),
     }
@@ -1129,11 +1289,24 @@ def discover_models_catalog(
         "mlx": lambda: discover_flat(mlx_dir),
     }
 
+    def _external_paths_valid(cached_models: List[dict]) -> bool:
+        for m in cached_models:
+            p = m.get("path") if isinstance(m, dict) else ""
+            if p and not os.path.exists(p):
+                return False
+        return True
+
     available: Dict[str, List[dict]] = {}
     for eng in target_engines:
         fp = engine_fingerprints[eng]() if catalog_cache_file else None
         cached_entry = cat_cache.get(eng) if (catalog_cache_file and isinstance(cat_cache.get(eng), dict)) else None
-        if cached_entry and fp is not None and cached_entry.get("stamp") == fp and isinstance(cached_entry.get("models"), list):
+        if (
+            cached_entry
+            and fp is not None
+            and cached_entry.get("stamp") == fp
+            and isinstance(cached_entry.get("models"), list)
+            and (eng != "splash" or _external_paths_valid(cached_entry["models"]))
+        ):
             available[eng] = cached_entry["models"]
         else:
             models = engine_scanners[eng]()
@@ -1190,18 +1363,21 @@ def set_engine_models(eng: str, csv: str, sel_file: str, db_cfg: str) -> List[st
         data[eng] = models
     else:
         data.pop(eng, None)
-    os.makedirs(os.path.dirname(sel_file), exist_ok=True)
-    with open(sel_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    _atomic_write_json(sel_file, data, indent=2)
 
     if eng == "darkbloom" and models and db_cfg and os.path.isfile(db_cfg):
         with open(db_cfg, "r", encoding="utf-8") as f:
             raw = f.read()
         arr = "[ " + ", ".join(f"'{m}'" for m in models) + " ]"
-        new_raw, count = re.subn(r"(^\s*enabled_models\s*=\s*)\[[^\]]*\]", rf"\1{arr}", raw, count=1, flags=re.M)
+        new_raw, count = re.subn(
+            r"(^\s*enabled_models\s*=\s*)\[[^\]]*\]",
+            lambda m: m.group(1) + arr,
+            raw,
+            count=1,
+            flags=re.M,
+        )
         if count > 0 and new_raw != raw:
-            with open(db_cfg, "w", encoding="utf-8") as f:
-                f.write(new_raw)
+            _atomic_write_text(db_cfg, new_raw)
     return models
 
 
@@ -1259,7 +1435,7 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
     tasks = [
         ("vm", run_out, ["vm_stat"]),
         ("sys", run_out, ["sysctl", "-n", "kern.memorystatus_vm_pressure_level", "iogpu.wired_limit_mb"]),
-        ("ps", run_out, ["ps", "-U", str(uid), "-o", "pid=,ppid=,rss=,args="]),
+        ("ps", run_out, ["ps", "-axww", "-o", "pid=,ppid=,rss=,args="]),
         ("ls", run_out, ["lsappinfo", "list"]),
         ("router", probe_http, router_port, "/router/status", 0.6),
         ("mlx", probe_http, mlx_port, "/v1/models", 0.6),
@@ -1307,10 +1483,10 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
 
     for p in pids_order:
         a = cmd_map[p]
-        r_gib = rss_map[p] / 1048576.0
         eng = classify_engine_process(p, a, pp_map, cmd_map)
         if eng:
-            mem_eng[eng] += r_gib
+            fp_gib, _, _, _ = process_mem_gib(p, rss_map[p])
+            mem_eng[eng] += fp_gib
             if eng == "darkbloom" and DB_START_RX.search(a):
                 db_proc = True
             elif eng == "omlx" and OMLX_RUN_RX.search(a):
@@ -1324,15 +1500,32 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
 
     eng_mem_json = {k: round(v, 1) for k, v in mem_eng.items()}
 
-    heavy_str = str(env.get("HEAVY_GIB", "4")).strip()
-    heavy_val = int(heavy_str) if heavy_str.isdigit() else float(heavy_str)
+    heavy_val = float_or(env.get("HEAVY_GIB"), 4.0)
     heavy_jobs = detect_heavy_jobs(pp_map, rss_map, cmd_map, pids_order, gui_bundle_paths, heavy_val)
 
     splash_port = resolve_live_splash_port(home, splash_port_default, splash_port_fixed, pp_map, cmd_map)
     splash_app_running = "ai.inco.splash" in running_bids
     splash_body = b""
-    if splash_port == omlx_port and not splash_app_running and not splash_standalone_pids:
-        splash_ans = False
+    # Guard port collisions between oMLX and standalone Splash: attribute the shared port
+    # strictly to whichever engine owns a live process on it.
+    if splash_port == omlx_port:
+        if omlx_proc and not splash_standalone_pids:
+            splash_ans = False
+        elif splash_standalone_pids and not omlx_proc:
+            if splash_port != splash_port_default:
+                splash_ans, splash_body = probe_http(splash_port, "/v1/models", 0.6)
+            else:
+                splash_ans = bool(splash_default_ans)
+                splash_body = splash_default_body
+            omlx_ans = False
+            omlx_body = b""
+        elif not splash_app_running and not splash_standalone_pids:
+            splash_ans = False
+        elif splash_port != splash_port_default:
+            splash_ans, splash_body = probe_http(splash_port, "/v1/models", 0.6)
+        else:
+            splash_ans = bool(splash_default_ans)
+            splash_body = splash_default_body
     elif splash_port != splash_port_default:
         splash_ans, splash_body = probe_http(splash_port, "/v1/models", 0.6)
     else:
@@ -1434,7 +1627,7 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
     except Exception:
         pass
 
-    sm_ver = "0.4.1"
+    sm_ver = "0.4.2"
     try:
         vpath = os.path.join(env.get("SCRIPT_DIR", os.path.dirname(os.path.realpath(__file__))), "..", "VERSION")
         with open(vpath, "r", encoding="utf-8") as f:
@@ -1502,22 +1695,42 @@ def build_status_snapshot(home: str, env: Dict[str, str], light: bool = False) -
     }
 
 
+_GENERIC_SCRIPTS = {"main.py", "__main__.py", "app.py", "server.py", "run.py", "cli.py", "index.js", "server.js", "server.cjs", "cli.ts"}
+
+
 def _short_proc_name(args: str) -> str:
     parts = args.split()
     if not parts:
         return "process"
     exe = os.path.basename(parts[0])
-    if exe in ("python", "python3", "node", "ruby", "zsh", "bash", "sh") and len(parts) > 1:
-        for p in parts[1:4]:
+    is_interpreter = exe in ("node", "ruby", "zsh", "bash", "sh") or bool(
+        re.match(r"^python(\d+(?:\.\d+)*)?$", exe)
+    )
+    if is_interpreter and len(parts) > 1:
+        for p in parts[1:5]:
             if not p.startswith("-"):
                 script = os.path.basename(p)
                 if script:
+                    parent = os.path.basename(os.path.dirname(p))
+                    if script in _GENERIC_SCRIPTS and parent and parent not in (".", "/", "bin", "src"):
+                        return f"{exe} · {parent}/{script}"
                     return f"{exe} · {script}"
     return exe
 
 
+def _format_mem_hint(fp_gib: float, res_gib: float, wired_gib: float) -> str:
+    """Concise suffix when a process holds significant Metal/GPU, wired, or compressed memory."""
+    if wired_gib >= 0.5:
+        return f" · {wired_gib:.1f} GB wired"
+    off_rss = fp_gib - res_gib
+    if off_rss >= 1.0 and fp_gib >= 2.0:
+        return f" · {off_rss:.1f} GB GPU/comp"
+    return ""
+
+
 def build_procs_snapshot(keep_apps: Set[str], heavy_gib: float = 4.0) -> dict:
     uid = os.getuid()
+    max_cpu_pct = 100.0 * float(os.cpu_count() or 1)
     res: Dict[str, str] = {}
 
     def _fetch(k: str, cmd: Sequence[str]):
@@ -1530,7 +1743,10 @@ def build_procs_snapshot(keep_apps: Set[str], heavy_gib: float = 4.0) -> dict:
         ),
         threading.Thread(target=_fetch, args=("vm", ["vm_stat"])),
         threading.Thread(target=_fetch, args=("ls", ["lsappinfo", "list"])),
-        threading.Thread(target=_fetch, args=("ps", ["ps", "-U", str(uid), "-o", "pid=,ppid=,rss=,pcpu=,etime=,args="])),
+        threading.Thread(
+            target=_fetch,
+            args=("ps", ["ps", "-axww", "-o", "pid=,ppid=,uid=,rss=,pcpu=,etime=,args="]),
+        ),
     ]
     for t in threads:
         t.start()
@@ -1552,22 +1768,23 @@ def build_procs_snapshot(keep_apps: Set[str], heavy_gib: float = 4.0) -> dict:
     pp_map: Dict[int, int] = {}
     cmd_map: Dict[int, str] = {}
     for line in res["ps"].splitlines():
-        m = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+(\S+)\s+(.*)$", line)
+        m = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([0-9.,]+)\s+(\S+)\s+(.*)$", line)
         if not m:
             continue
         pid = int(m.group(1))
         pp_map[pid] = int(m.group(2))
-        cmd_map[pid] = m.group(6).strip()
-        rows.append((pid, int(m.group(3)), float(m.group(4)), m.group(5), cmd_map[pid]))
+        proc_uid = int(m.group(3))
+        cmd_map[pid] = m.group(7).strip()
+        rows.append((pid, proc_uid, int(m.group(4)), float(m.group(5).replace(",", ".")), m.group(6), cmd_map[pid]))
 
     groups: Dict[str, dict] = {}
     standalone: List[dict] = []
     self_pid = os.getpid()
 
-    for pid, rss_kib, cpu, etime, args in rows:
+    for pid, proc_uid, rss_kib, cpu, etime, args in rows:
         if pid == self_pid:
             continue
-        rss_gib = rss_kib / 1048576.0
+        fp_gib, res_gib, wired_gib, peak_gib = process_mem_gib(pid, rss_kib, use_rusage=(proc_uid == uid))
 
         eng_key = classify_engine_process(pid, args, pp_map, cmd_map)
         if eng_key:
@@ -1586,28 +1803,35 @@ def build_procs_snapshot(keep_apps: Set[str], heavy_gib: float = 4.0) -> dict:
                     "pids": [],
                     "proc_count": 0,
                     "rss_gib": 0.0,
+                    "resident_gib": 0.0,
+                    "wired_gib": 0.0,
+                    "peak_gib": 0.0,
                     "cpu_pct": 0.0,
                     "protected": False,
                     "is_heavy": False,
                     "command": args[:200],
-                    "max_rss": -1,
+                    "max_fp": -1.0,
                 },
             )
             g["pids"].append(pid)
             g["proc_count"] += 1
-            g["rss_gib"] += rss_gib
+            g["rss_gib"] += fp_gib
+            g["resident_gib"] += res_gib
+            g["wired_gib"] += wired_gib
+            g["peak_gib"] = max(g["peak_gib"], peak_gib)
             g["cpu_pct"] += cpu
-            if rss_kib > g["max_rss"]:
-                g["max_rss"] = rss_kib
+            if fp_gib > g["max_fp"]:
+                g["max_fp"] = fp_gib
                 g["pid"] = pid
                 g["command"] = args[:200]
             continue
 
         matched_bid = None
-        for bp in sorted_bundle_paths:
-            if args.startswith(bp + "/") or args == bp:
-                matched_bid = apps_by_path[bp]
-                break
+        if proc_uid == uid:
+            for bp in sorted_bundle_paths:
+                if args.startswith(bp + "/") or args == bp:
+                    matched_bid = apps_by_path[bp]
+                    break
 
         if matched_bid:
             meta = apps_meta[matched_bid]
@@ -1625,50 +1849,63 @@ def build_procs_snapshot(keep_apps: Set[str], heavy_gib: float = 4.0) -> dict:
                     "pids": [],
                     "proc_count": 0,
                     "rss_gib": 0.0,
+                    "resident_gib": 0.0,
+                    "wired_gib": 0.0,
+                    "peak_gib": 0.0,
                     "cpu_pct": 0.0,
                     "protected": meta["protected"],
                     "is_heavy": False,
                     "command": args[:200],
-                    "max_rss": -1,
+                    "max_fp": -1.0,
                 },
             )
             g["pids"].append(pid)
             g["proc_count"] += 1
-            g["rss_gib"] += rss_gib
+            g["rss_gib"] += fp_gib
+            g["resident_gib"] += res_gib
+            g["wired_gib"] += wired_gib
+            g["peak_gib"] = max(g["peak_gib"], peak_gib)
             g["cpu_pct"] += cpu
-            if rss_kib > g["max_rss"]:
-                g["max_rss"] = rss_kib
+            if fp_gib > g["max_fp"]:
+                g["max_fp"] = fp_gib
                 g["pid"] = pid
                 g["command"] = args[:200]
             continue
 
-        if rss_gib < 0.05:
+        is_other_uid = proc_uid != uid
+        is_sys_path = args.startswith("/System/") or args.startswith("/usr/libexec/")
+        if fp_gib < 0.05:
             continue
-        if (args.startswith("/System/") or args.startswith("/usr/libexec/")) and rss_gib < 0.5:
+        if (is_sys_path or is_other_uid) and fp_gib < 0.25:
             continue
 
         is_protected = (
-            args.startswith("/System/")
-            or args.startswith("/usr/libexec/")
+            is_other_uid
+            or is_sys_path
             or "serve-mode-router" in args
             or "ServeMode.app" in args
         )
         is_agent = bool(re.match(r"^(omp|.*/omp)(\s|$)", args)) or "/Application Support/OpenBot/provider-runtimes/" in args
-        is_heavy = (not is_protected) and (not is_agent) and (rss_gib >= heavy_gib)
+        is_heavy = (not is_sys_path) and (not is_agent) and ("serve-mode-router" not in args) and ("ServeMode.app" not in args) and (fp_gib >= heavy_gib)
+        hint = _format_mem_hint(fp_gib, res_gib, wired_gib)
+        uid_note = " · system" if is_other_uid else ""
         standalone.append(
             {
                 "id": f"pid:{pid}",
                 "kind": "job" if is_heavy else "process",
                 "name": _short_proc_name(args),
-                "detail": f"pid {pid} · up {etime}",
+                "detail": f"pid {pid} · up {etime}{uid_note}{hint}",
                 "engine": None,
                 "bundle_id": None,
                 "bundle_path": None,
                 "pid": pid,
                 "pids": [pid],
                 "proc_count": 1,
-                "rss_gib": round(rss_gib, 2),
-                "cpu_pct": round(cpu, 1),
+                "rss_gib": round(fp_gib, 2),
+                "resident_gib": round(res_gib, 2),
+                "wired_gib": round(wired_gib, 2),
+                "peak_gib": round(peak_gib, 2),
+                "cpu_pct": round(min(cpu, max_cpu_pct), 1),
                 "protected": is_protected,
                 "is_heavy": is_heavy,
                 "command": args[:240],
@@ -1677,16 +1914,23 @@ def build_procs_snapshot(keep_apps: Set[str], heavy_gib: float = 4.0) -> dict:
 
     items: List[dict] = []
     for g in groups.values():
-        g.pop("max_rss", None)
-        g["rss_gib"] = round(g["rss_gib"], 2)
-        g["cpu_pct"] = round(g["cpu_pct"], 1)
+        g.pop("max_fp", None)
+        fp_val = g["rss_gib"]
+        res_val = g["resident_gib"]
+        wired_val = g["wired_gib"]
+        g["rss_gib"] = round(fp_val, 2)
+        g["resident_gib"] = round(res_val, 2)
+        g["wired_gib"] = round(wired_val, 2)
+        g["peak_gib"] = round(max(g["peak_gib"], fp_val), 2)
+        g["cpu_pct"] = round(min(g["cpu_pct"], max_cpu_pct), 1)
         if g["kind"] == "app" and g["rss_gib"] < 0.03:
             continue
+        hint = _format_mem_hint(fp_val, res_val, wired_val)
         if g["kind"] == "engine":
-            g["detail"] = f"LLM engine · {g['proc_count']} proc" + ("s" if g["proc_count"] != 1 else "")
+            g["detail"] = f"LLM engine · {g['proc_count']} proc" + ("s" if g["proc_count"] != 1 else "") + hint
         else:
             suffix = " · protected" if g["protected"] else ""
-            g["detail"] = f"{g['proc_count']} proc" + ("s" if g["proc_count"] != 1 else "") + suffix
+            g["detail"] = f"{g['proc_count']} proc" + ("s" if g["proc_count"] != 1 else "") + suffix + hint
         items.append(g)
 
     items.extend(standalone)
@@ -1806,9 +2050,48 @@ def _cli(argv: Sequence[str]) -> int:
 
     if cmd == "engine-mem":
         use_stdin = "--stdin" in args
-        ps_out = sys.stdin.read() if use_stdin else run_out(["ps", "-U", str(os.getuid()), "-o", "pid=,ppid=,rss=,args="])
+        ps_out = sys.stdin.read() if use_stdin else run_out(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,rss=,args="])
         pp_map, rss_map, cmd_map, pids_order = parse_ps_basic(ps_out)
-        print(json.dumps(compute_engine_mem_gib(pp_map, rss_map, cmd_map, pids_order)))
+        print(json.dumps(compute_engine_mem_gib(pp_map, rss_map, cmd_map, pids_order, use_rusage=(not use_stdin))))
+        return 0
+
+    if cmd == "heavy-jobs":
+        use_stdin = "--stdin" in args
+        heavy_gib = float_or(env.get("HEAVY_GIB_VAL", env.get("HEAVY_GIB")), 4.0)
+        bundles_env = env.get("GUI_BUNDLES_NL")
+        if bundles_env is not None:
+            gui_bundles = {b for b in bundles_env.splitlines() if b}
+        else:
+            _, gui_bundles, _, _ = parse_lsappinfo(run_out(["lsappinfo", "list"]))
+        if use_stdin:
+            ps_out = sys.stdin.read()
+            pp_map: Dict[int, int] = {}
+            rss_map: Dict[int, int] = {}
+            cmd_map: Dict[int, str] = {}
+            pids_order: List[int] = []
+            for line in ps_out.splitlines():
+                m4 = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$", line)
+                if m4:
+                    pid = int(m4.group(1))
+                    pp_map[pid] = int(m4.group(2))
+                    rss_map[pid] = int(m4.group(3))
+                    cmd_map[pid] = m4.group(4)
+                    pids_order.append(pid)
+                    continue
+                m3 = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
+                if m3:
+                    pid = int(m3.group(1))
+                    pp_map[pid] = 1
+                    rss_map[pid] = int(m3.group(2))
+                    cmd_map[pid] = m3.group(3)
+                    pids_order.append(pid)
+            jobs = detect_heavy_jobs(pp_map, rss_map, cmd_map, pids_order, gui_bundles, heavy_gib, use_rusage=False)
+        else:
+            ps_out = run_out(["ps", "-axww", "-o", "pid=,ppid=,rss=,args="])
+            pp_map, rss_map, cmd_map, pids_order = parse_ps_basic(ps_out)
+            jobs = detect_heavy_jobs(pp_map, rss_map, cmd_map, pids_order, gui_bundles, heavy_gib, use_rusage=True)
+        for j in jobs:
+            print(f"{j['pid']}\t{j['gib']:.1f}\t{j['command']}")
         return 0
 
     if cmd == "status":
@@ -1818,7 +2101,7 @@ def _cli(argv: Sequence[str]) -> int:
 
     if cmd == "procs":
         keep_apps = {x for x in env.get("KEEP_APPS_CSV", "").split(",") if x}
-        heavy_gib = float(env.get("HEAVY_GIB_VAL", env.get("HEAVY_GIB", "4")))
+        heavy_gib = float_or(env.get("HEAVY_GIB_VAL", env.get("HEAVY_GIB")), 4.0)
         print(json.dumps(build_procs_snapshot(keep_apps, heavy_gib)))
         return 0
 

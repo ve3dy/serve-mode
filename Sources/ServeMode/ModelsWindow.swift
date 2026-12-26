@@ -148,6 +148,7 @@ final class ModelsWindow {
 				size: NSSize(width: 760, height: 560),
 				autosaveName: "ServeModeModels",
 				onShow: { controller.refresh(light: false) },
+				onClose: { controller.discardUnsavedDrafts() },
 				onVisibilityChange: { controller.setSurfaceVisible("models", visible: $0) }
 			) { [state] in
 				ModelsView(controller: controller, state: state)
@@ -280,6 +281,18 @@ struct ModelsView: View {
 						.monospacedDigit()
 				}
 
+				if !plan.isStopOnly && !plan.target.isEmpty {
+					Toggle("Keep apps", isOn: Binding(
+						get: { controller.keepAppsOnApply },
+						set: { controller.setKeepApps($0) }
+					))
+					.toggleStyle(.checkbox)
+					.controlSize(.small)
+					.font(.system(size: 11))
+					.disabled(overBudget || controller.busy != nil)
+					.help("Keep desktop apps open (purges file cache only) instead of quitting them.")
+				}
+
 				Button("Reset") { controller.resetSelection() }
 					.controlSize(.small)
 					.buttonStyle(.bordered)
@@ -402,6 +415,7 @@ struct ModelsView: View {
 			.labelsHidden()
 			.toggleStyle(.switch)
 			.controlSize(.mini)
+			.disabled(controller.busy != nil || controller.isTransitioning)
 		}
 		.fixedSize()
 		.help(active
@@ -434,6 +448,7 @@ struct ModelsView: View {
 		}
 		.menuStyle(.borderlessButton)
 		.fixedSize()
+		.disabled(controller.busy != nil || controller.isTransitioning)
 		.padding(.horizontal, 9)
 		.padding(.vertical, 3.5)
 		.background(
@@ -517,6 +532,7 @@ struct ModelsView: View {
 								onCopyID: { copyModelID(entry.model) },
 								onReveal: { revealInFinder(entry.model.path) }
 							)
+							.disabled(controller.busy != nil || controller.isTransitioning)
 							Divider().padding(.leading, 40)
 						}
 					}

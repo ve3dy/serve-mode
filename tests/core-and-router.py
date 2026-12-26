@@ -289,6 +289,7 @@ class RouterTopologyAndStreamingTests(unittest.TestCase):
             restore_fn=lambda *a: (_ for _ in ()).throw(AssertionError("restore must not run on /router/status")),
             clock=lambda: t[0],
         )
+        state._static_ports_fallback = lambda: {"engine_ports": dict(core.DEFAULT_PORTS)}
         topo = state.get_status_topology()
         self.assertEqual(catalog_calls, 0)
         self.assertEqual([b["engine"] for b in topo["up_backends"]], ["darkbloom"])
@@ -493,6 +494,139 @@ class RouterTopologyAndStreamingTests(unittest.TestCase):
             router_mod.STATE = orig_state
             upstream.shutdown()
             upstream.server_close()
+
+    def test_rusage_footprint_vm_stat_and_splash_dedupe(self):
+        # 1. Real macOS proc_pid_rusage returns positive phys_footprint for our own process
+        ru = core.get_process_rusage_bytes(os.getpid())
+        self.assertIsNotNone(ru)
+        fp_b, res_b, wired_b, peak_b = ru
+        self.assertGreater(fp_b, 0)
+        self.assertGreaterEqual(peak_b, fp_b)
+
+        # Fallback to RSS for invalid PID
+        fp_fb, res_fb, wired_fb, peak_fb = core.process_mem_gib(99999999, 2097152, use_rusage=True)
+        self.assertAlmostEqual(fp_fb, 2.0, places=2)
+        self.assertAlmostEqual(res_fb, 2.0, places=2)
+        self.assertEqual(wired_fb, 0.0)
+
+        # 2. parse_vm_stat does not double-count Pages purgeable in apps_gib/used_gib
+        vm_sample = "\n".join([
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+            "Pages free: 65536.",
+            "Pages wired down: 65536.",
+            "Pages purgeable: 65536.",
+            "File-backed pages: 131072.",
+            "Anonymous pages: 262144.",
+            "Pages occupied by compressor: 65536.",
+        ])
+        parsed = core.parse_vm_stat(vm_sample)
+        # 65536 * 16384 = 1.0 GiB. apps = anon(4) - purge(1) = 3.0; cached = file(2) + purge(1) = 3.0; used = wired(1)+apps(3)+comp(1)=5.0
+        self.assertEqual(parsed["apps_gib"], 3.0)
+        self.assertEqual(parsed["cached_gib"], 3.0)
+        self.assertEqual(parsed["used_gib"], 5.0)
+
+        # 3. detect_heavy_jobs skips omlx-cli serve and /Applications/Darkbloom.app
+        pp = {10: 1, 11: 1, 12: 1}
+        rss = {10: 8 * 1048576, 11: 8 * 1048576, 12: 8 * 1048576}
+        cmds = {
+            10: "/opt/homebrew/bin/omlx-cli serve --port 8000",
+            11: "/Applications/Darkbloom.app/Contents/MacOS/darkbloom start",
+            12: "/Users/x/.venv/bin/python ComfyUI/main.py --force-fp32",
+        }
+        jobs = core.detect_heavy_jobs(pp, rss, cmds, [10, 11, 12], set(), heavy_gib=4.0, use_rusage=False)
+        self.assertEqual([j["pid"] for j in jobs], [12])
+
+        # 4. discover_splash ignores phantom local/<slug> entries in .resolved
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            rdir = os.path.join(home, "Library/Application Support/Splash/models/.resolved/abc")
+            sdir = os.path.join(home, ".splash/models/MyModel")
+            os.makedirs(rdir, exist_ok=True)
+            os.makedirs(sdir, exist_ok=True)
+            with open(os.path.join(rdir, "model.json"), "w") as f:
+                json.dump({"model": "local/MyModel", "files": {}}, f)
+            with open(os.path.join(sdir, "config.json"), "w") as f:
+                json.dump({"model_type": "muse_glimmer"}, f)
+            cat = core.discover_models_catalog(
+                home, "", os.path.join(tmp, "sel.json"), os.path.join(tmp, "sz.json"), "", os.path.join(home, ".splash/models"),
+                engines=["splash"], catalog_cache_file="",
+            )
+            self.assertEqual([m["id"] for m in cat["available"]["splash"]], ["MyModel"])
+
+    def test_router_coserve_reload_and_multimodel_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            restore_calls = []
+            selected_updates = []
+            up_engines = {
+                "darkbloom": [{"id": "gpt-oss-20b"}],
+                "splash": [{"id": "ModelA"}],
+            }
+
+            def fake_catalog():
+                return {
+                    "engine_ports": dict(core.DEFAULT_PORTS),
+                    "installed_engines": ["darkbloom", "splash"],
+                    "available_models": {
+                        "darkbloom": [
+                            {"id": "gpt-oss-20b", "size_gib": 12.0},
+                            {"id": "gemma-4-26b-qat-4bit", "size_gib": 16.0},
+                        ],
+                        "splash": [
+                            {"id": "ModelA", "size_gib": 18.0},
+                            {"id": "ModelB", "size_gib": 20.0},
+                        ],
+                        "sushi": [{"id": "UninstalledModel", "size_gib": 50.0}],
+                    },
+                    "selected_models": {
+                        "darkbloom": ["gpt-oss-20b"],
+                        "splash": ["ModelA"],
+                    },
+                }
+
+            def fake_probe(eng, port):
+                if eng in up_engines:
+                    return {"engine": eng, "port": port, "up": True, "models": up_engines[eng]}
+                return {"engine": eng, "port": port, "up": False, "models": []}
+
+            def fake_restore(mode_csv, timeout, reload_csv=""):
+                restore_calls.append((mode_csv, reload_csv))
+                if "splash" in reload_csv:
+                    up_engines["splash"] = [{"id": "ModelB"}]
+                if "darkbloom" in reload_csv:
+                    up_engines["darkbloom"] = [{"id": "gpt-oss-20b"}, {"id": "gemma-4-26b-qat-4bit"}]
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            t = [3000.0]
+            state = router_mod.RouterState(
+                probe_fn=fake_probe,
+                catalog_fn=fake_catalog,
+                heavy_jobs_fn=lambda: [],
+                restore_fn=fake_restore,
+                set_models_fn=lambda eng, csv: selected_updates.append((eng, csv)),
+                clock=lambda: t[0],
+                sleep_fn=lambda sec: t.__setitem__(0, t[0] + sec),
+                total_ram_gib=256.0,
+                base_os_reserve_gib=16.0,
+                safe_memory_ceiling_gib=236.0,
+                mode_file=os.path.join(tmp, "mode"),
+                state_dir=tmp,
+            )
+
+            # Uninstalled engine models must not appear in router catalog
+            cat, _ = state.get_catalog(state.get_catalog_meta(force=True))
+            self.assertNotIn("UninstalledModel", cat)
+
+            # Swapping splash from ModelA -> ModelB while darkbloom+splash co-serve MUST keep darkbloom and reload splash!
+            topo = state.swap_to_engines(["splash"], requested_model="ModelB", force_immediate=True)
+            self.assertEqual(restore_calls[-1], ("darkbloom,splash", "splash"))
+            self.assertEqual(selected_updates[-1], ("splash", "ModelB"))
+            self.assertIn("ModelB", topo["model_to_backend"])
+
+            # Swapping to an unloaded model on multi-model darkbloom appends and reloads darkbloom!
+            topo2 = state.swap_to_engines(["darkbloom"], requested_model="gemma-4-26b-qat-4bit", force_immediate=True)
+            self.assertEqual(restore_calls[-1], ("darkbloom,splash", "darkbloom"))
+            self.assertEqual(selected_updates[-1], ("darkbloom", "gpt-oss-20b,gemma-4-26b-qat-4bit"))
+            self.assertIn("gemma-4-26b-qat-4bit", topo2["model_to_backend"])
 
 
 if __name__ == "__main__":

@@ -42,10 +42,15 @@ install: build
 	ln -sf "$(CURDIR)/bin/serve_mode_core.py" $(HOME)/.local/bin/serve_mode_core.py
 	launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	pkill -x $(APP_NAME) || true
-	mkdir -p $(HOME)/Applications
+	sleep 0.5
+	mkdir -p $(HOME)/Applications $(HOME)/Library/LaunchAgents
 	rm -rf $(APP)
 	cp -R $(BUILD_APP) $(APP)
 	sed 's|@APP@|$(APP)|' Resources/$(LABEL).plist > $(AGENT)
+	@for i in 1 2 3 4 5; do \
+		launchctl bootstrap $(DOMAIN) $(AGENT) 2>/dev/null && exit 0; \
+		sleep 0.5; \
+	done; \
 	launchctl bootstrap $(DOMAIN) $(AGENT)
 
 release: test build

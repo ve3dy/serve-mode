@@ -114,7 +114,7 @@ func makeStatus(
 
 	let json = """
 	{
-		"version": "0.4.1",
+		"version": "0.4.2",
 		"auto_update": true,
 		"mode": "darkbloom,omlx",
 		"darkbloom_running": \(darkbloomRunning),
@@ -184,28 +184,38 @@ func runAllTests() {
 	assertTrue(full.estimatedEngineBudgetGiB(for: .omlx, models: ["Qwen4-35B-oQ8"], coServing: true) == 56.0, "co-serve oMLX budget should be 36 + 20")
 	assertTrue(full.displayModelName("gemma-4-26b-qat-4bit", for: .darkbloom) == "Gemma 4 26B", "displayModelName should read catalog name")
 
-	// 3. MetalLimitStore draft protection, optimistic apply, and error rollback
+	// 3. MetalLimitStore draft protection, optimistic apply, error rollback, and Auto short-circuit
 	let client = MockServeModeClient()
 	let prompts = MockPrompting()
 	let store = MetalLimitStore(client: client, prompts: prompts)
-	store.sync(wiredLimitMB: 131072) // 128 GB
-	assertTrue(store.effectiveMB == 131072, "sync updates observedMB")
-	store.updateDraft(160)
+	let baseGiB = max(MetalLimit.minGiB, Int(MetalLimit.snappedGiB(Double(MetalLimit.minGiB))))
+	let draftTargetGiB = min(MetalLimit.maxGiB, Int(MetalLimit.snappedGiB(Double(baseGiB + 8))))
+	let failTargetGiB = min(MetalLimit.maxGiB, Int(MetalLimit.snappedGiB(Double(baseGiB + 12))))
+
+	// Applying Auto when already Auto (observedMB == 0) must not spawn metal-limit auto.
+	store.updateDraft(Double(draftTargetGiB))
+	var autoOK = false
+	store.apply(gib: nil) { autoOK = $0 }
+	assertTrue(autoOK && client.runCalls.isEmpty && !store.draftDirty, "Auto reset when already Auto must short-circuit without CLI call")
+
+	store.sync(wiredLimitMB: baseGiB * 1024)
+	assertTrue(store.effectiveMB == baseGiB * 1024, "sync updates observedMB")
+	store.updateDraft(Double(draftTargetGiB))
 	assertTrue(store.draftDirty && store.hasUnsavedChange, "draftDirty tracks unsaved drag")
-	store.sync(wiredLimitMB: 131072)
-	assertTrue(store.draftGiB == 160, "background sync must not clobber dirty draft")
+	store.sync(wiredLimitMB: baseGiB * 1024)
+	assertTrue(store.draftGiB == Double(draftTargetGiB), "background sync must not clobber dirty draft")
 
 	client.nextRunResult = ServeModeScript.Result(status: 0, stdout: "", stderr: "")
 	var applyOK = false
-	store.apply(gib: 160) { applyOK = $0 }
+	store.apply(gib: draftTargetGiB) { applyOK = $0 }
 	assertTrue(applyOK, "apply succeeded")
-	assertTrue(client.runCalls.last == ["metal-limit", "160"], "apply invokes metal-limit 160")
-	assertTrue(store.effectiveMB == 160 * 1024, "optimisticMB remains active until kernel confirms")
+	assertTrue(client.runCalls.last == ["metal-limit", String(draftTargetGiB)], "apply invokes metal-limit \(draftTargetGiB)")
+	assertTrue(store.effectiveMB == draftTargetGiB * 1024, "optimisticMB remains active until kernel confirms")
 
 	client.nextRunResult = ServeModeScript.Result(status: 1, stdout: "", stderr: "auth denied")
-	store.apply(gib: 192) { applyOK = $0 }
+	store.apply(gib: failTargetGiB) { applyOK = $0 }
 	assertTrue(!applyOK, "failed apply returns false")
-	assertTrue(store.effectiveMB == 131072, "failed apply rolls back optimisticMB")
+	assertTrue(store.effectiveMB == baseGiB * 1024, "failed apply rolls back optimisticMB")
 	assertTrue(prompts.failures == ["Set Metal memory limit failed"], "failed apply reports via UserPrompting")
 
 	// 4. Visibility-aware adaptive polling + equality-guarded @Published updates
@@ -255,16 +265,17 @@ func runAllTests() {
 	assertTrue(p3.heavyPromptCount == 1, "heavy jobs must prompt user")
 	assertTrue(c3.runCalls.isEmpty, "declined heavy job prompt must not start serve")
 
-	// 6. ProcessManagerModel shares MetalLimitStore & memoizes filtered items
+	// 6. ProcessManagerModel shares MetalLimitStore, decodes footprint breakdown, & memoizes filtered items
 	let pm = ProcessManagerModel(controller: ctrl)
-	pm.updateMetalDraft(144)
-	assertTrue(ctrl.metalDraftGiB == 144, "ProcessManagerModel shares Controller's MetalLimitStore")
+	let pmDraft = min(Double(MetalLimit.maxGiB), MetalLimit.snappedGiB(Double(MetalLimit.minGiB + 12)))
+	pm.updateMetalDraft(pmDraft)
+	assertTrue(ctrl.metalDraftGiB == pmDraft, "ProcessManagerModel shares Controller's MetalLimitStore")
 
 	let snapJSON = """
 	{
 		"memory": {"total_gib": 256, "used_gib": 80, "wired_gib": 50, "apps_gib": 20, "compressed_gib": 10, "cached_gib": 30, "free_gib": 176, "pressure": "normal", "metal_wired_limit_mb": 147456},
 		"items": [
-			{"id": "engine:omlx", "kind": "engine", "name": "oMLX", "detail": "LLM engine", "engine": "omlx", "bundle_id": "app.omlx", "bundle_path": null, "pid": 10, "pids": [10], "proc_count": 1, "rss_gib": 30.0, "cpu_pct": 1.0, "protected": false, "is_heavy": false, "command": "omlx-server"},
+			{"id": "engine:omlx", "kind": "engine", "name": "oMLX", "detail": "LLM engine", "engine": "omlx", "bundle_id": "app.omlx", "bundle_path": null, "pid": 10, "pids": [10], "proc_count": 1, "rss_gib": 41.2, "resident_gib": 24.4, "wired_gib": 11.8, "peak_gib": 74.4, "cpu_pct": 1.0, "protected": false, "is_heavy": false, "command": "omlx-server"},
 			{"id": "app:com.brave.Browser", "kind": "app", "name": "Brave", "detail": "3 procs", "engine": null, "bundle_id": "com.brave.Browser", "bundle_path": "/Applications/Brave.app", "pid": 20, "pids": [20], "proc_count": 3, "rss_gib": 8.5, "cpu_pct": 2.0, "protected": false, "is_heavy": false, "command": "Brave"},
 			{"id": "app:com.apple.finder", "kind": "app", "name": "Finder", "detail": "1 proc", "engine": null, "bundle_id": "com.apple.finder", "bundle_path": "/System/Library/CoreServices/Finder.app", "pid": 30, "pids": [30], "proc_count": 1, "rss_gib": 2.0, "cpu_pct": 0.1, "protected": true, "is_heavy": false, "command": "Finder"}
 		]
@@ -275,6 +286,7 @@ func runAllTests() {
 	assertTrue(pm.reclaimableAppsGiB == 8.5, "reclaimableAppsGiB excludes protected apps")
 	pm.filterTab = .engines
 	assertTrue(pm.filteredItems.count == 1 && pm.filteredItems[0].id == "engine:omlx", "ProcessManagerModel memoized filter works")
+	assertTrue(pm.filteredItems[0].resident_gib == 24.4 && pm.filteredItems[0].wired_gib == 11.8 && pm.filteredItems[0].peak_gib == 74.4, "ProcItem decodes footprint breakdown fields")
 
 	// 7. ModelsWindowState memoizes & deduplicates shared paths on disk
 	let mstate = ModelsWindowState()
@@ -326,7 +338,30 @@ func runAllTests() {
 	assertTrue(splashItem.installed && splashItem.cli_installed && !splashItem.app_installed, "Splash CLI catalog item decodes installed=true")
 	assertTrue(splashItem.hasUpdate && splashItem.engineID == .splash, "Splash CLI catalog item flags update_available")
 
-	print("PASS: Swift unit tests (light status merge, engine specs, MetalLimitStore, adaptive polling, selection/prompt seam, shared Metal store, memoized catalog, Splash switching)")
+	// 9. --light poll must NOT revert newly saved non-Darkbloom model selection, and stopServers clears drafts
+	let c5 = MockServeModeClient()
+	let p5 = MockPrompting()
+	let ctrl5 = Controller(client: c5, prompts: p5)
+	c5.nextStatus = makeStatus(darkbloomRunning: true, omlxAnswering: false, includeCatalog: true)
+	ctrl5.refresh()
+	ctrl5.toggleModel("New-oMLX-Model", for: .omlx)
+	assertTrue(ctrl5.selectedModels[.omlx] == ["New-oMLX-Model"], "toggleModel saves new stopped-engine model")
+	c5.nextStatus = makeStatus(darkbloomRunning: true, omlxAnswering: false, includeCatalog: false)
+	ctrl5.pollTick()
+	assertTrue(ctrl5.selectedModels[.omlx] == ["New-oMLX-Model"], "--light poll must not revert saved model selection")
+
+	ctrl5.toggleEngine(.omlx)
+	assertTrue(ctrl5.selectionDirty, "selectionDirty set after toggleEngine")
+	ctrl5.stopServers()
+	assertTrue(!ctrl5.selectionDirty && ctrl5.selectedEngines.isEmpty, "stopServers clears selectionDirty and selectedEngines")
+
+	// stopEngine forwards failure Bool cleanly
+	c5.nextRunResult = ServeModeScript.Result(status: 1, stdout: "", stderr: "failed")
+	var stopOK = true
+	ctrl5.stopEngine("omlx") { stopOK = $0 }
+	assertTrue(!stopOK, "stopEngine must forward false on CLI failure")
+
+	print("PASS: Swift unit tests (light status merge, engine specs, MetalLimitStore, adaptive polling, selection/prompt seam, shared Metal store, memoized catalog, Splash switching, light-poll preservation)")
 }
 
 @main

@@ -136,14 +136,14 @@ struct AboutView: View {
 	private var updateStatusIcon: some View {
 		if controller.checkingUpdate || controller.installingUpdate {
 			ProgressView().controlSize(.small).frame(width: 18, height: 18)
-		} else if controller.updateInfo?.update_available == true {
-			Image(systemName: "arrow.down.circle.fill")
-				.font(.system(size: 16))
-				.foregroundStyle(Color.accentColor)
 		} else if controller.updateError != nil {
 			Image(systemName: "exclamationmark.triangle.fill")
 				.font(.system(size: 15))
 				.foregroundStyle(UI.warn)
+		} else if controller.updateInfo?.update_available == true {
+			Image(systemName: "arrow.down.circle.fill")
+				.font(.system(size: 16))
+				.foregroundStyle(Color.accentColor)
 		} else {
 			Image(systemName: "checkmark.circle.fill")
 				.font(.system(size: 15))
@@ -154,10 +154,12 @@ struct AboutView: View {
 	private var updateHeadline: String {
 		if controller.installingUpdate { return "Installing update…" }
 		if controller.checkingUpdate { return "Checking for updates…" }
+		if controller.updateError != nil {
+			return controller.updateErrorKind == "install" ? "Update failed" : "Could not check for updates"
+		}
 		if let info = controller.updateInfo, info.update_available {
 			return "Update available: v\(info.latest)"
 		}
-		if controller.updateError != nil { return "Could not check for updates" }
 		return "Serve Mode is up to date"
 	}
 

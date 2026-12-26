@@ -225,13 +225,16 @@ struct SegmentedMemoryBar: View {
 			let limitX = max(2, min(w - 2, w * min(1, metalLimitGiB / denom)))
 
 			ZStack(alignment: .leading) {
-				Capsule().fill(Color.primary.opacity(0.10))
+				Capsule()
+					.fill(Color.primary.opacity(0.10))
+					.frame(height: height)
 				HStack(spacing: 0) {
 					Rectangle().fill(UI.memWired).frame(width: wiredW)
 					Rectangle().fill(UI.memApps).frame(width: appsW)
 					Rectangle().fill(UI.memCompressed).frame(width: compW)
 					Rectangle().fill(UI.memCache).frame(width: cacheW)
 				}
+				.frame(height: height)
 				.clipShape(Capsule())
 				Capsule()
 					.fill(isCaution ? UI.warn : Color.primary.opacity(0.85))
@@ -268,14 +271,22 @@ struct SmoothSlider: NSViewRepresentable {
 	}
 
 	func updateNSView(_ nsView: SmoothSliderNSView, context: Context) {
+		let newColor = NSColor(accentColor)
+		let visualChanged = nsView.minValue != range.lowerBound
+			|| nsView.maxValue != range.upperBound
+			|| nsView.step != step
+			|| nsView.ticks != ticks
+			|| nsView.fillColor != newColor
 		nsView.minValue = range.lowerBound
 		nsView.maxValue = range.upperBound
 		nsView.step = step
-		nsView.fillColor = NSColor(accentColor)
+		nsView.fillColor = newColor
 		nsView.ticks = ticks
 		nsView.onChange = onChange
 		if !nsView.isDragging && nsView.currentValue != value {
 			nsView.currentValue = value
+			nsView.needsDisplay = true
+		} else if visualChanged {
 			nsView.needsDisplay = true
 		}
 	}

@@ -156,14 +156,19 @@ log() {
 }
 
 # Keeps the log bounded: once it passes LOG_MAX_BYTES, keep only the newest half (whole lines).
-# Runs at the start of every command that writes to it; `status` (polled by the tray) never writes.
+# Truncates in place from a unique temp file so open append FDs & kqueue watchers stay attached.
 trim_log() {
 	local size=$(stat -f %z "$LOG" 2>/dev/null || print 0)
 	(( size > LOG_MAX_BYTES )) || return 0
-	tail -c $((LOG_MAX_BYTES / 2)) "$LOG" | sed 1d > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+	local tmp
+	tmp=$(mktemp "${LOG}.XXXXXX" 2>/dev/null) || return 0
+	if tail -c $((LOG_MAX_BYTES / 2)) "$LOG" | sed 1d > "$tmp" 2>/dev/null; then
+		cat "$tmp" > "$LOG" 2>/dev/null || true
+	fi
+	rm -f "$tmp" 2>/dev/null || true
 }
 
-# "used free wired apps compressed cached" in GiB (single vm_stat primitive).
+# "used free wired apps compressed cached" in GiB (single vm_stat primitive; matches Activity Monitor).
 mem_breakdown() {
 	vm_stat | awk '
 		/page size of/ { ps = $8 }
@@ -174,10 +179,12 @@ mem_breakdown() {
 		/File-backed pages/ { fb = $3 }
 		/Pages purgeable/ { pg = $3 }
 		END {
-			used = (w+a+c)*ps/2^30
+			app_p = a - pg
+			if (app_p < 0) app_p = 0
+			used = (w+app_p+c)*ps/2^30
 			free = f*ps/2^30
 			wired = w*ps/2^30
-			apps = a*ps/2^30
+			apps = app_p*ps/2^30
 			comp = c*ps/2^30
 			cached = (fb+pg)*ps/2^30
 			printf "%.1f %.1f %.1f %.1f %.1f %.1f\n", used, free, wired, apps, comp, cached
@@ -208,10 +215,15 @@ mem_used_free() {
 
 is_running() { [[ -n $(lsappinfo info -only pid -app "$1" 2>/dev/null) ]]; }
 
+# Safe AppleScript quit passing bundle ID via argv (prevents quote injection).
+osascript_quit_app() {
+	osascript -e 'on run argv' -e 'tell application id (item 1 of argv) to quit' -e 'end run' -- "$1" >/dev/null 2>&1
+}
+
 # "bundleID<TAB>type<TAB>bundle path" for every running app with a window or menu-bar item.
 running_apps() {
 	lsappinfo list | awk '
-		function emit() { if (id != "" && (type == "Foreground" || type == "UIElement")) print id "\t" type "\t" path }
+		function emit() { if (id != "" && path != "" && (type == "Foreground" || type == "UIElement")) print id "\t" type "\t" path }
 		/^ *[0-9]+\) "/ { emit(); id = path = type = "" }
 		/^ *bundleID="/ { id = $0; sub(/^ *bundleID="/, "", id); sub(/".*/, "", id) }
 		/^ *bundle path="/ { path = $0; sub(/^ *bundle path="/, "", path); sub(/".*/, "", path) }
@@ -224,6 +236,7 @@ running_apps() {
 apps_to_quit() {
 	local keep=($KEEP_APPS "$@") id type bundle  # not `path`: zsh ties it to $PATH
 	running_apps | while IFS=$'\t' read -r id type bundle; do
+		[[ -n $id && -n $bundle ]] || continue
 		(( ${keep[(Ie)$id]} )) && continue
 		[[ $type == UIElement && ( $id == com.apple.* || $bundle == /System/* || $bundle == /Library/Apple/* ) ]] && continue
 		# Helpers and updaters nested in another app's bundle go with that app (quit_apps kills what is left
@@ -236,14 +249,16 @@ apps_to_quit() {
 quit_apps() {
 	local -A paths
 	local id bundle
-	while IFS=$'\t' read -r id bundle; do paths[$id]=$bundle; done < <(apps_to_quit "$@")
+	while IFS=$'\t' read -r id bundle; do
+		[[ -n $id && -n $bundle ]] && paths[$id]=$bundle
+	done < <(apps_to_quit "$@")
+	(( ${#paths} )) || return 0
 	# Keep apps quit by an earlier mode command that hasn't been undone, so `off` still reopens them.
 	local record=(${(k)paths})
 	[[ -f $QUIT_LIST ]] && record+=(${(f)"$(<$QUIT_LIST)"})
 	print -l -- ${(u)record:#} > "$QUIT_LIST"
-	(( ${#paths} )) || return 0
 	log "quitting: ${(k)paths}"
-	for id in ${(k)paths}; do osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1 & done
+	for id in ${(k)paths}; do osascript_quit_app "$id" & done
 	local deadline=$((SECONDS + QUIT_WAIT_SECS)) left=()
 	while :; do
 		left=()
@@ -253,35 +268,36 @@ quit_apps() {
 	done
 	if (( ${#left} )); then
 		log "force-quitting after ${QUIT_WAIT_SECS}s: ${left[*]}"
-		for id in $left; do kill_matching TERM "${paths[$id]}/"; done
+		for id in $left; do [[ -n ${paths[$id]:-} ]] && kill_matching TERM "${paths[$id]}/"; done
 		sleep 3
-		for id in $left; do kill_matching KILL "${paths[$id]}/"; done
+		for id in $left; do [[ -n ${paths[$id]:-} ]] && kill_matching KILL "${paths[$id]}/"; done
 	fi
 	# Helpers outside the main process (renderers, plugin hosts) that outlived their app.
-	for id in ${(k)paths}; do kill_matching KILL "${paths[$id]}/"; done
+	for id in ${(k)paths}; do [[ -n ${paths[$id]:-} ]] && kill_matching KILL "${paths[$id]}/"; done
 }
 
-# Signal every process of this user whose command line starts with $2 (a path prefix).
+# Signal every process of this user whose command line starts with $2 (a safe non-root bundle path prefix).
 kill_matching() {
 	local sig=$1 prefix=$2 pids
-	pids=(${(f)"$(ps -axww -o pid=,uid=,args= | awk -v u=$UID -v p="$prefix" '$2 == u { a = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", a); if (index(a, p) == 1) print $1 }')"})
+	# Never accept empty, root "/", or overly short prefixes (defense against empty bundle paths).
+	[[ -n $prefix && $prefix == /*/ && ${#prefix} -ge 6 ]] || return 0
+	pids=(${(f)"$(ps -axww -o pid=,uid=,args= | awk -v u=$UID -v me=$$ -v p="$prefix" '$2 == u && $1 != me { a = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", a); if (index(a, p) == 1) print $1 }')"})
 	pids=(${pids:#})
 	(( ${#pids} )) && kill -$sig $pids 2>/dev/null
 	return 0
 }
 
-# "pid<TAB>GiB<TAB>command" of this user's processes holding >= HEAVY_GIB, except the model servers,
-# Orca and omp (agent sessions: their own kernels and jobs are listed on their own), and processes
-# inside a running app's bundle (browsers, Blender, Resolve and their helpers): quit_apps quits those.
+# "pid<TAB>GiB<TAB>command" of processes holding >= HEAVY_GIB physical footprint (RAM + Metal/GPU + compressed),
+# excluding model servers, protected terminals/agents, and processes inside running GUI app bundles.
 heavy_jobs() {
-	local pid rss args b bundles=(${(f)"$(running_apps | cut -f3)"})
-	bundles=(${bundles:#})
-	ps -U $UID -o pid=,rss=,args= | awk -v min=$((HEAVY_GIB * 1048576)) '$2 >= min' |
-		while read -r pid rss args; do
-			[[ $args == (*/darkbloom*|*/MLX-Serve.app/*|*MLXCore*|*mlx-serve*|*/TensorFold.app/*|*tensorfold-native*|*/sushi\ serve*|*/sushi\ --serve*|*/sushi\ run*|sushi\ serve*|sushi\ --serve*|sushi\ run*|*/sushibar*|sushibar*|*/oMLX.app/*|*omlx.cli*|omlx-server*|*/omlx-server*|*/splash/*/libexec/*|*/splash/libexec/*|*splash\ serve-native*|*splash\ serve*|*splash-omlx*|*splash-watchdog*|*/Splash.app/*|*/Orca.app/*|*/OpenBot.app/*|*/Application\ Support/OpenBot/provider-runtimes/*|omp|omp\ *|*/omp|*/omp\ *) ]] && continue
-			for b in $bundles; do [[ $args == $b/* ]] && continue 2; done
-			printf '%s\t%.1f\t%s\n' $pid $(( rss / 1048576.0 )) "${args[1,160]}"
-		done
+	if [[ $(whence -w ps 2>/dev/null) == *function* ]]; then
+		local bundles_nl
+		bundles_nl=$(running_apps | cut -f3)
+		GUI_BUNDLES_NL="$bundles_nl" HEAVY_GIB_VAL="$HEAVY_GIB" \
+			/usr/bin/python3 "$CORE_PY" heavy-jobs --stdin < <(ps -U $UID -o pid=,rss=,args=)
+		return $?
+	fi
+	HEAVY_GIB_VAL="$HEAVY_GIB" /usr/bin/python3 "$CORE_PY" heavy-jobs
 }
 
 # Stop every heavy job, outermost script wrapper first so nothing restarts it, and record what ran.
@@ -366,10 +382,14 @@ set_metal_limit() {
 		mb=0
 	elif [[ $arg =~ ^[0-9]+$ ]]; then
 		local gb=$arg
-		local max_gb=$(( total - 4 ))
-		(( max_gb < 32 )) && max_gb=32
-		if (( gb < 32 || gb > max_gb )); then
-			print -u2 "metal-limit: ${gb} GiB out of safe range (32..${max_gb} GiB on ${total} GiB Mac)"
+		local min_gb=$(( total / 4 ))
+		(( min_gb < 8 )) && min_gb=8
+		(( min_gb > 64 )) && min_gb=64
+		local reserve=$(( total >= 32 ? 8 : 4 ))
+		local max_gb=$(( total - reserve ))
+		(( max_gb < min_gb )) && max_gb=$min_gb
+		if (( gb < min_gb || gb > max_gb )); then
+			print -u2 "metal-limit: ${gb} GiB out of safe range (${min_gb}..${max_gb} GiB on ${total} GiB Mac)"
 			return 2
 		fi
 		mb=$(( gb * 1024 ))
@@ -400,8 +420,9 @@ restore_metal_limit() {
 	local saved_mb=$(<$METAL_LIMIT_FILE)
 	[[ $saved_mb =~ ^[0-9]+$ && $saved_mb -gt 0 ]] || return 0
 	local total=$(total_mem_gib)
-	local max_mb=$(( (total - 4) * 1024 ))
-	(( saved_mb <= max_mb )) || return 0
+	local reserve=$(( total >= 32 ? 8 : 4 ))
+	local max_mb=$(( (total - reserve) * 1024 ))
+	(( max_mb > 0 && saved_mb <= max_mb )) || return 0
 	if sudo -n true 2>/dev/null; then
 		sudo -n sysctl "iogpu.wired_limit_mb=${saved_mb}" >/dev/null 2>>"$LOG" \
 			&& log "restored metal wired limit: $(( saved_mb / 1024 )) GiB"
@@ -451,6 +472,9 @@ quit_one_app() {
 		return 1
 	fi
 	mkdir -p "${LOG:h}" "$STATE_DIR"
+	if ! is_running "$id"; then
+		return 0
+	fi
 	local bundle
 	bundle=$(lsappinfo info -only bundlepath -app "$id" 2>/dev/null | sed -nE 's/^.*"([^"]+)".*$/\1/p')
 	if [[ $id != $MLX_SERVE_APP && $id != $DARKBLOOM_APP && $id != $TENSORFOLD_APP && $id != $OMLX_APP && $id != $SPLASH_APP ]]; then
@@ -465,7 +489,7 @@ quit_one_app() {
 			sleep 1
 			kill_matching KILL "$bundle/"
 		else
-			osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1 || true
+			osascript_quit_app "$id" || true
 		fi
 	else
 		quit_single_app "$id"
@@ -711,23 +735,42 @@ kill_pids_graceful() {
 		timeout=$2
 		shift 2
 	fi
-	local pids=($@)
-	pids=(${pids:#})
+	local pids=($@) p alive=()
+	pids=(${(u)pids:#})
 	(( ${#pids} )) || return 0
 	log "stopping $label (pids ${pids[*]})"
 	kill -TERM $pids 2>/dev/null || true
 	local deadline=$((SECONDS + timeout))
-	while (( SECONDS < deadline )) && kill -0 $pids 2>/dev/null; do sleep 0.5; done
-	if kill -0 $pids 2>/dev/null; then
-		kill -KILL $pids 2>/dev/null || true
+	while (( SECONDS < deadline )); do
+		alive=()
+		for p in $pids; do
+			kill -0 "$p" 2>/dev/null && alive+=("$p")
+		done
+		pids=($alive)
+		(( ${#pids} == 0 )) && break
+		sleep 0.5
+	done
+	if (( ${#pids} )); then
+		alive=()
+		for p in $pids; do
+			kill -0 "$p" 2>/dev/null && alive+=("$p")
+		done
+		(( ${#alive} )) && kill -KILL $alive 2>/dev/null || true
 	fi
 	return 0
 }
 
 kill_port_listeners() {
-	local label=$1 port=$2 pids
-	pids=(${(f)"$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null)"})
-	pids=(${(u)pids:#})
+	local label=$1 port=$2 match_rx=${3:-} raw_pids pids=() p cmd
+	raw_pids=(${(f)"$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null)"})
+	raw_pids=(${(u)raw_pids:#})
+	for p in $raw_pids; do
+		if [[ -n $match_rx ]]; then
+			cmd=$(ps -ww -o args= -p "$p" 2>/dev/null)
+			[[ $cmd =~ $match_rx ]] || continue
+		fi
+		pids+=("$p")
+	done
 	kill_pids_graceful "$label (:$port)" $pids
 }
 
@@ -745,24 +788,24 @@ stop_darkbloom() {
 	launchctl bootout "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
 	launchctl disable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
 	quit_single_app $DARKBLOOM_APP
-	local pids=(${(f)"$(pgrep -u $UID -f '/\.darkbloom/(bin/darkbloom|Darkbloom\.app)' 2>/dev/null)"})
+	local pids=(${(f)"$(pgrep -u $UID -f '(/\.darkbloom/(bin/darkbloom|Darkbloom\.app)|/Darkbloom\.app/|(^|/)darkbloom[[:space:]]+start)' 2>/dev/null)"})
 	kill_pids_graceful "lingering darkbloom daemon" $pids
-	kill_port_listeners "darkbloom" "$DARKBLOOM_PORT"
-	kill_port_listeners "darkbloom backend" 8100
+	kill_port_listeners "darkbloom" "$DARKBLOOM_PORT" '(/\.darkbloom/|/Darkbloom\.app/|(^|/)darkbloom([[:space:]]|$))'
+	kill_port_listeners "darkbloom backend" 8100 '(/\.darkbloom/|/Darkbloom\.app/|(^|/)darkbloom([[:space:]]|$))'
 }
 
 stop_mlx() {
 	quit_single_app $MLX_SERVE_APP
 	local pids=(${(f)"$(pgrep -u $UID -f '(MLX-Serve\.app|MLXCore|(^|/)mlx-serve([[:space:]]|$))' 2>/dev/null)"})
 	kill_pids_graceful "lingering MLX-Serve runner" $pids
-	kill_port_listeners "MLX-Serve" "$MLX_SERVE_PORT"
+	kill_port_listeners "MLX-Serve" "$MLX_SERVE_PORT" '(MLX-Serve\.app|MLXCore|(^|/)mlx-serve([[:space:]]|$))'
 }
 
 stop_tensorfold() {
 	quit_single_app $TENSORFOLD_APP
 	local pids=(${(f)"$(pgrep -u $UID -f '(TensorFold\.app|(^|/)tensorfold-native([[:space:]]|$))' 2>/dev/null)"})
 	kill_pids_graceful "lingering TensorFold runner" $pids
-	kill_port_listeners "TensorFold" "$TENSORFOLD_PORT"
+	kill_port_listeners "TensorFold" "$TENSORFOLD_PORT" '(TensorFold\.app|tensorfold-native)'
 }
 
 sushi_answering() { curl -fsS -m 2 -o /dev/null "$SUSHI_URL" 2>/dev/null; }
@@ -777,27 +820,27 @@ stop_sushi() {
 	kill_pids_graceful "sushi server" $pids
 	local bpids=(${(f)"$(pgrep -u $UID -x sushibar 2>/dev/null)"})
 	kill_pids_graceful "sushibar tray" $bpids
-	kill_port_listeners "sushi" "$SUSHI_PORT"
+	kill_port_listeners "sushi" "$SUSHI_PORT" '(^|/)sushi([[:space:]]|$)'
 }
 
 # Walk process ancestry via serve_mode_core to distinguish oMLX-spawned Splash children from standalone Splash.
 splash_pids_by_owner() {
 	local want=${1:-standalone}
-	ps -U $UID -o pid=,ppid=,args= 2>/dev/null | /usr/bin/python3 "$CORE_PY" splash-pids --stdin "$want"
+	ps -ww -U $UID -o pid=,ppid=,args= 2>/dev/null | /usr/bin/python3 "$CORE_PY" splash-pids --stdin "$want"
 }
 
 omlx_answering() { curl -fsS -m 2 -o /dev/null "$OMLX_URL" 2>/dev/null; }
 
 omlx_running() {
 	omlx_answering \
-		|| pgrep -u $UID -f '(^|/)omlx-server([[:space:]]|$)|omlx\.cli serve|/Applications/oMLX\.app/Contents/MacOS/oMLX' >/dev/null 2>&1
+		|| pgrep -u $UID -f '(^|/)omlx-server([[:space:]]|$)|omlx[.-]cli[[:space:]]+serve|/oMLX\.app/Contents/MacOS/oMLX' >/dev/null 2>&1
 }
 
 stop_omlx() {
 	quit_single_app $OMLX_APP
-	local pids=(${(f)"$(pgrep -u $UID -f '(^|/)omlx-server([[:space:]]|$)|omlx\.cli serve|/Applications/oMLX\.app/Contents/MacOS/oMLX' 2>/dev/null)"})
+	local pids=(${(f)"$(pgrep -u $UID -f '(^|/)omlx-server([[:space:]]|$)|omlx[.-]cli[[:space:]]+serve|/oMLX\.app/Contents/MacOS/oMLX' 2>/dev/null)"})
 	kill_pids_graceful "omlx server" $pids
-	kill_port_listeners "oMLX" "$OMLX_PORT"
+	kill_port_listeners "oMLX" "$OMLX_PORT" '((^|/)omlx-server([[:space:]]|$)|omlx[.-]cli|/oMLX\.app/)'
 	# Clean up only Splash child processes spawned by oMLX (never touches standalone Splash).
 	local spids=(${(f)"$(splash_pids_by_owner omlx-child)"})
 	kill_pids_graceful "omlx splash child" $spids
@@ -821,7 +864,7 @@ stop_splash() {
 	local spids=(${(f)"$(splash_pids_by_owner standalone)"})
 	kill_pids_graceful "splash server" $spids
 	if [[ $SPLASH_PORT != $OMLX_PORT ]]; then
-		kill_port_listeners "Splash" "$SPLASH_PORT"
+		kill_port_listeners "Splash" "$SPLASH_PORT" '(/Splash\.app/|/splash/|(^|/)splash[[:space:]]+serve|server\.server)'
 	fi
 }
 
@@ -870,9 +913,12 @@ start_splash() {
 		fi
 		local deadline=$((SECONDS + 60))
 		until splash_answering || (( SECONDS >= deadline )); do sleep 1; done
-		splash_answering && log "Splash answering at $SPLASH_URL" \
-			|| log "Splash app open (not answering at $SPLASH_URL after 60s)"
-		return 0
+		if splash_answering; then
+			log "Splash answering at $SPLASH_URL"
+			return 0
+		fi
+		log "Splash app open (not answering at $SPLASH_URL after 60s)"
+		return 1
 	fi
 
 	if [[ -z $bin || ! -x $bin ]]; then
@@ -1032,7 +1078,7 @@ start_omlx() {
 	local use_app=0
 	# Default to headless omlx-cli to avoid oMLX.app's false-positive "Menubar Icon Hidden"
 	# modal alert on macOS with menu bar auto-hide (jundot/omlx#5298). Set OMLX_HEADLESS=0 to use oMLX.app.
-	[[ ${OMLX_HEADLESS:-1} == 0 && -d /Applications/oMLX.app ]] && use_app=1
+	[[ ${OMLX_HEADLESS:-1} == 0 && ( -d /Applications/oMLX.app || -d "$HOME/Applications/oMLX.app" ) ]] && use_app=1
 
 	if omlx_answering; then
 		if (( ! use_app )) || is_running "$OMLX_APP"; then
@@ -1078,9 +1124,12 @@ PY
 		open -g -j -b "$OMLX_APP"
 		local deadline=$((SECONDS + 60))
 		until omlx_answering || (( SECONDS >= deadline )); do sleep 1; done
-		omlx_answering && log "oMLX answering at $OMLX_URL" \
-			|| log "oMLX not answering at $OMLX_URL after 60s (see $OMLX_LOG)"
-		return 0
+		if omlx_answering; then
+			log "oMLX answering at $OMLX_URL"
+			return 0
+		fi
+		log "oMLX not answering at $OMLX_URL after 60s (see $OMLX_LOG)"
+		return 1
 	fi
 
 	local bin=$OMLX_BIN
@@ -1091,16 +1140,28 @@ PY
 		return 1
 	fi
 	log "starting oMLX headless server ($bin serve on :$OMLX_PORT, profile=$profile, hot-cache=$hot_cache, guard=$mem_guard); log: $OMLX_LOG"
+	local omlx_pid='' start=$SECONDS
 	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 		"$bin" serve --headless --host 127.0.0.1 --port "$OMLX_PORT" \
 		--model-dir "$OMLX_MODEL_DIR" --no-hf-cache \
 		--hot-cache-max-size "$hot_cache" --hot-cache-write-through \
 		--paged-ssd-cache-dir "$HOME/.omlx/cache" --paged-ssd-cache-max-size 40GB \
 		--memory-guard "$mem_guard" </dev/null >>"$OMLX_LOG" 2>&1 &!
-	local deadline=$((SECONDS + 60))
-	until omlx_answering || (( SECONDS >= deadline )); do sleep 1; done
-	omlx_answering && log "oMLX answering at $OMLX_URL" \
-		|| log "oMLX not answering at $OMLX_URL after 60s (see $OMLX_LOG)"
+	omlx_pid=$!
+	local deadline=$((start + 60))
+	while (( SECONDS < deadline )); do
+		if omlx_answering; then
+			log "oMLX answering at $OMLX_URL (after $((SECONDS - start))s)"
+			return 0
+		fi
+		if [[ -n $omlx_pid ]] && ! kill -0 $omlx_pid 2>/dev/null; then
+			log "oMLX server exited after $((SECONDS - start))s without answering (see $OMLX_LOG)"
+			return 1
+		fi
+		sleep 1
+	done
+	log "oMLX not answering at $OMLX_URL after 60s (see $OMLX_LOG)"
+	return 1
 }
 
 start_sushi() {
@@ -1136,12 +1197,23 @@ start_sushi() {
 			stream_args+=(--expert-cache-bias "$expert_cache_bias")
 		fi
 		log "starting Sushi server ($bin serve ${extra_args[*]} --max-resident-mem ${max_res}GB ${stream_args[*]}); log: $SUSHI_LOG"
+		local sushi_pid='' start=$SECONDS
 		/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 			"$bin" serve "${extra_args[@]}" --prefix-cache-mem "${pmem}GB" --prefix-cache-disk 40GB --gpu-warm-secs 300 --max-resident-mem "${max_res}GB" "${stream_args[@]}" --no-update-check --temp 1.0 --top-p 0.95 </dev/null >>"$SUSHI_LOG" 2>&1 &!
-		local deadline=$((SECONDS + 30))
-		until sushi_answering || (( SECONDS >= deadline )); do sleep 1; done
+		sushi_pid=$!
+		local deadline=$((start + 30))
+		while (( SECONDS < deadline )); do
+			if sushi_answering; then
+				break
+			fi
+			if [[ -n $sushi_pid ]] && ! kill -0 $sushi_pid 2>/dev/null; then
+				log "Sushi server exited after $((SECONDS - start))s without answering (see $SUSHI_LOG)"
+				return 1
+			fi
+			sleep 1
+		done
 		if sushi_answering; then
-			log "Sushi answering at $SUSHI_URL"
+			log "Sushi answering at $SUSHI_URL (after $((SECONDS - start))s)"
 			if (( ${#model_paths} > 1 )); then
 				local mp payload
 				for mp in "${model_paths[@]}"; do
@@ -1154,6 +1226,7 @@ start_sushi() {
 			fi
 		else
 			log "Sushi not answering at $SUSHI_URL after 30s (see $SUSHI_LOG)"
+			return 1
 		fi
 	fi
 	if ! pgrep -u $UID -x sushibar >/dev/null 2>&1; then
@@ -1186,24 +1259,33 @@ start_darkbloom_loaded() {
 			stop_darkbloom
 			launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
 			launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
-			"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
+			if ! "$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1; then
+				log "darkbloom start failed (see $LOG)"
+				return 1
+			fi
 		fi
 	else
 		launchctl enable "gui/$UID/io.darkbloom.provider" 2>/dev/null || true
 		launchctl enable "gui/$UID/io.darkbloom.watchdog" 2>/dev/null || true
 		log "starting darkbloom: ${models[*]}"
-		"$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1 || log "darkbloom start failed (see $LOG)"
+		if ! "$DARKBLOOM" start "${args[@]}" </dev/null >>"$LOG" 2>&1; then
+			log "darkbloom start failed (see $LOG)"
+			return 1
+		fi
 	fi
 	if (( wait_loaded )); then
 		local deadline=$((SECONDS + 120))
 		while (( SECONDS < deadline )); do
 			if darkbloom_running && darkbloom_models_match; then
 				log "darkbloom models loaded and warm: ${models[*]}"
-				break
+				return 0
 			fi
 			sleep 2
 		done
+		log "darkbloom models not warm after 120s"
+		return 1
 	fi
+	return 0
 }
 
 # Close any window an app auto-opens on launch so it stays menu-bar / tray-only.
@@ -1247,7 +1329,7 @@ quit_single_app() {
 	is_running "$id" || return 0
 	bundle=$(lsappinfo info -only bundlepath -app "$id" 2>/dev/null | sed -nE 's/^.*"([^"]+)".*$/\1/p')
 	log "quitting $id"
-	osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1
+	osascript_quit_app "$id" &
 	local deadline=$((SECONDS + 15))
 	while (( SECONDS < deadline )) && is_running "$id"; do sleep 1; done
 	if is_running "$id" && [[ -n $bundle ]]; then
@@ -1270,8 +1352,12 @@ start_mlx_tray() {
 	fi
 	local deadline=$((SECONDS + 60))
 	until mlx_serve_answering || (( SECONDS >= deadline )); do sleep 2; done
-	mlx_serve_answering && log "MLX-Serve answering at $MLX_SERVE_URL" \
-		|| log "MLX-Serve not answering at $MLX_SERVE_URL after 60s"
+	if mlx_serve_answering; then
+		log "MLX-Serve answering at $MLX_SERVE_URL"
+		return 0
+	fi
+	log "MLX-Serve not answering at $MLX_SERVE_URL after 60s"
+	return 1
 }
 
 start_tensorfold_tray() {
@@ -1279,7 +1365,20 @@ start_tensorfold_tray() {
 		log "TensorFold already answering at $TENSORFOLD_URL"
 		return 0
 	fi
+	local tf_bin=""
 	if [[ -x $TENSORFOLD_SERVE ]]; then
+		tf_bin=$TENSORFOLD_SERVE
+	else
+		for cand in "$HOME/.local/tensorfold/current/bin/tensorfold-native" \
+			"$HOME/.local/bin/tensorfold-native" \
+			"$(command -v tensorfold-native 2>/dev/null || true)"; do
+			if [[ -n $cand && -x $cand ]]; then
+				tf_bin=$cand
+				break
+			fi
+		done
+	fi
+	if [[ -n $tf_bin ]]; then
 		local tf_model=$(selected_model_path_for tensorfold)
 		if [[ -z $tf_model || ! -d $tf_model ]]; then
 			log "TensorFold: no model selected or discovered under ~/models; set one with: serve-mode set-models tensorfold <id>"
@@ -1295,9 +1394,15 @@ start_tensorfold_tray() {
 		mkdir -p "${TENSORFOLD_LOG:h}"
 		local tf_pid='' elapsed start=$SECONDS
 		if ! pgrep -u $UID -f "tensorfold-native.*--port[= ]${TENSORFOLD_PORT}" >/dev/null 2>&1; then
-			log "starting TensorFold server ($TENSORFOLD_SERVE INKLING_MODEL=$tf_model); log: $TENSORFOLD_LOG"
-			INKLING_MODEL="$tf_model" /usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
-				"$TENSORFOLD_SERVE" </dev/null >>"$TENSORFOLD_LOG" 2>&1 &!
+			if [[ $tf_bin == $TENSORFOLD_SERVE ]]; then
+				log "starting TensorFold server ($tf_bin INKLING_MODEL=$tf_model); log: $TENSORFOLD_LOG"
+				INKLING_MODEL="$tf_model" /usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+					"$tf_bin" </dev/null >>"$TENSORFOLD_LOG" 2>&1 &!
+			else
+				log "starting TensorFold headless server ($tf_bin serve $tf_model --host 127.0.0.1 --port $TENSORFOLD_PORT); log: $TENSORFOLD_LOG"
+				/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+					"$tf_bin" serve "$tf_model" --host 127.0.0.1 --port "$TENSORFOLD_PORT" </dev/null >>"$TENSORFOLD_LOG" 2>&1 &!
+			fi
 			tf_pid=$!
 		else
 			log "TensorFold server already starting on :${TENSORFOLD_PORT}"
@@ -1319,6 +1424,10 @@ start_tensorfold_tray() {
 			sleep 1
 		done
 		log "TensorFold not answering at $TENSORFOLD_URL after 180s (see $TENSORFOLD_LOG)"
+		return 1
+	fi
+	if [[ ! -d /Applications/TensorFold.app && ! -d "$HOME/Applications/TensorFold.app" ]]; then
+		log "TensorFold binary/app not found; install via Engines or \`serve-mode install tensorfold\`"
 		return 1
 	fi
 	defaults write $TENSORFOLD_APP NSAppSleepDisabled -bool YES
@@ -1357,7 +1466,7 @@ parse_engines() {
 engine_ready() {
 	case $1 in
 		darkbloom) darkbloom_running && darkbloom_models_match ;;
-		omlx) omlx_answering && { [[ ${OMLX_HEADLESS:-1} != 0 || ! -d /Applications/oMLX.app ]] || is_running "$OMLX_APP"; } ;;
+		omlx) omlx_answering && { [[ ${OMLX_HEADLESS:-1} != 0 || ( ! -d /Applications/oMLX.app && ! -d "$HOME/Applications/oMLX.app" ) ]] || is_running "$OMLX_APP"; } ;;
 		splash) splash_answering && { [[ ${SPLASH_USE_APP:-0} != 1 && ${SPLASH_HEADLESS:-1} != 0 ]] || is_running "$SPLASH_APP"; } ;;
 		sushi) sushi_answering ;;
 		tensorfold) tensorfold_answering ;;
@@ -1427,30 +1536,33 @@ apply_engines() {
 		free_memory "${keep_apps_args[@]}"
 	fi
 
+	local rc=0
 	# Always start Darkbloom first when selected alongside others so it passes startup preload cleanly.
 	if (( ${engines[(Ie)darkbloom]} )); then
-		start_darkbloom_loaded $(( is_multi ? 1 : 0 ))
+		start_darkbloom_loaded $(( is_multi ? 1 : 0 )) || rc=1
 	fi
 	for e in $engines; do
 		case $e in
 			darkbloom) ;;
-			omlx) start_omlx $( (( is_multi )) && print dual || print solo ) ;;
-			splash) start_splash $( (( is_multi )) && print dual || print solo ) ;;
-			sushi) start_sushi ;;
+			omlx) start_omlx $( (( is_multi )) && print dual || print solo ) || rc=1 ;;
+			splash) start_splash $( (( is_multi )) && print dual || print solo ) || rc=1 ;;
+			sushi) start_sushi || rc=1 ;;
 			tensorfold)
 				[[ -x $TENSORFOLD_SERVE ]] && { tensorfold_answering || stop_tensorfold; }
-				start_tensorfold_tray || log "TensorFold failed to start (see $TENSORFOLD_LOG)"
+				start_tensorfold_tray || { log "TensorFold failed to start (see $TENSORFOLD_LOG)"; rc=1; }
 				;;
-			mlx) start_mlx_tray ;;
+			mlx) start_mlx_tray || rc=1 ;;
 		esac
 	done
+	return $rc
 }
 
 restore_mode() {
-	local mode=$1 reload_csv=${2:-}
+	local mode=$1 reload_csv=${2:-} rc=0
 	log "serve-mode restore $mode${reload_csv:+ (reload: $reload_csv)}: starting in background/tray"
-	apply_engines "$mode" 1 "$reload_csv"
-	log "serve-mode restore $mode: done ($(mem_in_use))"
+	apply_engines "$mode" 1 "$reload_csv" || rc=$?
+	log "serve-mode restore $mode: done (rc=$rc, $(mem_in_use))"
+	return $rc
 }
 
 serve() {
@@ -1466,6 +1578,23 @@ serve() {
 	log "serve-mode $canonical: after: $(mem_in_use)"
 }
 
+remove_engines_from_mode_file() {
+	local targets=($@)
+	[[ -s $MODE_FILE ]] || return 0
+	local saved_raw=$(<"$MODE_FILE")
+	local saved=(${(f)"$(parse_engines "$saved_raw" 2>/dev/null)"})
+	saved=(${saved:#})
+	local kept=() e
+	for e in $saved; do
+		(( ${targets[(Ie)$e]} )) || kept+=("$e")
+	done
+	if (( ${#kept} > 0 )); then
+		print -r -- "${(j:,:)kept}" > "$MODE_FILE"
+	else
+		rm -f "$MODE_FILE"
+	fi
+}
+
 stop_all_servers() {
 	log "serve-mode stop: stopping all LLM servers (before: $(mem_in_use))"
 	stop_darkbloom
@@ -1474,6 +1603,7 @@ stop_all_servers() {
 	stop_sushi
 	stop_omlx
 	stop_splash
+	rm -f "$MODE_FILE"
 	reclaim_for_restore
 	log "serve-mode stop: done (after: $(mem_in_use))"
 }
@@ -1548,20 +1678,7 @@ stop_single_engine() {
 		esac
 	done
 	# Keep MODE_FILE aligned with the engines that remain active (so boot restore doesn't revive stopped ones).
-	if [[ -s $MODE_FILE ]]; then
-		local saved_raw=$(<"$MODE_FILE")
-		local saved=(${(f)"$(parse_engines "$saved_raw" 2>/dev/null)"})
-		saved=(${saved:#})
-		local kept=()
-		for e in $saved; do
-			(( ${targets[(Ie)$e]} )) || kept+=("$e")
-		done
-		if (( ${#kept} > 0 )); then
-			print -r -- "${(j:,:)kept}" > "$MODE_FILE"
-		else
-			rm -f "$MODE_FILE"
-		fi
-	fi
+	remove_engines_from_mode_file "${targets[@]}"
 	reclaim_for_restore
 	log "serve-mode stop-engine $csv: done (after: $(mem_in_use))"
 }
@@ -1580,9 +1697,13 @@ show_procs() {
 		(.items[:25][] | "  \(.rss_gib | tostring | (if contains(".") then . else . + ".0" end)) GiB  [\(.kind)]  \(.name)  (\(.detail))")'
 }
 
-# Per-engine summed RSS in GiB as JSON object {darkbloom, omlx, splash, sushi, tensorfold, mlx}.
+# Per-engine summed memory footprint in GiB as JSON object {darkbloom, omlx, splash, sushi, tensorfold, mlx}.
 engine_mem_json() {
-	ps -U $UID -o pid=,ppid=,rss=,args= 2>/dev/null | /usr/bin/python3 "$CORE_PY" engine-mem --stdin
+	if [[ $(whence -w ps 2>/dev/null) == *function* ]]; then
+		ps -ww -U $UID -o pid=,ppid=,rss=,args= 2>/dev/null | /usr/bin/python3 "$CORE_PY" engine-mem --stdin
+		return $?
+	fi
+	/usr/bin/python3 "$CORE_PY" engine-mem
 }
 
 # Detect which engines are actually installed on this Mac (returns JSON array of engine IDs).
@@ -1777,14 +1898,16 @@ if probe_specs:
     def _probe(n, spec):
         v = probe_cmd_version(spec[4], spec[5])
         cli_versions[n] = v
-        key, _, mtime_ns, size, _, _ = spec
-        ver_cache[key] = {"mtime_ns": mtime_ns, "size": size, "version": v}
+        if v:
+            key, _, mtime_ns, size, _, _ = spec
+            ver_cache[key] = {"mtime_ns": mtime_ns, "size": size, "version": v}
     pthreads = [threading.Thread(target=_probe, args=(n, sp)) for n, sp in probe_specs.items()]
     for t in pthreads:
         t.start()
     for t in pthreads:
         t.join()
-    ver_cache_dirty = True
+    if any(cli_versions.get(n) for n in probe_specs):
+        ver_cache_dirty = True
 
 if ver_cache_dirty:
     try:
@@ -1881,8 +2004,11 @@ if need_network:
         latest_map = fresh
         checked_at = now
         try:
-            with open(cache_file, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(cache_file), prefix=".engine-upd.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"checked_at": checked_at, "latest": latest_map}, f, indent=2)
+            os.replace(tmp, cache_file)
         except Exception:
             pass
     else:
@@ -2016,9 +2142,29 @@ raise SystemExit(1)
 PY
 }
 
-# Download a GitHub release .dmg, mount silently, copy .app into /Applications (or ~/Applications), and clean up.
+_INSTALL_TMP=""
+_INSTALL_MOUNT=""
+_INSTALL_STAGE=""
+
+_cleanup_install_artifacts() {
+	if [[ -n ${_INSTALL_MOUNT:-} ]]; then
+		hdiutil detach "$_INSTALL_MOUNT" -quiet 2>/dev/null || true
+		_INSTALL_MOUNT=""
+	fi
+	if [[ -n ${_INSTALL_STAGE:-} ]]; then
+		rm -rf "$_INSTALL_STAGE" 2>/dev/null || true
+		_INSTALL_STAGE=""
+	fi
+	if [[ -n ${_INSTALL_TMP:-} ]]; then
+		rm -rf "$_INSTALL_TMP" 2>/dev/null || true
+		_INSTALL_TMP=""
+	fi
+}
+
+# Download a GitHub release .dmg, verify SHA-256 if published, mount silently,
+# stage & atomically swap .app into /Applications (or ~/Applications), and always clean up.
 install_github_dmg() {
-	local label=$1 repo=$2 regex=$3 fallback_regex=$4 app_name=$5
+	local label=$1 repo=$2 regex=$3 fallback_regex=$4 app_name=$5 stop_fn=${6:-}
 	print -r -- "STEP: Checking latest $label release…"
 	local info
 	info=$(github_release_asset "$repo" "$regex" "$fallback_regex") || return 1
@@ -2026,23 +2172,36 @@ install_github_dmg() {
 	IFS=$'\t' read -r tag name url sha_url <<< "$info"
 	[[ -n $url ]] || { print -u2 "No download URL found for $label"; return 1; }
 
-	local tmp=$(mktemp -d)
-	local mount_point=""
-	cleanup_dmg() {
-		[[ -n $mount_point ]] && hdiutil detach "$mount_point" -quiet 2>/dev/null || true
-		rm -rf "$tmp"
-	}
-	trap cleanup_dmg EXIT INT TERM
+	local tmp
+	tmp=$(mktemp -d)
+	_INSTALL_TMP="$tmp"
+	_INSTALL_MOUNT=""
+	_INSTALL_STAGE=""
+	local rc=0
 
-	print -r -- "STEP: Downloading $name ($tag)…"
-	log "install $label: downloading $url"
-	if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
-		print -u2 "Failed to download $name from $repo"
-		return 1
-	fi
+	{
+		print -r -- "STEP: Downloading $name ($tag)…"
+		log "install $label: downloading $url"
+		if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
+			print -u2 "Failed to download $name from $repo"
+			rc=1
+			return 1
+		fi
 
-	print -r -- "STEP: Mounting $name…"
-	mount_point=$(hdiutil attach -nobrowse -readonly -plist "$tmp/$name" 2>>"$LOG" | /usr/bin/python3 -c '
+		if [[ -n $sha_url ]]; then
+			print -r -- "STEP: Verifying SHA-256 checksum…"
+			if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
+				if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
+					print -u2 "SHA-256 verification failed for $name"
+					rc=1
+					return 1
+				fi
+			fi
+		fi
+
+		print -r -- "STEP: Mounting $name…"
+		local mount_point
+		mount_point=$(hdiutil attach -nobrowse -readonly -plist "$tmp/$name" 2>>"$LOG" | /usr/bin/python3 -c '
 import plistlib, sys
 data = plistlib.loads(sys.stdin.buffer.read())
 for ent in data.get("system-entities", []):
@@ -2051,43 +2210,72 @@ for ent in data.get("system-entities", []):
         print(mp)
         break
 ' 2>/dev/null)
-	if [[ -z $mount_point || ! -d $mount_point ]]; then
-		print -u2 "Could not mount disk image $name"
-		return 1
-	fi
+		if [[ -z $mount_point || ! -d $mount_point ]]; then
+			print -u2 "Could not mount disk image $name"
+			rc=1
+			return 1
+		fi
+		_INSTALL_MOUNT="$mount_point"
 
-	local src_app="$mount_point/$app_name"
-	if [[ ! -d $src_app ]]; then
-		src_app=$(find "$mount_point" -maxdepth 2 -name '*.app' -print -quit 2>/dev/null)
-	fi
-	if [[ -z $src_app || ! -d $src_app ]]; then
-		print -u2 "No .app bundle found inside $name"
-		return 1
-	fi
+		local src_app="$mount_point/$app_name"
+		if [[ ! -d $src_app ]]; then
+			src_app=$(find "$mount_point" -maxdepth 2 -name '*.app' -print -quit 2>/dev/null)
+		fi
+		if [[ -z $src_app || ! -d $src_app ]]; then
+			print -u2 "No .app bundle found inside $name"
+			rc=1
+			return 1
+		fi
 
-	local apps_dir="/Applications"
-	if [[ ! -w /Applications ]]; then
-		apps_dir="$HOME/Applications"
-		mkdir -p "$apps_dir"
-	fi
-	local dst_app="$apps_dir/${src_app:t}"
-	print -r -- "STEP: Installing ${src_app:t} to $apps_dir…"
-	rm -rf "$dst_app"
-	if ! ditto "$src_app" "$dst_app" 2>>"$LOG"; then
-		print -u2 "Failed to copy ${src_app:t} into $apps_dir"
-		return 1
-	fi
-	xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
-	hdiutil detach "$mount_point" -quiet 2>/dev/null || true
-	mount_point=""
-	rm -rf "$tmp"
-	trap - EXIT INT TERM
-	log "install $label: installed $dst_app ($tag)"
-	print -r -- "STEP: Installed $label ($tag)"
-	return 0
+		local apps_dir="/Applications"
+		if [[ ! -w /Applications ]]; then
+			apps_dir="$HOME/Applications"
+			mkdir -p "$apps_dir"
+		fi
+		local dst_app="$apps_dir/${src_app:t}"
+		local stage_app="${dst_app}.new.$$"
+		local backup_app="${dst_app}.old.$$"
+		_INSTALL_STAGE="$stage_app"
+
+		print -r -- "STEP: Installing ${src_app:t} to $apps_dir…"
+		rm -rf "$stage_app" "$backup_app"
+		if ! ditto "$src_app" "$stage_app" 2>>"$LOG"; then
+			print -u2 "Failed to copy ${src_app:t} into $apps_dir"
+			rc=1
+			return 1
+		fi
+		xattr -dr com.apple.quarantine "$stage_app" 2>/dev/null || true
+
+		# Stop the running engine right before swapping its .app bundle so we never overwrite a live binary.
+		if [[ -n $stop_fn ]]; then
+			"$stop_fn"
+		fi
+
+		if [[ -e $dst_app ]]; then
+			if ! mv "$dst_app" "$backup_app" 2>>"$LOG"; then
+				print -u2 "Failed to replace existing $dst_app (check permissions)"
+				rc=1
+				return 1
+			fi
+		fi
+		if ! mv "$stage_app" "$dst_app" 2>>"$LOG"; then
+			[[ -e $backup_app ]] && mv "$backup_app" "$dst_app" 2>/dev/null || true
+			print -u2 "Failed to move ${src_app:t} into $apps_dir"
+			rc=1
+			return 1
+		fi
+		_INSTALL_STAGE=""
+		rm -rf "$backup_app" 2>/dev/null || true
+		log "install $label: installed $dst_app ($tag)"
+		print -r -- "STEP: Installed $label ($tag)"
+	} always {
+		_cleanup_install_artifacts
+	}
+	return $rc
 }
 
 install_engine() {
+	setopt localoptions pipefail
 	local eng=$1
 	mkdir -p "${LOG:h}" "$HOME/.local/bin"
 	log "serve-mode install $eng"
@@ -2112,9 +2300,9 @@ install_engine() {
 			local mac_major
 			mac_major=$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)
 			if [[ $mac_major =~ ^[0-9]+$ && $mac_major -ge 26 ]]; then
-				install_github_dmg "oMLX" "jundot/omlx" '^oMLX-.*macos26.*\.dmg$' '^oMLX-.*\.dmg$' "oMLX.app"
+				install_github_dmg "oMLX" "jundot/omlx" '^oMLX-.*macos26.*\.dmg$' '^oMLX-.*\.dmg$' "oMLX.app" "stop_omlx"
 			else
-				install_github_dmg "oMLX" "jundot/omlx" '^oMLX-.*macos15.*\.dmg$' '^oMLX-.*\.dmg$' "oMLX.app"
+				install_github_dmg "oMLX" "jundot/omlx" '^oMLX-.*macos15.*\.dmg$' '^oMLX-.*\.dmg$' "oMLX.app" "stop_omlx"
 			fi
 			;;
 		splash)
@@ -2130,7 +2318,7 @@ install_engine() {
 				print -u2 "Homebrew upgrade for Splash failed; see $LOG"
 				return 1
 			fi
-			install_github_dmg "Splash" "incoai/splash" '^Splash-.*\.dmg$' '\.dmg$' "Splash.app"
+			install_github_dmg "Splash" "incoai/splash" '^Splash-.*\.dmg$' '\.dmg$' "Splash.app" "stop_splash"
 			;;
 		sushi)
 			if command -v brew >/dev/null 2>&1 || [[ -x /opt/homebrew/bin/brew ]]; then
@@ -2155,27 +2343,39 @@ install_engine() {
 			local tag name url sha_url
 			IFS=$'\t' read -r tag name url sha_url <<< "$info"
 			local tmp=$(mktemp -d)
-			print -r -- "STEP: Downloading $name ($tag)…"
-			if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
-				rm -rf "$tmp"; print -u2 "Failed to download $name"; return 1
-			fi
-			if [[ -n $sha_url ]]; then
-				print -r -- "STEP: Verifying SHA-256 checksum…"
-				if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
-					if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
-						rm -rf "$tmp"; print -u2 "SHA-256 verification failed for $name"; return 1
+			_INSTALL_TMP="$tmp"
+			{
+				print -r -- "STEP: Downloading $name ($tag)…"
+				if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
+					print -u2 "Failed to download $name"; return 1
+				fi
+				if [[ -n $sha_url ]]; then
+					print -r -- "STEP: Verifying SHA-256 checksum…"
+					if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
+						if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
+							print -u2 "SHA-256 verification failed for $name"; return 1
+						fi
 					fi
 				fi
-			fi
-			print -r -- "STEP: Extracting Sushi to ~/.local/sushi…"
-			rm -rf "$HOME/.local/sushi"
-			mkdir -p "$HOME/.local/sushi"
-			tar -xzf "$tmp/$name" -C "$HOME/.local/sushi" 2>>"$LOG" || { rm -rf "$tmp"; print -u2 "Failed to extract $name"; return 1; }
-			xattr -dr com.apple.quarantine "$HOME/.local/sushi" 2>/dev/null || true
-			[[ -x "$HOME/.local/sushi/sushi" ]] && ln -sf "$HOME/.local/sushi/sushi" "$HOME/.local/bin/sushi"
-			[[ -x "$HOME/.local/sushi/sushibar" ]] && ln -sf "$HOME/.local/sushi/sushibar" "$HOME/.local/bin/sushibar"
-			rm -rf "$tmp"
-			print -r -- "STEP: Installed Sushi ($tag)"
+				print -r -- "STEP: Extracting Sushi to ~/.local/sushi…"
+				mkdir -p "$tmp/extract"
+				tar -xzf "$tmp/$name" -C "$tmp/extract" 2>>"$LOG" || { print -u2 "Failed to extract $name"; return 1; }
+				local found_bin
+				found_bin=$(find "$tmp/extract" -maxdepth 3 -type f -name sushi -perm -u+x -print -quit 2>/dev/null)
+				if [[ -z $found_bin ]]; then
+					print -u2 "Archive $name did not contain an executable sushi binary"; return 1
+				fi
+				stop_sushi
+				rm -rf "$HOME/.local/sushi"
+				mkdir -p "$HOME/.local/sushi"
+				cp -R "${found_bin:h}/." "$HOME/.local/sushi/"
+				xattr -dr com.apple.quarantine "$HOME/.local/sushi" 2>/dev/null || true
+				ln -sf "$HOME/.local/sushi/sushi" "$HOME/.local/bin/sushi"
+				[[ -x "$HOME/.local/sushi/sushibar" ]] && ln -sf "$HOME/.local/sushi/sushibar" "$HOME/.local/bin/sushibar"
+				print -r -- "STEP: Installed Sushi ($tag)"
+			} always {
+				_cleanup_install_artifacts
+			}
 			;;
 		tensorfold)
 			print -r -- "STEP: Checking latest TensorFold release…"
@@ -2184,34 +2384,48 @@ install_engine() {
 			local tag name url sha_url
 			IFS=$'\t' read -r tag name url sha_url <<< "$info"
 			local tmp=$(mktemp -d)
-			print -r -- "STEP: Downloading $name ($tag)…"
-			if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
-				rm -rf "$tmp"; print -u2 "Failed to download $name"; return 1
-			fi
-			if [[ -n $sha_url ]]; then
-				print -r -- "STEP: Verifying SHA-256 checksum…"
-				if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
-					if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
-						rm -rf "$tmp"; print -u2 "SHA-256 verification failed for $name"; return 1
+			_INSTALL_TMP="$tmp"
+			{
+				print -r -- "STEP: Downloading $name ($tag)…"
+				if ! curl -fSL --retry 2 "$url" -o "$tmp/$name" 2>>"$LOG"; then
+					print -u2 "Failed to download $name"; return 1
+				fi
+				if [[ -n $sha_url ]]; then
+					print -r -- "STEP: Verifying SHA-256 checksum…"
+					if curl -fsSL "$sha_url" -o "$tmp/$name.sha256" 2>>"$LOG"; then
+						if ! (cd "$tmp" && shasum -a 256 -c "$name.sha256" >/dev/null 2>>"$LOG"); then
+							print -u2 "SHA-256 verification failed for $name"; return 1
+						fi
 					fi
 				fi
-			fi
-			local dest_root="$HOME/.local/tensorfold"
-			local folder="${name%.tar.gz}"
-			print -r -- "STEP: Extracting TensorFold to ~/.local/tensorfold/$folder…"
-			mkdir -p "$dest_root"
-			rm -rf "$dest_root/$folder"
-			tar -xzf "$tmp/$name" -C "$dest_root" 2>>"$LOG" || { rm -rf "$tmp"; print -u2 "Failed to extract $name"; return 1; }
-			local extracted="$dest_root/$folder"
-			[[ -d $extracted ]] || extracted=$(find "$dest_root" -maxdepth 1 -type d -name 'tensorfold-*' -print -quit)
-			xattr -dr com.apple.quarantine "$extracted" 2>/dev/null || true
-			ln -sfn "$extracted" "$dest_root/current"
-			[[ -x "$dest_root/current/bin/tensorfold-native" ]] && ln -sf "$dest_root/current/bin/tensorfold-native" "$HOME/.local/bin/tensorfold-native"
-			rm -rf "$tmp"
-			print -r -- "STEP: Installed TensorFold ($tag)"
+				local dest_root="$HOME/.local/tensorfold"
+				local folder="${name%.tar.gz}"
+				print -r -- "STEP: Extracting TensorFold to ~/.local/tensorfold/$folder…"
+				mkdir -p "$tmp/extract" "$dest_root"
+				tar -xzf "$tmp/$name" -C "$tmp/extract" 2>>"$LOG" || { print -u2 "Failed to extract $name"; return 1; }
+				local extracted="$tmp/extract/$folder"
+				[[ -d $extracted ]] || extracted=$(find "$tmp/extract" -maxdepth 1 -mindepth 1 -type d -print -quit 2>/dev/null)
+				[[ -d $extracted ]] || extracted="$tmp/extract"
+				local tf_native_in
+				tf_native_in=$(find "$extracted" -maxdepth 3 -type f -name tensorfold-native -perm -u+x -print -quit 2>/dev/null)
+				if [[ -z $tf_native_in ]]; then
+					print -u2 "Archive $name did not contain an executable tensorfold-native binary"; return 1
+				fi
+				stop_tensorfold
+				rm -rf "$dest_root/$folder"
+				mv "$extracted" "$dest_root/$folder"
+				xattr -dr com.apple.quarantine "$dest_root/$folder" 2>/dev/null || true
+				ln -sfn "$dest_root/$folder" "$dest_root/current"
+				local linked_bin="$dest_root/current/bin/tensorfold-native"
+				[[ -x $linked_bin ]] || linked_bin=$(find "$dest_root/current" -maxdepth 3 -type f -name tensorfold-native -perm -u+x -print -quit 2>/dev/null)
+				[[ -x $linked_bin ]] && ln -sf "$linked_bin" "$HOME/.local/bin/tensorfold-native"
+				print -r -- "STEP: Installed TensorFold ($tag)"
+			} always {
+				_cleanup_install_artifacts
+			}
 			;;
 		mlx)
-			install_github_dmg "MLX-Serve" "ddalcu/mlx-serve" '^MLX-Serve.*\.dmg$' '\.dmg$' "MLX-Serve.app"
+			install_github_dmg "MLX-Serve" "ddalcu/mlx-serve" '^MLX-Serve.*\.dmg$' '\.dmg$' "MLX-Serve.app" "stop_mlx"
 			;;
 		*)
 			print -u2 "install: unknown engine '$eng' (choose: omlx, darkbloom, splash, sushi, tensorfold, mlx)"
@@ -2228,23 +2442,38 @@ uninstall_engine() {
 		darkbloom)
 			print -r -- "STEP: Stopping Darkbloom…"
 			stop_darkbloom
+			remove_engines_from_mode_file darkbloom
 			print -r -- "STEP: Removing ~/.darkbloom (keeping model weights)…"
 			rm -rf "$HOME/.darkbloom" /Applications/Darkbloom.app "$HOME/Applications/Darkbloom.app"
+			if [[ -e "$HOME/.darkbloom" || -d /Applications/Darkbloom.app || -d "$HOME/Applications/Darkbloom.app" ]]; then
+				print -u2 "Failed to remove Darkbloom completely (check permissions)"
+				return 1
+			fi
 			print -r -- "STEP: Removed Darkbloom"
 			;;
 		omlx)
 			print -r -- "STEP: Stopping oMLX…"
 			stop_omlx
+			remove_engines_from_mode_file omlx
 			print -r -- "STEP: Removing oMLX.app (keeping ~/.omlx/models)…"
 			rm -rf /Applications/oMLX.app "$HOME/Applications/oMLX.app"
+			if [[ -d /Applications/oMLX.app || -d "$HOME/Applications/oMLX.app" ]]; then
+				print -u2 "Failed to remove oMLX.app completely (check permissions)"
+				return 1
+			fi
 			print -r -- "STEP: Removed oMLX"
 			;;
 		splash)
 			print -r -- "STEP: Stopping standalone Splash…"
 			stop_splash
+			remove_engines_from_mode_file splash
 			if [[ -d /Applications/Splash.app || -d "$HOME/Applications/Splash.app" ]]; then
 				print -r -- "STEP: Removing Splash.app…"
 				rm -rf /Applications/Splash.app "$HOME/Applications/Splash.app"
+				if [[ -d /Applications/Splash.app || -d "$HOME/Applications/Splash.app" ]]; then
+					print -u2 "Failed to remove Splash.app completely (check permissions)"
+					return 1
+				fi
 			fi
 			# Only remove Homebrew splash CLI if oMLX does not depend on it.
 			local omlx_uses_splash=0
@@ -2265,17 +2494,24 @@ uninstall_engine() {
 		sushi)
 			print -r -- "STEP: Stopping Sushi…"
 			stop_sushi
-			if command -v brew >/dev/null 2>&1 && brew list --formula sushi >/dev/null 2>&1; then
+			remove_engines_from_mode_file sushi
+			local brew_bin=$(command -v brew 2>/dev/null || { [[ -x /opt/homebrew/bin/brew ]] && print /opt/homebrew/bin/brew; } || true)
+			if [[ -n $brew_bin ]] && "$brew_bin" list --formula sushi >/dev/null 2>&1; then
 				print -r -- "STEP: Uninstalling Sushi via Homebrew…"
-				brew uninstall sushi >>"$LOG" 2>&1 || true
+				"$brew_bin" uninstall sushi >>"$LOG" 2>&1 || true
 			fi
 			rm -rf "$HOME/.local/sushi"
 			rm -f "$HOME/.local/bin/sushi" "$HOME/.local/bin/sushibar"
+			if [[ -e "$HOME/.local/sushi" || -e "$HOME/.local/bin/sushi" ]]; then
+				print -u2 "Failed to remove Sushi completely"
+				return 1
+			fi
 			print -r -- "STEP: Removed Sushi (kept ~/.sushi/models)"
 			;;
 		tensorfold)
 			print -r -- "STEP: Stopping TensorFold…"
 			stop_tensorfold
+			remove_engines_from_mode_file tensorfold
 			print -r -- "STEP: Removing TensorFold (keeping ~/models)…"
 			rm -rf /Applications/TensorFold.app "$HOME/Applications/TensorFold.app" "$HOME/.local/tensorfold"
 			rm -f "$HOME/.local/bin/tensorfold-native"
@@ -2288,8 +2524,13 @@ uninstall_engine() {
 		mlx)
 			print -r -- "STEP: Stopping MLX-Serve…"
 			stop_mlx
+			remove_engines_from_mode_file mlx
 			print -r -- "STEP: Removing MLX-Serve.app (keeping ~/.mlx-serve/models)…"
 			rm -rf /Applications/MLX-Serve.app "$HOME/Applications/MLX-Serve.app"
+			if [[ -d /Applications/MLX-Serve.app || -d "$HOME/Applications/MLX-Serve.app" ]]; then
+				print -u2 "Failed to remove MLX-Serve.app completely (check permissions)"
+				return 1
+			fi
 			print -r -- "STEP: Removed MLX-Serve"
 			;;
 		*)
@@ -2345,7 +2586,7 @@ stop_router() {
 serve_mode_version() {
 	local vfile="${SCRIPT_DIR}/../VERSION"
 	[[ -f $vfile ]] && { tr -d '[:space:]' < "$vfile"; print ""; return 0; }
-	print "0.4.1"
+	print "0.4.2"
 }
 
 auto_update_enabled() {
@@ -2565,20 +2806,29 @@ perform_update() {
 	log "serve-mode update: installing ServeMode $tag into $HOME/Applications/ServeMode.app"
 	/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 		/bin/zsh -c '
-			tmp=$1; app="$HOME/Applications/ServeMode.app"; bin="$HOME/.local/bin"
+			set -e
+			tmp=$1; app="$HOME/Applications/ServeMode.app"; backup="${app}.old.$$"; bin="$HOME/.local/bin"
 			label="com.veedy.serve-mode-tray"; agent="$HOME/Library/LaunchAgents/$label.plist"; dom="gui/$UID"
+			trap "rm -rf \"$tmp\"" EXIT
 			launchctl bootout "$dom/$label" 2>/dev/null || true
 			pkill -x ServeMode 2>/dev/null || true
-			sleep 0.5
+			sleep 0.8
 			mkdir -p "$HOME/Applications" "$bin" "$HOME/Library/LaunchAgents"
-			rm -rf "$app"
-			mv "$tmp/ServeMode.app" "$app"
+			rm -rf "$backup"
+			[[ -e "$app" ]] && mv "$app" "$backup"
+			if ! mv "$tmp/ServeMode.app" "$app"; then
+				[[ -e "$backup" ]] && mv "$backup" "$app" || true
+				exit 1
+			fi
+			rm -rf "$backup"
 			ln -sf "$app/Contents/Resources/bin/serve-mode" "$bin/serve-mode"
 			ln -sf "$app/Contents/Resources/bin/serve-mode-router" "$bin/serve-mode-router"
 			ln -sf "$app/Contents/Resources/bin/serve_mode_core.py" "$bin/serve_mode_core.py"
 			[[ -f "$app/Contents/Resources/$label.plist" ]] && sed "s|@APP@|$app|" "$app/Contents/Resources/$label.plist" > "$agent"
-			launchctl bootstrap "$dom" "$agent" 2>/dev/null || true
-			rm -rf "$tmp"
+			for _ in 1 2 3 4 5; do
+				launchctl bootstrap "$dom" "$agent" 2>/dev/null && break
+				sleep 0.5
+			done
 		' _ "$tmp" </dev/null >>"$LOG" 2>&1 &!
 	print "Updated Serve Mode from v${cur} to v${latest} (restarting tray app)..."
 	return 0
@@ -2611,30 +2861,42 @@ release_engine_lock() {
 }
 
 # Zsh runs function-local `trap ... EXIT` on function return; `zshexit` runs only when the shell exits.
-zshexit() { release_engine_lock; }
+zshexit() { _cleanup_install_artifacts; release_engine_lock; }
 
 # Serialize engine start/stop/swap operations across concurrent callers (router, tray, CLI).
 acquire_engine_lock() {
 	mkdir -p "$STATE_DIR"
-	local deadline=$((SECONDS + 120))
+	local deadline=$((SECONDS + 240))
 	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
 		local holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
 		if [[ -n $holder ]] && ! kill -0 "$holder" 2>/dev/null; then
-			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			# Atomically claim stale lock dir only if holder PID did not change underneath us.
+			if [[ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" == "$holder" ]]; then
+				local stale="${LOCK_DIR}.stale.$$"
+				mv "$LOCK_DIR" "$stale" 2>/dev/null && rm -rf "$stale" 2>/dev/null || true
+			fi
+			sleep 0.1
 			continue
 		fi
 		if (( SECONDS >= deadline )); then
-			log "engine lock wait timed out after 120s (holder pid=${holder:-unknown}); breaking stale lock"
-			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			if [[ -n $holder ]] && kill -0 "$holder" 2>/dev/null; then
+				log "engine lock busy after 240s (active holder pid=$holder); refusing to break live lock"
+				print -u2 "serve-mode: another engine operation (pid $holder) is still running; try again shortly"
+				return 1
+			fi
+			local stale="${LOCK_DIR}.stale.$$"
+			mv "$LOCK_DIR" "$stale" 2>/dev/null && rm -rf "$stale" 2>/dev/null || true
+			deadline=$((SECONDS + 30))
+			sleep 0.25
 			continue
 		fi
 		sleep 0.25
 	done
 	print -r -- "$$" > "$LOCK_DIR/pid"
 	LOCK_HELD=1
-	trap 'release_engine_lock; exit 130' INT
-	trap 'release_engine_lock; exit 143' TERM
-	trap 'release_engine_lock; exit 129' HUP
+	trap '_cleanup_install_artifacts; release_engine_lock; exit 130' INT
+	trap '_cleanup_install_artifacts; release_engine_lock; exit 143' TERM
+	trap '_cleanup_install_artifacts; release_engine_lock; exit 129' HUP
 }
 
 usage() { print -u2 "usage: serve-mode serve <e1,e2,...> | darkbloom | omlx | splash | sushi | tensorfold | mlx | dual [--stop-jobs] [--keep-apps] | engines [--json] [--check-updates] [--force] | install <engine> | uninstall <engine> | models [--json] | set-models <engine> <m1,m2,...> | router start|stop|status | restore [--force] | stop | stop-engine <e1[,e2,...]> | off | quit-apps [--json] | quit-app <bundle-id> [--force] | kill-pid <pid> [--force] | procs [--json] | metal-limit [GB | auto] | version | check-update [--json] [--force] | update [--force] | auto-update [on|off|status] | status [--json [--light]] | clean [--deep] [--json]"; exit 2; }
@@ -2680,7 +2942,7 @@ case ${1:-} in
 			print "serve-mode $target_mode: closing apps and starting $target_mode in the background; log: $LOG"
 		fi
 		;;
-	_serve) init_ports; trim_log; acquire_engine_lock; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; RELOAD_ENGINES=${5:-}; serve ;;
+	_serve) init_ports; trim_log; acquire_engine_lock || exit 1; MODE=$2; KEEP_APPS_MODE=${3:-0}; STOP_JOBS=${4:-}; RELOAD_ENGINES=${5:-}; serve ;;
 	engines)
 		shift
 		eng_json=0; eng_check=0; eng_force=0
@@ -2700,11 +2962,11 @@ case ${1:-} in
 		;;
 	install)
 		[[ -n ${2:-} ]] || usage
-		trim_log; install_engine "$2"
+		init_ports; trim_log; acquire_engine_lock || exit 1; install_engine "$2"
 		;;
 	uninstall)
 		[[ -n ${2:-} ]] || usage
-		init_ports; trim_log; acquire_engine_lock; uninstall_engine "$2"
+		init_ports; trim_log; acquire_engine_lock || exit 1; uninstall_engine "$2"
 		;;
 	models)
 		case ${2:-} in
@@ -2757,10 +3019,10 @@ case ${1:-} in
 			"$SCRIPT_PATH" _restore "$saved_mode" </dev/null >/dev/null 2>&1 &!
 		print "serve-mode restore $saved_mode: starting in background/tray; log: $LOG"
 		;;
-	_restore) init_ports; trim_log; acquire_engine_lock; restore_mode "$2" "${3:-}" ;;
-	stop) init_ports; trim_log; acquire_engine_lock; stop_all_servers ;;
-	stop-engine) [[ -n ${2:-} ]] || usage; init_ports; trim_log; acquire_engine_lock; stop_single_engine "$2" ;;
-	off) init_ports; trim_log; acquire_engine_lock; turn_off ;;
+	_restore) init_ports; trim_log; acquire_engine_lock || exit 1; restore_mode "$2" "${3:-}" ;;
+	stop) init_ports; trim_log; acquire_engine_lock || exit 1; stop_all_servers ;;
+	stop-engine) [[ -n ${2:-} ]] || usage; init_ports; trim_log; acquire_engine_lock || exit 1; stop_single_engine "$2" ;;
+	off) init_ports; trim_log; acquire_engine_lock || exit 1; turn_off ;;
 	quit-apps)
 		qa_json=0
 		case ${2:-} in

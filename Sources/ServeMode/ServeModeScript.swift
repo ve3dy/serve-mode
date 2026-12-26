@@ -150,16 +150,44 @@ enum ServeModeScript {
 		}
 	}
 
+	/// Terminates a streamed process AND its entire process group (curl/brew/tee children),
+	/// escalating to SIGKILL so pipe FDs close immediately on cancel.
+	static func cancel(_ process: Process) {
+		let pid = process.processIdentifier
+		guard pid > 1 else {
+			process.terminate()
+			return
+		}
+		_ = Darwin.kill(-pid, SIGTERM)
+		process.terminate()
+		DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+			if process.isRunning {
+				_ = Darwin.kill(-pid, SIGKILL)
+			}
+		}
+	}
+
 	/// Runs serve-mode streaming combined stdout+stderr lines on the main thread; returns the running Process for cancellation.
+	/// Spawns inside its own process group (`os.setpgrp`) so `cancel(_:)` stops nested `curl`/`brew`/`tee` children cleanly.
 	@discardableResult
 	static func stream(
 		_ args: [String],
 		onLine: @escaping @MainActor (String) -> Void,
 		done: @escaping @MainActor (Result) -> Void
 	) -> Process? {
+		let scriptPath = path
+		guard FileManager.default.isExecutableFile(atPath: scriptPath) else {
+			let msg = "Could not run \(scriptPath): file is missing or not executable"
+			DispatchQueue.main.async { MainActor.assumeIsolated { done(Result(status: -1, stdout: "", stderr: msg)) } }
+			return nil
+		}
 		let process = Process()
-		process.executableURL = URL(fileURLWithPath: path)
-		process.arguments = args
+		process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+		process.arguments = [
+			"-c",
+			"import os,sys; os.setpgrp(); os.execv(sys.argv[1], sys.argv[1:])",
+			scriptPath,
+		] + args
 		var env = ProcessInfo.processInfo.environment
 		env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:\(home)/.local/bin"
 		process.environment = env

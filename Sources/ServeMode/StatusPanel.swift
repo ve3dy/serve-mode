@@ -66,7 +66,11 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 
 	private func flash(_ text: String) {
 		statusItem.button?.title = text
-		DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.statusItem.button?.title = "" }
+		DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+			if self?.statusItem.button?.title == text {
+				self?.statusItem.button?.title = ""
+			}
+		}
 	}
 
 	@objc private func toggle() {
@@ -108,6 +112,8 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 			controller.stopServers()
 		case .cleanRAM:
 			controller.cleanRAM(deep: false)
+		case .reopenApps:
+			controller.turnOff()
 		case .openProcessManager:
 			popover.performClose(nil)
 			controller.openProcessManager()
@@ -133,7 +139,7 @@ final class StatusPanel: NSObject, NSPopoverDelegate {
 // MARK: SwiftUI content
 
 enum PanelAction {
-	case applySelection, stopEngine(EngineID), stopServers, cleanRAM, openProcessManager, openModels(EngineID?, Bool), openEngines, openLog, openAbout, quit
+	case applySelection, stopEngine(EngineID), stopServers, cleanRAM, reopenApps, openProcessManager, openModels(EngineID?, Bool), openEngines, openLog, openAbout, quit
 }
 
 struct PanelView: View {
@@ -295,6 +301,16 @@ struct PanelView: View {
 					enabled: idle
 				) { perform(.cleanRAM) }
 					.help("Stops idle Apple daemons, trims volatile app caches (when safe), and purges file cache. Reports active RAM and cache separately.")
+
+				if let closed = status?.closedAppsCount, closed > 0 {
+					ActionRow(
+						title: "Reopen Apps",
+						symbol: "arrow.uturn.backward.circle",
+						detail: plural(closed, "app"),
+						enabled: idle
+					) { perform(.reopenApps) }
+						.help("Reopens desktop apps previously closed by Serve Mode without stopping running LLM servers.")
+				}
 
 				if status?.anyServerRunning == true {
 					ActionRow(title: "Stop Servers", symbol: "stop.circle", enabled: idle) { perform(.stopServers) }
@@ -581,6 +597,7 @@ private struct RunnerRow: View {
 					selectedModels: selectedModels,
 					supportsMultiModel: engine.supportsMultiModel,
 					multi: multiModelActive,
+					enabled: enabled,
 					onToggleModel: onToggleModel,
 					onToggleMultiModel: onToggleMultiModel,
 					canAddModel: canAddModel,
@@ -632,6 +649,7 @@ private struct ModelDrawerView: View {
 	let selectedModels: [String]
 	let supportsMultiModel: Bool
 	let multi: Bool
+	let enabled: Bool
 	let onToggleModel: (String) -> Void
 	let onToggleMultiModel: (Bool) -> Void
 	let canAddModel: (String) -> Bool
@@ -732,6 +750,7 @@ private struct ModelDrawerView: View {
 									metalLimitGiB: metalLimitGiB,
 									action: { onToggleModel(item.id) }
 								)
+								.disabled(!enabled)
 							}
 						}
 						.padding(.trailing, 4)
@@ -751,6 +770,7 @@ private struct ModelDrawerView: View {
 								metalLimitGiB: metalLimitGiB,
 								action: { onToggleModel(item.id) }
 							)
+							.disabled(!enabled)
 						}
 					}
 				}
@@ -774,6 +794,7 @@ private struct ModelDrawerView: View {
 							.labelsHidden()
 							.toggleStyle(.switch)
 							.controlSize(.mini)
+							.disabled(!enabled)
 						}
 						.padding(.horizontal, 7)
 					}
@@ -1147,7 +1168,7 @@ private struct MetalLimitControl: View {
 	var body: some View {
 		let isCustomActive = controller.effectiveMetalMB > 0
 		let isDirty = controller.metalHasUnsavedChange
-		let shownGiB = Int(controller.metalDraftGiB.rounded())
+		let shownGiB = Int((isDirty ? controller.metalDraftGiB : controller.effectiveMetalGiB).rounded())
 		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
 		let isCaution = shownGiB > MetalLimit.cautionGiB
 		let milestoneTicks: [Double] = [64, 128, 192, Double(MetalLimit.cautionGiB)]

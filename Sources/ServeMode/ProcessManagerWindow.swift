@@ -54,12 +54,13 @@ final class ProcessManagerModel: ObservableObject {
 	@Published private(set) var filteredItems: [ProcItem] = []
 	@Published private(set) var reclaimableAppsGiB: Double = 0
 
-	private var metalCancellable: AnyCancellable?
+	private var controllerCancellable: AnyCancellable?
 	private var timer: Timer?
+	private var refreshSeq = 0
 
 	init(controller: Controller) {
 		self.controller = controller
-		self.metalCancellable = controller.metal.objectWillChange.sink { [weak self] _ in
+		self.controllerCancellable = controller.objectWillChange.sink { [weak self] _ in
 			self?.objectWillChange.send()
 		}
 	}
@@ -87,8 +88,10 @@ final class ProcessManagerModel: ObservableObject {
 	func refresh(force: Bool = false) {
 		if loading && !force { return }
 		loading = true
+		refreshSeq += 1
+		let seq = refreshSeq
 		controller.client.procs { [weak self] snap, err in
-			guard let self else { return }
+			guard let self, seq == self.refreshSeq else { return }
 			self.loading = false
 			if let snap {
 				if self.snapshot != snap {
@@ -191,7 +194,7 @@ final class ProcessManagerModel: ObservableObject {
 		}
 
 		if item.kind == "engine", let engine = item.engine {
-			controller.stopEngine(engine) { finish(true) }
+			controller.stopEngine(engine) { ok in finish(ok) }
 		} else if item.kind == "app", let bid = item.bundle_id {
 			controller.quitApp(bid, force: force, done: finish)
 		} else {
@@ -325,17 +328,19 @@ struct ProcessManagerView: View {
 			Button("Clean RAM") { model.cleanRAM(deep: false) }
 				.controlSize(.small)
 				.fixedSize()
+				.disabled(model.controller.busy != nil)
 				.help("Stops idle Apple daemons, trims volatile app caches (when safe), and purges file cache.")
 
 			Button("Deep Clean") { model.cleanRAM(deep: true) }
 				.controlSize(.small)
 				.fixedSize()
+				.disabled(model.controller.busy != nil)
 				.help("Forces a 2-second non-allocating memory pressure trim across all apps + Apple daemons + purge.")
 
 			Button("Quit Apps") { model.quitNonEssentialApps() }
 				.controlSize(.small)
 				.fixedSize()
-				.disabled(model.reclaimableAppsGiB < 0.05)
+				.disabled(model.reclaimableAppsGiB < 0.05 || model.controller.busy != nil)
 				.help("Quits all non-protected desktop apps while keeping protected terminals and running LLM servers.")
 
 			Button { model.refresh(force: true) } label: {
@@ -359,6 +364,7 @@ struct ProcessManagerView: View {
 				.help("Percent of total system CPU across \(ProcessInfo.processInfo.activeProcessorCount) logical cores (100% = all cores busy).")
 			Text("MEMORY")
 				.frame(width: 82, alignment: .trailing)
+				.help("Physical memory footprint (RAM + Metal/GPU buffers + compressed), matching Activity Monitor.")
 			Text("ACTION")
 				.frame(width: 92, alignment: .trailing)
 		}
@@ -480,6 +486,7 @@ private struct ProcessRowView: View {
 				.frame(width: 74, height: 3.5)
 			}
 			.frame(width: 82, alignment: .trailing)
+			.help(memoryHelp)
 
 			actionButtons
 				.frame(width: 92, alignment: .trailing)
@@ -488,16 +495,30 @@ private struct ProcessRowView: View {
 		.padding(.vertical, 7)
 		.background(hovered ? Color.primary.opacity(0.04) : Color.clear)
 		.onHover { hovered = $0 }
-		.help(item.command)
+		.help("\(memoryHelp)\n\(item.command)")
+	}
+
+	private var memoryHelp: String {
+		var parts = ["Footprint: \(formatGiB(item.rss_gib))"]
+		if let res = item.resident_gib {
+			parts.append("Resident RAM: \(formatGiB(res))")
+		}
+		if let wired = item.wired_gib, wired >= 0.05 {
+			parts.append("Wired GPU/Kernel: \(formatGiB(wired))")
+		}
+		if let peak = item.peak_gib, peak > item.rss_gib + 0.25 {
+			parts.append("Peak: \(formatGiB(peak))")
+		}
+		return parts.joined(separator: " · ")
 	}
 
 	private var cpuCores: Double {
 		Double(max(ProcessInfo.processInfo.activeProcessorCount, 1))
 	}
 
-	/// `ps` reports %CPU per core; display the share of total system CPU like Activity Monitor.
+	/// `ps` reports %CPU per core; display the share of total system CPU clamped to 100% like Activity Monitor.
 	private var cpuTotalPct: Double {
-		item.cpu_pct / cpuCores
+		min(100.0, item.cpu_pct / cpuCores)
 	}
 
 	private var cpuText: String {
@@ -628,7 +649,7 @@ private struct ProcessMetalLimitBar: View {
 	var body: some View {
 		let isCustom = model.effectiveMetalMB > 0
 		let isDirty = model.metalHasUnsavedChange
-		let shownGiB = Int(model.metalDraftGiB.rounded())
+		let shownGiB = Int((isDirty ? model.metalDraftGiB : model.effectiveMetalGiB).rounded())
 		let osReserveGiB = max(0, MetalLimit.totalGiB - shownGiB)
 		let isCaution = shownGiB > MetalLimit.cautionGiB
 		let milestoneTicks: [Double] = [64, 128, 192, Double(MetalLimit.cautionGiB)]
