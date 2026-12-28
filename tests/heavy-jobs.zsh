@@ -252,7 +252,7 @@ EOF
 	for expected in \
 		"--port" "8000" \
 		"--kv-format" "bf16" \
-		"--activations" "bf16" \
+		"--activations" "auto" \
 		"--model" "local/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \
 		"--model-dir" "$HOME/.splash/models/Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \
 		"--served-model-name" "Muse-Glimmer-1.5-30B-QAD-NVFP4-Vision-BF16" \

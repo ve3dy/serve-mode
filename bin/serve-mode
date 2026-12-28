@@ -957,7 +957,7 @@ start_splash() {
 		--max-memory "${max_gb}G"
 		--max-cache-disk "$cache_disk"
 		--kv-format "${SPLASH_KV_FORMAT:-bf16}"
-		--activations "${SPLASH_ACTIVATIONS:-bf16}"
+		--activations "${SPLASH_ACTIVATIONS:-auto}"
 		--idle-release "${SPLASH_IDLE_RELEASE:-off}"
 	)
 	if [[ -n $cache_disk && $cache_disk != 0 && $cache_disk != off ]]; then
